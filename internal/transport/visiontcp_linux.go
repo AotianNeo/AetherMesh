@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -40,6 +41,7 @@ type linuxRawSocketIO struct {
 	localIP   net.IP
 	localPort uint16
 	rstTag    string
+	nftTable  string
 
 	mu        sync.Mutex
 	sessions  map[string]*VisionTCPSession
@@ -75,6 +77,7 @@ func newLinuxRawSocketIO(localIP net.IP, port uint16) (*linuxRawSocketIO, error)
 		localIP:   l4,
 		localPort: port,
 		rstTag:    fmt.Sprintf("aethermesh-visiontcp-%d", port),
+		nftTable:  fmt.Sprintf("aethermesh_vtcp_%d", port),
 		sessions:  make(map[string]*VisionTCPSession),
 		acceptCh:  make(chan *VisionTCPSession, 64),
 		doneCh:    make(chan struct{}),
@@ -158,6 +161,17 @@ func (l *linuxRawSocketIO) readLoop() {
 
 func (l *linuxRawSocketIO) installRSTSuppression() {
 	portStr := strconv.Itoa(int(l.localPort))
+	if path, err := exec.LookPath("nft"); err == nil && l.nftTable != "" {
+		script := fmt.Sprintf(
+			"table inet %s {\n\tchain output {\n\t\ttype filter hook output priority 0; policy accept;\n\t\ttcp sport %s tcp flags & rst == rst drop\n\t}\n}\n",
+			l.nftTable, portStr,
+		)
+		cmd := exec.Command(path, "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		if cmd.Run() == nil {
+			return
+		}
+	}
 	if path, err := exec.LookPath("iptables"); err == nil {
 		_ = exec.Command(path, "-I", "OUTPUT", "1", "-p", "tcp", "--sport", portStr,
 			"--tcp-flags", "RST", "RST", "-m", "comment", "--comment", l.rstTag, "-j", "DROP").Run()
@@ -166,6 +180,9 @@ func (l *linuxRawSocketIO) installRSTSuppression() {
 
 func (l *linuxRawSocketIO) removeRSTSuppression() {
 	portStr := strconv.Itoa(int(l.localPort))
+	if path, err := exec.LookPath("nft"); err == nil && l.nftTable != "" {
+		_ = exec.Command(path, "delete", "table", "inet", l.nftTable).Run()
+	}
 	if path, err := exec.LookPath("iptables"); err == nil {
 		_ = exec.Command(path, "-D", "OUTPUT", "-p", "tcp", "--sport", portStr,
 			"--tcp-flags", "RST", "RST", "-m", "comment", "--comment", l.rstTag, "-j", "DROP").Run()
