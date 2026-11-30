@@ -1,0 +1,1252 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AetherMesh</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23080C17'/%3E%3Cpolygon points='32,10 32,20 20,50 13,50' fill='%2338BDF8'/%3E%3Cpolygon points='32,10 51,50 44,50 32,20' fill='%232DD4BF'/%3E%3Cpolygon points='22,38 42,38 44,42 20,42' fill='%23E0F2FE'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/xterm.css" />
+<script src="/xterm.min.js"></script>
+<script src="/xterm-addon-fit.min.js"></script>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --panel: #ffffff;
+    --panel2: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --blue: #2563eb;
+    --blue-soft: #eff6ff;
+    --green: #059669;
+    --green-soft: #ecfdf5;
+    --amber: #b45309;
+    --amber-soft: #fffbeb;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: var(--font); font-size: 13.5px;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  .app { display: flex; height: 100vh; width: 100vw; }
+
+  /* Sidebar */
+  .sidebar {
+    width: 268px; min-width: 268px;
+    background: #ffffff;
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    padding: 16px 14px;
+    gap: 14px;
+  }
+  .brand {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 4px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-left { display: flex; align-items: center; gap: 10px; }
+  .logo-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--muted);
+    transition: all .2s;
+  }
+  .logo-dot.online {
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  .brand-title { font-weight: 700; font-size: 16px; letter-spacing: 0.2px; }
+  .brand-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+
+  .sec-title {
+    font-size: 11px; font-weight: 600; color: var(--muted);
+    text-transform: uppercase; letter-spacing: 0.6px;
+    padding: 0 4px; display: flex; justify-content: space-between; align-items: center;
+  }
+
+  .peer-list {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    padding-right: 2px;
+  }
+  .peer-card {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 9px 10px;
+    cursor: pointer;
+    transition: all .15s;
+    text-align: left;
+    color: var(--text);
+  }
+  .peer-card:hover { background: #f8fafc; border-color: var(--border); }
+  .peer-card.active { background: var(--blue-soft); border-color: #93c5fd; }
+  .peer-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .peer-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .peer-meta { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: var(--muted); }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+  }
+  .pill-green { background: var(--green-soft); color: var(--green); }
+  .pill-amber { background: var(--amber-soft); color: var(--amber); }
+  .pill-blue { background: var(--blue-soft); color: var(--blue); }
+  .pill-red { background: var(--red-soft); color: var(--red); }
+  .pill-muted { background: #f1f5f9; color: var(--muted); }
+
+  .nav { display: flex; flex-direction: column; gap: 3px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .nav-btn {
+    border: none; background: transparent; color: var(--muted);
+    padding: 8px 10px; border-radius: 8px; cursor: pointer;
+    display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 500;
+    transition: all .15s; text-align: left;
+  }
+  .nav-btn svg { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }
+  .nav-btn:hover { background: #f1f5f9; color: var(--text); }
+  .nav-btn.active { background: var(--blue-soft); color: var(--blue); font-weight: 600; }
+  .nav-btn.active svg { opacity: 1; }
+
+  /* Main Area */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .topbar {
+    height: 56px; min-height: 56px;
+    border-bottom: 1px solid var(--border);
+    padding: 0 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: rgba(255, 255, 255, 0.94);
+  }
+  .topbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+  .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; white-space: nowrap; }
+  .topbar .pill, .topbar .btn, .topbar strong, .topbar span { white-space: nowrap; }
+
+  .content { flex: 1; overflow-y: auto; padding: 20px 22px; display: flex; flex-direction: column; gap: 16px; }
+  .view { display: none; flex-direction: column; gap: 16px; height: 100%; }
+  .view.active { display: flex; }
+
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .grid-3 .card { display: flex; flex-direction: column; justify-content: space-between; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.02);
+  }
+  .card-title { font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 8px; }
+  .card-big { font-size: 18px; font-weight: 700; letter-spacing: -0.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-sub { font-size: 12px; color: var(--muted); margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  .btn {
+    border: 1px solid var(--border);
+    background: #ffffff; color: var(--text);
+    padding: 8px 14px; border-radius: 8px;
+    cursor: pointer; font-size: 12.5px; font-weight: 600;
+    transition: all .15s; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { border-color: #cbd5e1; background: #f8fafc; }
+  .btn-primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn-primary:hover { background: #1d4ed8; }
+  .btn-danger { background: var(--red-soft); border-color: #fecaca; color: var(--red); }
+  .btn-danger:hover { background: #fee2e2; }
+  .btn-sm { padding: 5px 10px; font-size: 11.5px; border-radius: 7px; }
+
+  .exit-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .exit-chip {
+    padding: 8px 14px; border-radius: 9px;
+    border: 1px solid var(--border); background: var(--panel2);
+    color: var(--text); cursor: pointer; font-size: 12.5px; font-weight: 500;
+    transition: all .15s;
+  }
+  .exit-chip:hover { border-color: var(--blue); }
+  .exit-chip.active { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+
+  /* Multi-tab Interactive Terminal */
+  .pty-tabs {
+    display: flex; align-items: center; gap: 6px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border);
+    background: #f1f5f9; overflow-x: auto;
+  }
+  .pty-tab {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 10px; border-radius: 8px;
+    border: 1px solid transparent; background: transparent;
+    color: var(--muted); font-size: 12px; font-weight: 500;
+    cursor: pointer; white-space: nowrap; transition: all .15s;
+  }
+  .pty-tab:hover { background: rgba(255,255,255,0.7); color: var(--text); }
+  .pty-tab.active {
+    background: #ffffff; color: var(--text); font-weight: 600;
+    border-color: var(--border); box-shadow: 0 1px 2px rgba(15,23,42,0.05);
+  }
+  .pty-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+  .pty-dot.dead { background: var(--muted); }
+  .pty-x {
+    border: none; background: transparent; color: var(--muted);
+    cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px; border-radius: 4px;
+  }
+  .pty-x:hover { background: var(--red-soft); color: var(--red); }
+  .xterm-host { flex: 1; min-height: 0; padding: 10px 12px; background: #ffffff; }
+
+  /* Console */
+  .term-wrap {
+    flex: 1; display: flex; flex-direction: column;
+    background: #f8fafc; border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; min-height: 0;
+  }
+  .term-bar {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    background: #f1f5f9; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap;
+  }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .cmd-chip {
+    background: #ffffff; border: 1px solid var(--border);
+    color: var(--muted); padding: 4px 9px; border-radius: 6px;
+    font-family: var(--mono); font-size: 11px; cursor: pointer;
+  }
+  .cmd-chip:hover { color: var(--blue); border-color: #93c5fd; }
+  .term-out {
+    flex: 1; padding: 14px; overflow-y: auto;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+    white-space: pre-wrap; word-break: break-word; color: #0f172a;
+  }
+  .term-in-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 14px; border-top: 1px solid var(--border); background: #ffffff;
+  }
+  .term-prompt { font-family: var(--mono); color: var(--green); font-weight: 700; }
+
+  /* Chat */
+  .chat-wrap {
+    flex: 1; display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; min-height: 0;
+  }
+  .chat-body { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .bubble-row { display: flex; flex-direction: column; max-width: 74%; }
+  .bubble-row.me { align-self: flex-end; align-items: flex-end; }
+  .bubble-row.other { align-self: flex-start; align-items: flex-start; }
+  .bubble {
+    padding: 9px 13px; border-radius: 12px; font-size: 13px; line-height: 1.45;
+    word-break: break-word;
+  }
+  .bubble-row.me .bubble { background: var(--blue); color: #fff; border-bottom-right-radius: 4px; }
+  .bubble-row.other .bubble { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+  .bubble-meta { font-size: 10.5px; color: var(--muted); margin-top: 4px; }
+
+  /* Inputs */
+  .input {
+    width: 100%; background: #ffffff; color: var(--text);
+    border: 1px solid #cbd5e1; border-radius: 8px;
+    padding: 9px 12px; font-size: 13px; font-family: inherit;
+    outline: none; transition: border-color .15s;
+  }
+  .input:focus { border-color: var(--blue); }
+  .input-mono { font-family: var(--mono); font-size: 12.5px; }
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
+  .field-full { grid-column: 1 / -1; }
+
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 99;
+    background: #ffffff; border: 1px solid #cbd5e1;
+    color: var(--text); padding: 10px 16px; border-radius: 10px;
+    font-size: 12.5px; box-shadow: 0 10px 25px rgba(15, 23, 42, 0.12);
+    opacity: 0; transform: translateY(8px); transition: all .2s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.2); border-radius: 99px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-left">
+        <svg width="28" height="28" viewBox="0 0 64 64" style="flex-shrink:0;border-radius:8px;box-shadow:0 2px 8px rgba(15,23,42,0.16)" aria-hidden="true">
+          <defs>
+            <linearGradient id="amG1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#6366F1"/></linearGradient>
+            <linearGradient id="amG2" x1="1" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2DD4BF"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient>
+          </defs>
+          <rect width="64" height="64" rx="16" fill="#080C17"/>
+          <polygon points="32,11 32,21 21,50 14,50" fill="url(#amG1)"/>
+          <polygon points="32,11 50,50 43,50 32,21" fill="url(#amG2)"/>
+          <polygon points="22,37 42,37 44,41 20,41" fill="#F8FAFC" fill-opacity="0.95"/>
+          <circle cx="32" cy="31" r="2.6" fill="#FFFFFF"/>
+        </svg>
+        <div>
+          <div class="brand-title" style="display:flex;align-items:center;gap:6px">AetherMesh <span id="dot" class="logo-dot"></span></div>
+          <div id="selfName" class="brand-sub">准备就绪</div>
+        </div>
+      </div>
+      <button id="connBtn" class="btn btn-sm btn-primary" onclick="toggleConnect()">连接</button>
+    </div>
+
+    <div class="sec-title">
+      <span>在线设备</span>
+      <span id="peerCount" class="pill pill-muted">0</span>
+    </div>
+    <div id="peerList" class="peer-list"></div>
+
+    <nav class="nav">
+      <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview', this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览与智能Agent</span>
+      </button>
+      <button class="nav-btn" data-tab="desktop" onclick="switchTab('desktop', this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        <span>远程桌面</span>
+      </button>
+      <button class="nav-btn" data-tab="console" onclick="switchTab('console', this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>远程终端</span>
+      </button>
+      <button class="nav-btn" data-tab="chat" onclick="switchTab('chat', this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>端到端聊天</span>
+      </button>
+      <button class="nav-btn" data-tab="settings" onclick="switchTab('settings', this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>网络与密钥设置</span>
+      </button>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span style="color:var(--muted);font-size:12px;">目标</span>
+        <strong id="selTarget" style="font-size:14px;max-width:150px;overflow:hidden;text-overflow:ellipsis;">未选择Agent</strong>
+        <span id="selRoute" class="pill pill-muted" style="max-width:210px;overflow:hidden;text-overflow:ellipsis;"></span>
+      </div>
+      <div class="topbar-right">
+        <span id="transportBadge" class="pill pill-muted">Real TCP</span>
+        <span id="tunBadge" class="pill pill-muted">TUN 未开</span>
+        <button id="tunTopBtn" class="btn btn-sm" onclick="toggleTUNQuick()">虚拟网卡</button>
+        <span id="agentBadge" class="pill pill-muted">Agent未开</span>
+        <button id="agentTopBtn" class="btn btn-sm" onclick="toggleAgentQuick()">Agent</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- Overview -->
+      <section id="view-overview" class="view active">
+        <div id="visiontcpBanner" style="display:none;background:#ffffff;border:1px solid #fde68a;border-left:3.5px solid #f59e0b;color:var(--text);border-radius:12px;padding:13px 16px;font-size:12.5px;line-height:1.5;align-items:center;justify-content:space-between;gap:14px;box-shadow:0 1px 2px rgba(15,23,42,0.03);">
+          <div>
+            <div style="font-weight:600;color:#92400e;">当前以普通用户权限运行，已自动退回 Real TCP</div>
+            <div id="visiontcpHintText" style="color:var(--muted);font-size:12px;margin-top:2px;"></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-shrink:0;">
+            <button id="installDaemonBtn" class="btn btn-sm btn-primary" onclick="installDaemonService()" style="display:none;">一次授权后台服务</button>
+            <button class="btn btn-sm" onclick="copySudoVisionTCP()">复制 sudo 命令</button>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-title">Mesh 网络状态</div>
+            <div id="kpiConn" class="card-big">离线</div>
+            <div id="kpiStatus" class="card-sub">等待连接去中心化盲中继网络</div>
+          </div>
+          <div class="card">
+            <div class="card-title">本地双协议Agent (SOCKS5 / HTTP)</div>
+            <div id="kpiAgent" class="card-big">未启动</div>
+            <div class="card-sub">
+              地址：<code style="font-family:var(--mono);color:var(--blue);">127.0.0.1:10808</code>
+              <button class="btn btn-sm" style="margin-left:6px;padding:2px 8px;" onclick="copyText('127.0.0.1:10808')">复制</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">当前选中Agent</div>
+            <div id="kpiTarget" class="card-big">—</div>
+            <div id="kpiTargetSub" class="card-sub">点击左侧设备即可切换目标</div>
+            <div id="kpiTargetVIP" class="card-sub" style="margin-top:4px;"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div>
+              <div class="card-title" style="margin-bottom:2px;">一键切换智能Agent出口Agent</div>
+              <div style="font-size:12px;color:var(--muted);">访问 <code style="font-family:var(--mono);">*.mesh:&lt;端口&gt;</code> 会自动直连对应设备；其它流量走下方选中的出口Agent</div>
+            </div>
+          </div>
+          <div id="exitGrid" class="exit-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">快捷操作</div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;">
+            <button class="btn btn-primary" onclick="switchTabByName('console')">打开当前Agent终端</button>
+            <button class="btn" onclick="runSysInfo()">查询Agent系统详情</button>
+            <button class="btn" onclick="switchTabByName('chat')">发送端到端消息</button>
+            <button class="btn" onclick="copyText('http://192.168.1.1')">复制路由器地址 192.168.1.1</button>
+            <button class="btn" onclick="copyMeshHost()">复制 .mesh 魔法域名</button>
+          </div>
+          <pre id="sysinfoBox" style="display:none;margin-top:12px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:12px;font-family:var(--mono);font-size:12px;color:#0f172a;overflow-x:auto;"></pre>
+        </div>
+      </section>
+
+      <!-- Remote Desktop -->
+      <section id="view-desktop" class="view">
+        <div class="term-wrap" style="background:#f8fafc;">
+          <div class="term-bar" style="padding:8px 12px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span style="font-size:12px;color:var(--muted);">目标：<strong id="desktopTargetName" style="color:var(--text);">未选择</strong></span>
+              <select id="desktopFPS" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                <option value="5">5 FPS</option>
+                <option value="8" selected>8 FPS</option>
+                <option value="15">15 FPS</option>
+              </select>
+              <select id="desktopQuality" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                <option value="45">流畅画质</option>
+                <option value="65" selected>均衡画质</option>
+                <option value="85">高清画质</option>
+              </select>
+              <button id="desktopToggleBtn" class="btn btn-sm btn-primary" onclick="toggleDesktop()">开始控制</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span id="desktopDimLabel" style="font-size:12px;color:var(--muted);">未连接画面</span>
+              <button class="btn btn-sm" onclick="fullscreenDesktop()">全屏</button>
+            </div>
+          </div>
+          <div id="desktopStage" style="flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;background:#e2e8f0;padding:8px;">
+            <canvas id="desktopCanvas" tabindex="0" style="max-width:100%;max-height:100%;background:#ffffff;border-radius:6px;box-shadow:0 2px 10px rgba(15,23,42,.1);outline:none;cursor:crosshair;"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- Console (Multi-Tab Interactive PTY) -->
+      <section id="view-console" class="view">
+        <div class="term-wrap" style="background:#ffffff;">
+          <div class="pty-tabs" id="ptyTabBar"></div>
+          <div class="term-bar" style="padding:7px 12px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span style="font-size:12px;color:var(--muted);">目标：<strong id="ptyTargetName" style="color:var(--text);">未选择</strong></span>
+              <select id="ptyShellSel" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                <option value="auto">auto</option>
+                <option value="pwsh">pwsh</option>
+                <option value="powershell">powershell</option>
+                <option value="cmd">cmd</option>
+                <option value="bash">bash</option>
+                <option value="sh">sh</option>
+                <option value="zsh">zsh</option>
+              </select>
+              <button class="btn btn-sm btn-primary" onclick="openNewPTY()">+ 新建终端</button>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn btn-sm" onclick="reconnectActivePTY()">恢复/重连</button>
+              <button class="btn btn-sm" onclick="if(term)term.clear()">清屏</button>
+            </div>
+          </div>
+          <div id="xtermHost" class="xterm-host"></div>
+        </div>
+      </section>
+
+      <!-- Chat -->
+      <section id="view-chat" class="view">
+        <div class="chat-wrap">
+          <div class="term-bar">
+            <span style="font-weight:600;">端到端加密聊天 — <span id="chatTargetLabel">未选择</span></span>
+            <span class="pill pill-green">AES-256-GCM E2E</span>
+          </div>
+          <div id="chatBody" class="chat-body"></div>
+          <div class="term-in-row">
+            <input id="chatInput" class="input" placeholder="输入消息并按回车发送..." onkeydown="if(event.key==='Enter'){sendChat();}" />
+            <button class="btn btn-primary" onclick="sendChat()">发送</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings -->
+      <section id="view-settings" class="view">
+        <div class="card">
+          <div class="card-title" style="font-size:14px;color:var(--text);margin-bottom:14px;">Agent身份与去中心化网络配置</div>
+          <div class="form-grid">
+            <div class="field field-full">
+              <label>个人主密钥 (UserKey — 同密钥设备自动全互通)</label>
+              <div style="display:flex;gap:8px;">
+                <input id="cfgKey" type="password" class="input input-mono" />
+                <button class="btn" onclick="toggleKeyVis()">显示/隐藏</button>
+                <button class="btn" onclick="copyUserKey()">复制</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>本机Agent名称 (Node Name)</label>
+              <input id="cfgName" class="input" />
+            </div>
+            <div class="field">
+              <label>本地Agent监听地址</label>
+              <input id="cfgAgentListen" class="input input-mono" />
+            </div>
+            <div class="field field-full">
+              <label>好友 / 单向受控密钥 (每行或逗号分隔，支持 :chat / :tcp / :control / :all)</label>
+              <input id="cfgTrust" class="input input-mono" placeholder="例如：aether-peer-xxx:control" />
+            </div>
+            <div class="field field-full">
+              <label>去中心化引导通道 (Bonjour mDNS / BT Mainline DHT / WebTorrent WSS)</label>
+              <input id="cfgSignals" class="input input-mono" />
+            </div>
+            <div class="field field-full">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:500;">
+                <input id="cfgDisableLAN" type="checkbox" style="width:15px;height:15px;" />
+                <span>静默局域网发现（在严格企业内网关闭 mDNS 局域网广播，仅走公网加密引导）</span>
+              </label>
+            </div>
+            <div class="field">
+              <label>TURN 兜底服务器 (可选)</label>
+              <input id="cfgTurn" class="input input-mono" />
+            </div>
+            <div class="field">
+              <label>TURN 账号 / 密码</label>
+              <div style="display:flex;gap:8px;">
+                <input id="cfgTurnUser" class="input input-mono" placeholder="user" />
+                <input id="cfgTurnPass" type="password" class="input input-mono" placeholder="pass" />
+              </div>
+            </div>
+          </div>
+          <div style="margin-top:16px;display:flex;gap:10px;align-items:center;justify-content:space-between;">
+            <button class="btn btn-primary" onclick="saveAndReconnect()">保存并重新连接</button>
+          </div>
+        </div>
+        <div id="advancedDesktopCard" class="card" style="display:none;">
+          <div class="card-title" style="font-size:14px;color:var(--text);margin-bottom:6px;">高级设置与桌面外观</div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:14px;">管理桌面外观动效与一次授权系统后台特权服务（VisionTCP + 虚拟网卡免重复提权）。</div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+            <button id="replayDockBtn" class="btn" onclick="replayDockBreakout()" style="display:none;">重播 Dock 破狱动画</button>
+            <button id="installDaemonSettingsBtn" class="btn btn-primary" onclick="installDaemonService()" style="display:none;">一次授权后台服务</button>
+            <button id="uninstallDaemonBtn" class="btn btn-danger" onclick="uninstallDaemonService()" style="display:none;">卸载系统后台服务</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let state = { connected: false, peers: [], chats: [], agent_active: false, agent_listen: '127.0.0.1:10808', agent_exit: '' };
+let selectedNode = '';
+let settingsLoaded = false;
+let cmdHistory = [];
+let histIdx = -1;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.remove('show'), 2400);
+}
+
+function copyText(txt) {
+  if (!txt) return;
+  navigator.clipboard.writeText(txt).then(() => toast('已复制：' + txt.slice(0, 48)));
+}
+
+function copyMeshHost() {
+  if (!selectedNode) return toast('请先选择Agent');
+  copyText(selectedNode + '.mesh');
+}
+
+let currentTab = 'overview';
+function switchTab(name, btn) {
+  currentTab = name;
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.getElementById('view-' + name).classList.add('active');
+  if (name === 'console') {
+    setTimeout(() => {
+      initXTerm();
+      fitAndResizePTY();
+      syncRemotePTY(selectedNode);
+    }, 30);
+  }
+}
+
+function switchTabByName(name) {
+  const btn = document.querySelector('.nav-btn[data-tab="' + name + '"]');
+  switchTab(name, btn);
+}
+
+function toggleKeyVis() {
+  const el = document.getElementById('cfgKey');
+  el.type = el.type === 'password' ? 'text' : 'password';
+}
+
+function copyUserKey() {
+  const val = document.getElementById('cfgKey').value;
+  if (!val || val === '***') {
+    return toast('密钥已隐藏，无法直接复制');
+  }
+  copyText(val);
+}
+
+function getAetherToken() {
+  const m = document.cookie.match(/(?:^|;\s*)aether_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
+async function api(url, body) {
+  const token = getAetherToken();
+  const headers = token ? { 'X-Aether-Token': token } : {};
+  const opt = body
+    ? { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : { headers };
+  const res = await fetch(url, opt);
+  return await res.json();
+}
+
+function selectPeer(id) {
+  selectedNode = id;
+  document.getElementById('sysinfoBox').style.display = 'none';
+  render();
+  if (state.connected) {
+    syncRemotePTY(id);
+  }
+}
+
+async function toggleConnect() {
+  if (state.connected) {
+    await api('/api/disconnect', {});
+    toast('已断开 Mesh 连接');
+    refresh();
+  } else {
+    await saveAndReconnect();
+  }
+}
+
+async function saveAndReconnect() {
+  const cfg = {
+    user_key: document.getElementById('cfgKey').value.trim(),
+    node_name: document.getElementById('cfgName').value.trim(),
+    trust_raw: document.getElementById('cfgTrust').value.trim(),
+    signal_urls: document.getElementById('cfgSignals').value.trim(),
+    turn_server: document.getElementById('cfgTurn').value.trim(),
+    turn_user: document.getElementById('cfgTurnUser').value.trim(),
+    turn_pass: document.getElementById('cfgTurnPass').value.trim(),
+    agent_listen: document.getElementById('cfgAgentListen').value.trim() || '127.0.0.1:10808',
+    agent_exit: state.agent_exit || (state.config && state.config.agent_exit) || '',
+    disable_lan: !!document.getElementById('cfgDisableLAN').checked
+  };
+  const r = await api('/api/connect', cfg);
+  if (r.error) return toast('连接失败：' + r.error);
+  toast('正在连接去中心化 Mesh...');
+  setTimeout(refresh, 800);
+}
+
+async function setExit(exitNode) {
+  if (!state.connected) return toast('请先连接 Mesh');
+  const listen = document.getElementById('cfgAgentListen').value.trim() || state.agent_listen || '127.0.0.1:10808';
+  const r = await api('/api/agent', { action: 'switch', listen, exit: exitNode });
+  if (r.error) return toast(r.error);
+  toast('已切换Agent出口：' + (exitNode || '直连无出口'));
+  refresh();
+}
+
+async function toggleTUNQuick() {
+  if (!state.connected) return toast('请先连接 Mesh');
+  const action = state.tun_active ? 'stop' : 'start';
+  const r = await api('/api/tun', { action });
+  if (r.error) return toast(r.error);
+  toast(state.tun_active ? '已关闭虚拟网卡' : ('虚拟网卡已上线：' + (r.virtual_ip || '10.24.x.y') + ' (' + (r.tun_iface || '') + ')'));
+  refresh();
+}
+
+async function toggleAgentQuick() {
+  if (state.agent_active) {
+    await api('/api/agent', { action: 'stop' });
+    toast('已停止本地智能Agent');
+  } else {
+    const r = await api('/api/agent', { action: 'start', listen: state.agent_listen || '127.0.0.1:10808', exit: state.agent_exit || '' });
+    if (r.error) return toast(r.error);
+    toast('智能Agent已开启');
+  }
+  refresh();
+}
+
+let ptyTabs = [];
+let activePtyId = '';
+let term = null;
+let fitAddon = null;
+let ptyWS = null;
+
+function initXTerm() {
+  if (term || typeof Terminal === 'undefined') return;
+  term = new Terminal({
+    cursorBlink: true,
+    fontSize: 13,
+    fontFamily: '"SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
+    theme: {
+      background: '#ffffff',
+      foreground: '#0f172a',
+      cursor: '#2563eb',
+      selectionBackground: 'rgba(37, 99, 235, 0.2)',
+      black: '#0f172a', red: '#dc2626', green: '#059669', yellow: '#d97706',
+      blue: '#2563eb', magenta: '#9333ea', cyan: '#0891b2', white: '#e2e8f0',
+      brightBlack: '#64748b', brightRed: '#ef4444', brightGreen: '#10b981', brightYellow: '#f59e0b',
+      brightBlue: '#3b82f6', brightMagenta: '#a855f7', brightCyan: '#06b6d4', brightWhite: '#f8fafc',
+    }
+  });
+  fitAddon = new FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(document.getElementById('xtermHost'));
+  term.writeln('\x1b[90m点击上方「+ 新建终端」打开交互式远端 Shell，切页或重开窗口均会自动恢复历史会话。\x1b[0m');
+  term.onData(data => {
+    if (ptyWS && ptyWS.readyState === WebSocket.OPEN) {
+      ptyWS.send(JSON.stringify({ type: 'input', data }));
+    }
+  });
+  window.addEventListener('resize', () => fitAndResizePTY());
+}
+
+function fitAndResizePTY() {
+  if (!fitAddon || !term) return;
+  try {
+    fitAddon.fit();
+    if (ptyWS && ptyWS.readyState === WebSocket.OPEN) {
+      ptyWS.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+    }
+  } catch (e) {}
+}
+
+function escHTML(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function renderPTYTabs() {
+  const bar = document.getElementById('ptyTabBar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  if (ptyTabs.length === 0) {
+    bar.innerHTML = '<span style="font-size:12px;color:var(--muted);padding:4px 6px;">暂无打开的交互式终端</span>';
+    return;
+  }
+  ptyTabs.forEach(t => {
+    const tab = document.createElement('div');
+    tab.className = 'pty-tab' + (t.id === activePtyId ? ' active' : '');
+    tab.onclick = () => attachPTYTab(t.id);
+    const dotCls = t.alive ? 'pty-dot' : 'pty-dot dead';
+    tab.innerHTML = `<span class="${dotCls}"></span><span>${escHTML(t.target)} (${escHTML(t.shell)})</span>`;
+    const xBtn = document.createElement('button');
+    xBtn.className = 'pty-x';
+    xBtn.textContent = '×';
+    xBtn.onclick = e => { e.stopPropagation(); closePTYTab(t.id); };
+    tab.appendChild(xBtn);
+    bar.appendChild(tab);
+  });
+}
+
+let syncPTYInFlight = false;
+async function syncRemotePTY(target) {
+  const t = target || selectedNode;
+  if (!state.connected || !t || syncPTYInFlight) return loadPTYTabs();
+  syncPTYInFlight = true;
+  try {
+    const cols = term ? term.cols : 100;
+    const rows = term ? term.rows : 30;
+    const r = await api('/api/pty/sync', { target: t, cols, rows });
+    ptyTabs = r.tabs || [];
+    renderPTYTabs();
+    const activeTab = ptyTabs.find(x => x.id === activePtyId);
+    if (!activeTab || (target && activeTab.target !== target && ptyTabs.some(x => x.target === target && x.alive))) {
+      const candidate = ptyTabs.find(x => x.target === t && x.alive) || ptyTabs.find(x => x.alive) || ptyTabs[ptyTabs.length - 1];
+      if (candidate) {
+        attachPTYTab(candidate.id);
+      }
+    }
+  } catch (e) {} finally {
+    syncPTYInFlight = false;
+  }
+}
+
+async function loadPTYTabs() {
+  try {
+    const r = await api('/api/pty/list');
+    ptyTabs = r.tabs || [];
+    renderPTYTabs();
+    if (ptyTabs.length > 0 && (!activePtyId || !ptyTabs.find(t => t.id === activePtyId))) {
+      attachPTYTab(ptyTabs[ptyTabs.length - 1].id);
+    }
+  } catch (e) {}
+}
+
+async function openNewPTY() {
+  if (!selectedNode) return toast('请先在左侧选择一台设备');
+  initXTerm();
+  fitAndResizePTY();
+  const shell = document.getElementById('ptyShellSel').value || 'auto';
+  const cols = term ? term.cols : 100;
+  const rows = term ? term.rows : 30;
+  toast('正在打开 ' + selectedNode + ' 交互式终端...');
+  const r = await api('/api/pty/open', { target: selectedNode, shell, cols, rows });
+  if (r.error) return toast('打开终端失败：' + r.error);
+  await loadPTYTabs();
+  attachPTYTab(r.tab.id);
+}
+
+function attachPTYTab(id) {
+  activePtyId = id;
+  renderPTYTabs();
+  initXTerm();
+  if (ptyWS) {
+    try { ptyWS.close(); } catch (e) {}
+    ptyWS = null;
+  }
+  term.reset();
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const token = getAetherToken();
+  const ws = new WebSocket(
+    proto + location.host + '/api/pty/ws?id=' + encodeURIComponent(id) + '&token=' + encodeURIComponent(token)
+  );
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    fitAndResizePTY();
+    term.focus();
+  };
+  ws.onmessage = ev => {
+    if (ev.data instanceof ArrayBuffer) {
+      term.write(new Uint8Array(ev.data));
+    } else {
+      term.write(ev.data);
+    }
+  };
+  ptyWS = ws;
+}
+
+function reconnectActivePTY() {
+  if (!activePtyId) return loadPTYTabs();
+  attachPTYTab(activePtyId);
+  toast('已恢复终端会话并回放历史输出');
+}
+
+async function closePTYTab(id) {
+  await api('/api/pty/close', { id });
+  if (activePtyId === id) {
+    activePtyId = '';
+    if (ptyWS) { try { ptyWS.close(); } catch (e) {} ptyWS = null; }
+    if (term) term.reset();
+  }
+  loadPTYTabs();
+}
+
+async function runSysInfo() {
+  if (!selectedNode) return toast('请先选择设备');
+  const box = document.getElementById('sysinfoBox');
+  box.style.display = 'block';
+  box.textContent = '正在查询 ' + selectedNode + ' 系统信息...';
+  const r = await api('/api/sysinfo', { target: selectedNode });
+  box.textContent = JSON.stringify(r, null, 2);
+}
+
+async function sendChat() {
+  const input = document.getElementById('chatInput');
+  const text = input.value.trim();
+  if (!text) return;
+  if (!selectedNode) return toast('请先在左侧选择聊天对象');
+  input.value = '';
+  const r = await api('/api/chat', { target: selectedNode, text });
+  if (r.error) return toast('发送失败：' + r.error);
+  refresh();
+}
+
+function copySudoVisionTCP() {
+  const cmd = 'sudo ' + (navigator.platform.indexOf('Mac') >= 0
+    ? '/Users/admin/.gemini/antigravity/scratch/winassist/dist/darwin-arm64/AetherMesh.app/Contents/MacOS/aethermesh-gui'
+    : 'aethermesh-gui');
+  if (navigator.clipboard) navigator.clipboard.writeText(cmd);
+  toast('已复制 root 提权启动命令');
+}
+
+async function installDaemonService() {
+  const btn = document.getElementById('installDaemonBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '等待系统授权...'; }
+  try {
+    const r = await api('/api/service/install', {});
+    if (r && r.error) {
+      toast('授权失败：' + r.error);
+      if (btn) { btn.disabled = false; btn.textContent = '一次授权后台服务'; }
+      return;
+    }
+    toast('请在系统弹窗完成 Touch ID / 密码授权...');
+    const waitStart = Date.now();
+    const poll = setInterval(async () => {
+      if (Date.now() - waitStart > 45000) {
+        clearInterval(poll);
+        if (btn) { btn.disabled = false; btn.textContent = '一次授权后台服务'; }
+        return;
+      }
+      try {
+        const res = await fetch('/', { cache: 'no-store' });
+        if (res.ok) {
+          clearInterval(poll);
+          location.reload();
+        }
+      } catch (e) {}
+    }, 800);
+  } catch (e) {
+    toast('请求失败');
+    if (btn) { btn.disabled = false; btn.textContent = '一次授权后台服务'; }
+  }
+}
+
+async function uninstallDaemonService() {
+  const r = await api('/api/service/uninstall', {});
+  if (r && r.error) return toast('卸载失败：' + r.error);
+  toast('已卸载系统后台服务');
+  refresh();
+}
+
+async function replayDockBreakout() {
+  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.replayDock) {
+    window.webkit.messageHandlers.replayDock.postMessage(null);
+    toast('已触发 Dock 破狱动画');
+    return;
+  }
+  const r = await api('/api/dock/replay', {});
+  if (r && r.error) return toast('无法重播：' + r.error);
+  toast('已触发 Dock 破狱动画');
+}
+
+function render() {
+  const trBadge = document.getElementById('transportBadge');
+  if (trBadge) {
+    trBadge.textContent = state.visiontcp_supported ? 'VisionTCP 就绪' : 'Real TCP';
+    trBadge.className = 'pill ' + (state.visiontcp_supported ? 'pill-green' : 'pill-amber');
+  }
+  const instBtn = document.getElementById('installDaemonBtn');
+  if (instBtn) {
+    instBtn.style.display = (state.service && state.service.supported && !state.visiontcp_supported) ? 'inline-flex' : 'none';
+  }
+  const advCard = document.getElementById('advancedDesktopCard');
+  if (advCard) {
+    advCard.style.display = (state.service && state.service.supported) ? 'block' : 'none';
+  }
+  const replayBtn = document.getElementById('replayDockBtn');
+  if (replayBtn) {
+    replayBtn.style.display = (navigator.platform && navigator.platform.indexOf('Mac') >= 0) ? 'inline-flex' : 'none';
+  }
+  const instSettingsBtn = document.getElementById('installDaemonSettingsBtn');
+  if (instSettingsBtn) {
+    instSettingsBtn.style.display = (state.service && state.service.supported && !state.visiontcp_supported) ? 'inline-flex' : 'none';
+  }
+  const uninstBtn = document.getElementById('uninstallDaemonBtn');
+  if (uninstBtn) {
+    uninstBtn.style.display = (state.service && state.service.installed) ? 'inline-flex' : 'none';
+  }
+  const ftBanner = document.getElementById('visiontcpBanner');
+  const ftHint = document.getElementById('visiontcpHintText');
+  if (ftBanner && ftHint) {
+    if (!state.visiontcp_supported && state.visiontcp_hint) {
+      ftHint.textContent = state.visiontcp_hint;
+      ftBanner.style.display = 'flex';
+    } else {
+      ftBanner.style.display = 'none';
+    }
+  }
+  const dot = document.getElementById('dot');
+  const connBtn = document.getElementById('connBtn');
+  dot.className = 'logo-dot' + (state.connected ? ' online' : '');
+  connBtn.textContent = state.connected ? '断开' : '连接';
+  connBtn.className = 'btn btn-sm ' + (state.connected ? 'btn-danger' : 'btn-primary');
+  document.getElementById('selfName').textContent = state.connected ? (state.node_id + ' · 在线') : '未连接';
+
+  const peers = state.peers || [];
+  if (!selectedNode && peers.length > 0) selectedNode = peers[0].node_id;
+  document.getElementById('peerCount').textContent = peers.length;
+
+  const list = document.getElementById('peerList');
+  list.innerHTML = '';
+  peers.forEach(p => {
+    const btn = document.createElement('button');
+    btn.className = 'peer-card' + (p.node_id === selectedNode ? ' active' : '');
+    btn.onclick = () => selectPeer(p.node_id);
+
+    const hopPill = p.direct
+      ? (p.lan ? '<span class="pill pill-green">局域网直连</span>' : '<span class="pill pill-green">直连 1跳</span>')
+      : (p.hops > 0 ? '<span class="pill pill-amber">中继 ' + Number(p.hops) + '跳</span>' : '<span class="pill pill-muted">等待打洞</span>');
+
+    let rolePill = '<span class="pill pill-blue">自有</span>';
+    if (p.friend) {
+      rolePill = p.scope === 'control' ? '<span class="pill pill-amber">单向受控</span>' : '<span class="pill pill-muted">好友:' + escHTML(p.scope) + '</span>';
+    }
+
+    btn.innerHTML = `
+      <div class="peer-top">
+        <span class="peer-name">${escHTML(p.node_id)}</span>
+        ${hopPill}
+      </div>
+      <div class="peer-meta">
+        <span>${escHTML(p.os || '?')}/${escHTML(p.arch || '?')}</span>
+        ${p.virtual_ip ? '<span style="font-family:var(--mono);color:var(--blue);">' + escHTML(p.virtual_ip) + '</span>' : ''}
+        ${rolePill}
+      </div>`;
+    list.appendChild(btn);
+  });
+
+  const selPeer = peers.find(p => p.node_id === selectedNode);
+  document.getElementById('selTarget').textContent = selectedNode || '未选择Agent';
+  document.getElementById('chatTargetLabel').textContent = selectedNode || '未选择';
+  const ptEl = document.getElementById('ptyTargetName');
+  if (ptEl) ptEl.textContent = selectedNode || '未选择';
+  const dtEl = document.getElementById('desktopTargetName');
+  if (dtEl) dtEl.textContent = selectedNode || '未选择';
+  const selRoute = document.getElementById('selRoute');
+  if (selPeer) {
+    selRoute.textContent = selPeer.direct ? (selPeer.lan ? '局域网直连' : '直连 P2P') : (selPeer.route && selPeer.route.length ? selPeer.route.join(' → ') : '多跳中继');
+    selRoute.className = 'pill ' + (selPeer.direct ? 'pill-green' : 'pill-amber');
+  } else {
+    selRoute.textContent = '';
+    selRoute.className = 'pill pill-muted';
+  }
+
+  document.getElementById('kpiConn').textContent = state.connected ? ('在线 · ' + peers.length + ' 台设备') : '离线';
+  document.getElementById('kpiStatus').textContent = (state.status || '') + (state.virtual_ip ? (' · 本机虚拟IP ' + state.virtual_ip) : '');
+  document.getElementById('kpiTarget').textContent = selectedNode || '—';
+  document.getElementById('kpiTargetSub').textContent = selPeer ? ((selPeer.os || '') + '/' + (selPeer.arch || '') + ' · 魔法域名 ' + selPeer.node_id + '.mesh') : '点击左侧设备即可切换';
+  const vipEl = document.getElementById('kpiTargetVIP');
+  vipEl.textContent = '';
+  if (selPeer && selPeer.virtual_ip) {
+    vipEl.appendChild(document.createTextNode('虚拟 IP：'));
+    const code = document.createElement('code');
+    code.style.cssText = 'font-family:var(--mono);color:var(--blue);';
+    code.textContent = selPeer.virtual_ip;
+    vipEl.appendChild(code);
+    const cpBtn = document.createElement('button');
+    cpBtn.className = 'btn btn-sm';
+    cpBtn.style.cssText = 'margin-left:6px;padding:1px 7px;';
+    cpBtn.textContent = '复制';
+    cpBtn.onclick = () => copyText(selPeer.virtual_ip);
+    vipEl.appendChild(cpBtn);
+  }
+
+  const tunBadge = document.getElementById('tunBadge');
+  const tunBtn = document.getElementById('tunTopBtn');
+  if (state.tun_active) {
+    tunBadge.textContent = (state.tun_iface || 'TUN') + ' 运行中';
+    tunBadge.className = 'pill pill-green';
+    tunBtn.textContent = '关闭网卡';
+  } else {
+    tunBadge.textContent = 'TUN 未开';
+    tunBadge.className = 'pill pill-muted';
+    tunBtn.textContent = '开启网卡';
+  }
+
+  const agentBadge = document.getElementById('agentBadge');
+  const agentBtn = document.getElementById('agentTopBtn');
+  if (state.agent_active) {
+    const ex = state.agent_exit || '直连';
+    agentBadge.textContent = 'Agent: ' + ex;
+    agentBadge.className = 'pill pill-green';
+    agentBtn.textContent = '停止Agent';
+    document.getElementById('kpiAgent').textContent = '运行中 → ' + ex;
+  } else {
+    agentBadge.textContent = 'Agent未开';
+    agentBadge.className = 'pill pill-muted';
+    agentBtn.textContent = '开启Agent';
+    document.getElementById('kpiAgent').textContent = '已停止';
+  }
+
+  // Exit switcher chips
+  const eg = document.getElementById('exitGrid');
+  eg.innerHTML = '';
+  const mkChip = (label, val) => {
+    const b = document.createElement('button');
+    b.className = 'exit-chip' + ((state.agent_exit || '') === val ? ' active' : '');
+    b.textContent = label;
+    b.onclick = () => setExit(val);
+    eg.appendChild(b);
+  };
+  mkChip('直连 (仅 *.mesh 走 Mesh)', '');
+  peers.forEach(p => mkChip(p.node_id + (p.os ? ' (' + p.os + ')' : ''), p.node_id));
+
+  // Chat messages
+  const cb = document.getElementById('chatBody');
+  const prevLen = cb.dataset.len | 0;
+  const chats = state.chats || [];
+  if (chats.length !== prevLen) {
+    cb.dataset.len = chats.length;
+    cb.innerHTML = '';
+    chats.forEach(m => {
+      const isMe = m.from === state.node_id;
+      const row = document.createElement('div');
+      row.className = 'bubble-row ' + (isMe ? 'me' : 'other');
+      const ts = new Date(m.timestamp).toLocaleTimeString();
+      row.innerHTML = `<div class="bubble">${escHTML(m.text)}</div><div class="bubble-meta">${escHTML(m.from)} → ${escHTML(m.to)} · ${escHTML(ts)}</div>`;
+      cb.appendChild(row);
+    });
+    cb.scrollTop = cb.scrollHeight;
+  }
+
+  if (!settingsLoaded && state.config) {
+    settingsLoaded = true;
+    const cfgKeyEl = document.getElementById('cfgKey');
+    const cfgTrustEl = document.getElementById('cfgTrust');
+    const cfgTurnPassEl = document.getElementById('cfgTurnPass');
+    cfgKeyEl.value = state.config.user_key || '';
+    if (state.config.has_user_key) {
+      cfgKeyEl.placeholder = '已配置密钥（保持 *** 不变）';
+    }
+    document.getElementById('cfgName').value = state.config.node_name || '';
+    cfgTrustEl.value = state.config.trust_raw || '';
+    if (state.config.has_trust_raw) {
+      cfgTrustEl.placeholder = '已配置受控密钥（保持 *** 不变）';
+    }
+    document.getElementById('cfgSignals').value = state.config.signal_urls || '';
+    document.getElementById('cfgTurn').value = state.config.turn_server || '';
+    document.getElementById('cfgTurnUser').value = state.config.turn_user || '';
+    cfgTurnPassEl.value = state.config.turn_pass || '';
+    if (state.config.has_turn_pass) {
+      cfgTurnPassEl.placeholder = '已配置密码（保持 *** 不变）';
+    }
+    document.getElementById('cfgAgentListen').value = state.config.agent_listen || '127.0.0.1:10808';
+    document.getElementById('cfgDisableLAN').checked = !!state.config.disable_lan;
+  }
+}
+
+async function refresh() {
+  try {
+    state = await api('/api/state');
+    render();
+  } catch (e) {}
+}
+
+let desktopWS = null;
+let desktopActive = false;
+let desktopMoveAt = 0;
+
+function sendDesktopInput(ev) {
+  if (desktopWS && desktopWS.readyState === WebSocket.OPEN) {
+    desktopWS.send(JSON.stringify(ev));
+  }
+}
+
+function normCoords(canvas, e) {
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return { x: 0, y: 0 };
+  const x = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  const y = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+  return { x, y };
+}
+
+(function bindDesktopCanvas() {
+  const c = document.getElementById('desktopCanvas');
+  if (!c) return;
+  c.addEventListener('contextmenu', e => e.preventDefault());
+  c.addEventListener('mousemove', e => {
+    if (!desktopActive) return;
+    const now = Date.now();
+    if (now - desktopMoveAt < 30) return;
+    desktopMoveAt = now;
+    const p = normCoords(c, e);
+    sendDesktopInput({ kind: 'move', x: p.x, y: p.y });
+  });
+  c.addEventListener('mousedown', e => {
+    if (!desktopActive) return;
+    c.focus();
+    const p = normCoords(c, e);
+    sendDesktopInput({ kind: 'down', x: p.x, y: p.y, button: e.button });
+  });
+  c.addEventListener('mouseup', e => {
+    if (!desktopActive) return;
+    const p = normCoords(c, e);
+    sendDesktopInput({ kind: 'up', x: p.x, y: p.y, button: e.button });
+  });
+  c.addEventListener('wheel', e => {
+    if (!desktopActive) return;
+    e.preventDefault();
+    const p = normCoords(c, e);
+    sendDesktopInput({ kind: 'wheel', x: p.x, y: p.y, delta_y: Math.round(e.deltaY) });
+  }, { passive: false });
+  c.addEventListener('keydown', e => {
+    if (!desktopActive) return;
+    e.preventDefault();
+    sendDesktopInput({ kind: 'key', key: e.key, pressed: true });
+  });
+  c.addEventListener('keyup', e => {
+    if (!desktopActive) return;
+    e.preventDefault();
+    sendDesktopInput({ kind: 'key', key: e.key, pressed: false });
+  });
+})();
+
+async function toggleDesktop() {
+  const btn = document.getElementById('desktopToggleBtn');
+  if (desktopActive) {
+    desktopActive = false;
+    if (desktopWS) { try { desktopWS.close(); } catch (e) {} desktopWS = null; }
+    await api('/api/desktop/stop', { target: selectedNode });
+    btn.textContent = '开始控制';
+    btn.className = 'btn btn-sm btn-primary';
+    document.getElementById('desktopDimLabel').textContent = '已断开';
+    return;
+  }
+  if (!selectedNode) return toast('请先在左侧选择一台设备');
+  const fps = parseInt(document.getElementById('desktopFPS').value, 10) || 8;
+  const quality = parseInt(document.getElementById('desktopQuality').value, 10) || 65;
+  toast('正在请求 ' + selectedNode + ' 桌面画面...');
+  const r = await api('/api/desktop/start', { target: selectedNode, fps, quality, max_width: 1280 });
+  if (r.error) return toast('连接桌面失败：' + r.error);
+
+  const canvas = document.getElementById('desktopCanvas');
+  const ctx = canvas.getContext('2d');
+  if (r.session && r.session.width && r.session.height) {
+    canvas.width = r.session.width;
+    canvas.height = r.session.height;
+    document.getElementById('desktopDimLabel').textContent = r.session.width + '×' + r.session.height + ' · ' + fps + ' FPS';
+  }
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const tok = encodeURIComponent(getAetherToken());
+  const ws = new WebSocket(proto + location.host + '/api/desktop/ws?token=' + tok);
+  ws.binaryType = 'blob';
+  ws.onmessage = async ev => {
+    try {
+      const bmp = await createImageBitmap(ev.data);
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        document.getElementById('desktopDimLabel').textContent = bmp.width + '×' + bmp.height + ' · ' + fps + ' FPS';
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+    } catch (err) {}
+  };
+  ws.onclose = () => {
+    if (desktopActive) {
+      desktopActive = false;
+      btn.textContent = '开始控制';
+      btn.className = 'btn btn-sm btn-primary';
+    }
+  };
+  desktopWS = ws;
+  desktopActive = true;
+  btn.textContent = '断开画面';
+  btn.className = 'btn btn-sm btn-danger';
+  canvas.focus();
+}
+
+function fullscreenDesktop() {
+  const el = document.getElementById('desktopStage');
+  if (el && el.requestFullscreen) el.requestFullscreen();
+}
+
+refresh();
+loadPTYTabs();
+setInterval(refresh, 1500);
+setInterval(() => {
+  if (currentTab === 'console' && state.connected && selectedNode) {
+    syncRemotePTY(selectedNode);
+  }
+}, 3000);
+</script>
+</body>
+</html>

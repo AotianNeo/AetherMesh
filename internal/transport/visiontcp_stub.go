@@ -1,0 +1,36 @@
+//go:build !linux && !darwin
+
+package transport
+
+import (
+	"context"
+	"net"
+)
+
+// VisionTCPSupported returns false on non-Linux/non-macOS platforms (auto-falls back to Real TCP).
+func VisionTCPSupported() bool {
+	return false
+}
+
+// VisionTCPPrivilegeHint explains why VisionTCP fell back on this platform.
+func VisionTCPPrivilegeHint() string {
+	return "VisionTCP requires Administrator privileges + WinDivert on this platform (currently using Real TCP fallback)."
+}
+
+// VisionTCPListener stub on non-Linux platforms.
+type VisionTCPListener struct{}
+
+func (f *VisionTCPListener) Port() uint16               { return 0 }
+func (f *VisionTCPListener) Accept() (FrameConn, error) { return nil, ErrVisionTCPNotSupported }
+func (f *VisionTCPListener) Close() error               { return nil }
+
+// ListenVisionTCP returns ErrVisionTCPNotSupported on non-Linux platforms.
+func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
+	return nil, ErrVisionTCPNotSupported
+}
+
+// DialVisionTCP returns ErrVisionTCPNotSupported on non-Linux platforms.
+func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
+	_ = net.IPv4zero
+	return nil, "", ErrVisionTCPNotSupported
+}

@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="fRibbonLeft" x1="20%" y1="10%" x2="75%" y2="92%">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="22%" stop-color="#38BDF8"/>
+      <stop offset="68%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+
+    <linearGradient id="fRibbonRight" x1="80%" y1="10%" x2="30%" y2="92%">
+      <stop offset="0%" stop-color="#CCFBF1"/>
+      <stop offset="26%" stop-color="#2DD4BF"/>
+      <stop offset="70%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+
+    <linearGradient id="fBridge" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+
+    <linearGradient id="orbitCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+
+    <radialGradient id="fGlow" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.32"/>
+      <stop offset="65%" stop-color="#6366F1" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Pure transparent canvas: NO squircle background box -->
+  <circle cx="512" cy="512" r="400" fill="url(#fGlow)"/>
+
+  <!-- Wide protruding tilted orbital plasma rings breaking rectangular bounds -->
+  <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(-24 512 548)" fill="none" stroke="#0B1120" stroke-width="26" stroke-opacity="0.68"/>
+  <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(-24 512 548)" fill="none" stroke="url(#orbitCyan)" stroke-width="11"/>
+
+  <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(24 512 548)" fill="none" stroke="#0B1120" stroke-width="26" stroke-opacity="0.62"/>
+  <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(24 512 548)" fill="none" stroke="#2DD4BF" stroke-opacity="0.92" stroke-width="9"/>
+
+  <!-- Sculpted obsidian titanium backing for razor-sharp contrast on light & dark wallpapers -->
+  <polygon points="512,76 892,892 712,892 512,418 312,892 132,892" fill="#060A14" stroke="#0F172A" stroke-width="18" stroke-linejoin="round"/>
+
+  <!-- Left crystalline prism wing -->
+  <polygon points="512,96 512,296 300,872 154,872" fill="url(#fRibbonLeft)"/>
+  <polygon points="512,96 512,188 228,872 154,872" fill="#FFFFFF" fill-opacity="0.22"/>
+
+  <!-- Right crystalline prism wing -->
+  <polygon points="512,96 870,872 724,872 512,296" fill="url(#fRibbonRight)"/>
+  <polygon points="512,188 512,296 724,872 790,872" fill="#020617" fill-opacity="0.34"/>
+
+  <!-- Suspended hyper-bridge -->
+  <polygon points="334,624 690,624 728,696 296,696" fill="url(#fBridge)"/>
+  <polygon points="334,624 690,624 704,648 320,648" fill="#FFFFFF" fill-opacity="0.52"/>
+
+  <!-- Inner obsidian void prism -->
+  <polygon points="512,358 638,624 386,624" fill="#050811" stroke="#38BDF8" stroke-width="4"/>
+
+  <!-- Inner constellation & radiant core -->
+  <line x1="512" y1="96" x2="512" y2="514" stroke="#E0F2FE" stroke-width="4" stroke-opacity="0.85"/>
+  <line x1="512" y1="514" x2="314" y2="660" stroke="#E0F2FE" stroke-width="4" stroke-opacity="0.85"/>
+  <line x1="512" y1="514" x2="710" y2="660" stroke="#E0F2FE" stroke-width="4" stroke-opacity="0.85"/>
+
+  <circle cx="512" cy="96" r="16" fill="#FFFFFF" stroke="#38BDF8" stroke-width="4"/>
+  <circle cx="512" cy="514" r="18" fill="#FFFFFF" stroke="#38BDF8" stroke-width="5"/>
+  <circle cx="227" cy="872" r="13" fill="#7DD3FC" stroke="#060A14" stroke-width="4"/>
+  <circle cx="797" cy="872" r="13" fill="#5EEAD4" stroke="#060A14" stroke-width="4"/>
+
+  <!-- Orbital satellites protruding at left/right extremes -->
+  <circle cx="928" cy="364" r="18" fill="#2DD4BF" stroke="#060A14" stroke-width="5"/>
+  <circle cx="96" cy="364" r="18" fill="#38BDF8" stroke="#060A14" stroke-width="5"/>
+</svg>
