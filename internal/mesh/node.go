@@ -564,11 +564,14 @@ func (n *Node) broadcastTopologyToNeighbors() {
 		KnownMeta: knownMeta,
 	}
 	if n.hasE2E() {
+		directAddrs, visionTCPPort := n.collectAdvertisedDirectAddrs()
 		upd.EncMeta = n.sealLeaseSet(leaseSetMeta{
-			RealNodeID: n.realNodeID,
-			OS:         runtime.GOOS,
-			Arch:       runtime.GOARCH,
-			IsAdmin:    executor.IsAdmin(),
+			RealNodeID:    n.realNodeID,
+			OS:            runtime.GOOS,
+			Arch:          runtime.GOARCH,
+			IsAdmin:       executor.IsAdmin(),
+			DirectAddrs:   directAddrs,
+			VisionTCPPort: visionTCPPort,
 		})
 	} else {
 		upd.OS = runtime.GOOS
