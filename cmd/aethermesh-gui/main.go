@@ -152,6 +152,8 @@ type appState struct {
 	listenPort   string
 	uiListenAddr string
 	headless     bool
+	execPath     string
+	buildHash    string
 	httpSrv      *http.Server
 	node         *mesh.Node
 	nodeCancel   context.CancelFunc
@@ -749,8 +751,9 @@ func (s *appState) routes() http.Handler {
 			"agent_exit":        s.agentExit,
 			"visiontcp_supported": transport.VisionTCPSupported(),
 			"visiontcp_hint":      transport.VisionTCPPrivilegeHint(),
-			"service":           getServiceStatus(),
-			"config":            redactGUIConfig(s.cfg),
+			"service":            getServiceStatus(),
+			"backend_build_hash": s.buildHash,
+			"config":             redactGUIConfig(s.cfg),
 			"peers":        []mesh.PeerInfo{},
 			"chats":        []protocol.ChatMessage{},
 		}
@@ -925,6 +928,45 @@ func (s *appState) routes() http.Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/service/upgrade", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		if !s.headless {
+			writeJSON(w, 400, map[string]any{"error": "not running as privileged service", "requires_elevation": true})
+			return
+		}
+		var req struct {
+			SourcePath string `json:"source_path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		method, err := verifySignedUpgradeBinary(s.execPath, req.SourcePath)
+		if err != nil {
+			writeJSON(w, 403, map[string]any{"error": err.Error(), "requires_elevation": true})
+			return
+		}
+		if err := atomicReplaceExecutable(req.SourcePath, s.execPath); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "mode": "silent", "verified_by": method})
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			s.disconnectMesh()
+			if s.httpSrv != nil {
+				_ = s.httpSrv.Close()
+			}
+			os.Exit(0)
+		}()
 	})
 
 	mux.HandleFunc("/api/service/uninstall", func(w http.ResponseWriter, r *http.Request) {
@@ -1133,6 +1175,15 @@ func main() {
 
 	cfg := loadGUIConfig()
 	st := newAppState(cfg)
+	if exe, err := os.Executable(); err == nil {
+		if abs, aerr := filepath.Abs(exe); aerr == nil {
+			exe = abs
+		}
+		st.execPath = exe
+		if h, herr := computeFileSHA256(exe); herr == nil {
+			st.buildHash = h
+		}
+	}
 	st.uiListenAddr = *uiListen
 	st.headless = *headless
 

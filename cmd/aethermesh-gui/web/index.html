@@ -373,6 +373,15 @@
     <div class="content">
       <!-- Overview -->
       <section id="view-overview" class="view active">
+        <div id="daemonUpgradeBanner" style="display:none;background:#eff6ff;border:1px solid #bfdbfe;border-left:3.5px solid #2563eb;color:var(--text);border-radius:12px;padding:13px 16px;font-size:12.5px;line-height:1.5;align-items:center;justify-content:space-between;gap:14px;box-shadow:0 1px 2px rgba(15,23,42,0.03);">
+          <div>
+            <div style="font-weight:600;color:#1e3a8a;">检测到后台特权服务版本落后</div>
+            <div style="color:var(--muted);font-size:12px;margin-top:2px;">前端桌面壳已更新，升级后台服务后即可启用最新网络直连与安全特性（正式签名版自动免密热更新）。</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-shrink:0;">
+            <button id="upgradeDaemonBannerBtn" class="btn btn-sm btn-primary" onclick="upgradeDaemonService()">立即升级后台服务</button>
+          </div>
+        </div>
         <div id="visiontcpBanner" style="display:none;background:#ffffff;border:1px solid #fde68a;border-left:3.5px solid #f59e0b;color:var(--text);border-radius:12px;padding:13px 16px;font-size:12.5px;line-height:1.5;align-items:center;justify-content:space-between;gap:14px;box-shadow:0 1px 2px rgba(15,23,42,0.03);">
           <div>
             <div style="font-weight:600;color:#92400e;">当前以普通用户权限运行，已自动退回 Real TCP</div>
@@ -946,6 +955,48 @@ async function uninstallDaemonService() {
   refresh();
 }
 
+async function upgradeDaemonService() {
+  const ubtn = document.getElementById('upgradeDaemonBannerBtn');
+  const sbtn = document.getElementById('installDaemonSettingsBtn');
+  const setBusy = (busy, text) => {
+    if (ubtn) { ubtn.disabled = busy; if (text) ubtn.textContent = text; }
+    if (sbtn) { sbtn.disabled = busy; if (text) sbtn.textContent = text; }
+  };
+  setBusy(true, '正在升级后台服务...');
+  try {
+    const r = await api('/api/service/upgrade', {});
+    if (r && r.error) {
+      toast('升级失败：' + r.error);
+      setBusy(false, '立即升级后台服务');
+      if (sbtn) sbtn.textContent = (state.service && state.service.installed) ? '升级/重启后台服务' : '一次授权后台服务';
+      return;
+    }
+    toast(r && r.mode === 'silent' ? '已免密热升级后台服务，正在重连...' : '后台服务已升级并重启');
+    const waitStart = Date.now();
+    const poll = setInterval(async () => {
+      if (Date.now() - waitStart > 25000) {
+        clearInterval(poll);
+        location.reload();
+        return;
+      }
+      if (Date.now() - waitStart < 1200) return;
+      try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (!data.backend_upgrade_needed) {
+            clearInterval(poll);
+            location.reload();
+          }
+        }
+      } catch (e) {}
+    }, 600);
+  } catch (e) {
+    toast('升级请求失败');
+    setBusy(false, '立即升级后台服务');
+  }
+}
+
 let brandAnimRaf = 0;
 
 window.playBrandBreakout = function() {
@@ -1190,12 +1241,22 @@ function render() {
   if (replayBtn) {
     replayBtn.style.display = (navigator.platform && navigator.platform.indexOf('Mac') >= 0) ? 'inline-flex' : 'none';
   }
+  const upgBanner = document.getElementById('daemonUpgradeBanner');
+  if (upgBanner) {
+    upgBanner.style.display = state.backend_upgrade_needed ? 'flex' : 'none';
+  }
   const instSettingsBtn = document.getElementById('installDaemonSettingsBtn');
   if (instSettingsBtn) {
     const supported = !!(state.service && state.service.supported);
+    const installed = !!(state.service && state.service.installed);
     instSettingsBtn.style.display = supported ? 'inline-flex' : 'none';
+    instSettingsBtn.onclick = installed ? upgradeDaemonService : installDaemonService;
     if (!instSettingsBtn.disabled) {
-      instSettingsBtn.textContent = (state.service && state.service.installed) ? '重装并重启后台服务' : '一次授权后台服务';
+      if (installed) {
+        instSettingsBtn.textContent = state.backend_upgrade_needed ? '升级后台服务（需更新）' : '重装/升级后台服务';
+      } else {
+        instSettingsBtn.textContent = '一次授权后台服务';
+      }
     }
   }
   const uninstBtn = document.getElementById('uninstallDaemonBtn');

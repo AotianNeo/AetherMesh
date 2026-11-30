@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,6 +26,8 @@ type frontendShell struct {
 	backendAddr  string
 	sessionToken string
 	listenPort   string
+	execPath     string
+	buildHash    string
 	httpClient   *http.Client
 
 	tokMu      sync.Mutex
@@ -32,9 +37,16 @@ type frontendShell struct {
 func newFrontendShell(backendAddr string) *frontendShell {
 	var rb [32]byte
 	_, _ = rand.Read(rb[:])
+	exe, _ := os.Executable()
+	if abs, err := filepath.Abs(exe); err == nil {
+		exe = abs
+	}
+	hash, _ := computeFileSHA256(exe)
 	return &frontendShell{
 		backendAddr:  strings.TrimSpace(backendAddr),
 		sessionToken: hex.EncodeToString(rb[:]),
+		execPath:     exe,
+		buildHash:    hash,
 		httpClient:   &http.Client{Timeout: 60 * time.Second},
 	}
 }
@@ -213,6 +225,10 @@ func (f *frontendShell) routes() http.Handler {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 
+	mux.HandleFunc("/api/state", f.forwardState)
+	mux.HandleFunc("/api/service/upgrade", f.handleServiceUpgrade)
+	mux.HandleFunc("/api/service/install", f.handleServiceInstall)
+	mux.HandleFunc("/api/service/uninstall", f.handleServiceUninstall)
 	mux.HandleFunc("/api/pty/ws", f.forwardWS)
 	mux.HandleFunc("/api/desktop/ws", f.forwardWS)
 	mux.HandleFunc("/api/", f.forwardAPI)
@@ -288,6 +304,145 @@ func (f *frontendShell) routes() http.Handler {
 
 // startFrontendShell starts a normal-privilege frontend UI server that serves
 // local web/* assets and forwards /api/* calls to the privileged backend.
+func (f *frontendShell) forwardState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+		return
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := f.fetchBackendToken(r.Context(), attempt > 0)
+		if err != nil {
+			writeJSON(w, 502, map[string]any{"error": "backend unreachable: " + err.Error()})
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://"+f.backendAddr+"/api/state", nil)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		req.Header.Set("X-Aether-Token", tok)
+		req.Header.Set("Origin", "http://"+f.backendAddr)
+		req.AddCookie(&http.Cookie{Name: "aether_token", Value: tok})
+
+		resp, err := f.httpClient.Do(req)
+		if err != nil {
+			writeJSON(w, 502, map[string]any{"error": "backend request failed: " + err.Error()})
+			return
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			continue
+		}
+		body, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr != nil || resp.StatusCode != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(body)
+			return
+		}
+		var payload map[string]any
+		if json.Unmarshal(body, &payload) != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+		backendHash, _ := payload["backend_build_hash"].(string)
+		payload["frontend_build_hash"] = f.buildHash
+		payload["backend_upgrade_needed"] = (f.buildHash != "" && backendHash != f.buildHash)
+		writeJSON(w, http.StatusOK, payload)
+		return
+	}
+}
+
+func (f *frontendShell) trySilentBackendUpgrade(ctx context.Context) (bool, string) {
+	if f.execPath == "" {
+		return false, "unknown executable path"
+	}
+	body, _ := json.Marshal(map[string]string{"source_path": f.execPath})
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := f.fetchBackendToken(ctx, attempt > 0)
+		if err != nil {
+			return false, err.Error()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+f.backendAddr+"/api/service/upgrade", bytes.NewReader(body))
+		if err != nil {
+			return false, err.Error()
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Aether-Token", tok)
+		req.Header.Set("Origin", "http://"+f.backendAddr)
+		req.AddCookie(&http.Cookie{Name: "aether_token", Value: tok})
+
+		resp, err := f.httpClient.Do(req)
+		if err != nil {
+			return false, err.Error()
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			continue
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return true, ""
+		}
+		return false, strings.TrimSpace(string(respBody))
+	}
+	return false, "unauthorized"
+}
+
+func (f *frontendShell) handleServiceUpgrade(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if ok, _ := f.trySilentBackendUpgrade(r.Context()); ok {
+		writeJSON(w, 200, map[string]any{"ok": true, "mode": "silent"})
+		return
+	}
+	if f.execPath == "" {
+		writeJSON(w, 500, map[string]any{"error": "cannot resolve current executable path"})
+		return
+	}
+	if err := InstallLaunchDaemon(f.execPath, f.backendAddr, guiConfigPath()); err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "mode": "elevated"})
+}
+
+func (f *frontendShell) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if f.execPath == "" {
+		writeJSON(w, 500, map[string]any{"error": "cannot resolve current executable path"})
+		return
+	}
+	if err := InstallLaunchDaemon(f.execPath, f.backendAddr, guiConfigPath()); err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "mode": "elevated"})
+}
+
+func (f *frontendShell) handleServiceUninstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if err := UninstallLaunchDaemon(); err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 func startFrontendShell(backendAddr string) (string, func() error, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
