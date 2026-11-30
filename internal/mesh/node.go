@@ -448,7 +448,51 @@ func (n *Node) announceLoop() {
 			return
 		case <-ticker.C:
 			n.broadcastAnnounce()
+			n.probeRelayedPeersForDirectUpgrade()
 		}
+	}
+}
+
+func (n *Node) probeRelayedPeersForDirectUpgrade() {
+	var targets []string
+	now := time.Now()
+	n.mu.Lock()
+	for routeID, rec := range n.peers {
+		if routeID == "" || routeID == n.cfg.NodeID {
+			continue
+		}
+		if _, direct := n.neighbors[routeID]; direct {
+			continue
+		}
+		if !n.canDirectPeerLocked(routeID) || len(rec.directAddrs) == 0 {
+			continue
+		}
+		if !rec.lastSeen.IsZero() && now.Sub(rec.lastSeen) > 90*time.Second {
+			continue
+		}
+		if n.cfg.NodeID > routeID && now.Sub(n.reverseDialAt[routeID]) >= 15*time.Second {
+			n.reverseDialAt[routeID] = now
+			targets = append(targets, routeID)
+		}
+	}
+	n.mu.Unlock()
+
+	baseCtx := n.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	for _, target := range targets {
+		go func(id string) {
+			ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
+			defer cancel()
+			tun, err := n.dialDirectNeighbor(ctx, id)
+			if err != nil {
+				log.Printf("[mesh:%s] relayed->direct reverse upgrade %s failed: %v", n.cfg.NodeID, id, err)
+				return
+			}
+			n.registerNeighbor(id, tun)
+			log.Printf("[mesh:%s] relayed->direct reverse upgrade UP: %s", n.cfg.NodeID, id)
+		}(target)
 	}
 }
 
