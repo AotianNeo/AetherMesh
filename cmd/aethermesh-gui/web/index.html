@@ -52,6 +52,26 @@
     border-bottom: 1px solid var(--border);
   }
   .brand-left { display: flex; align-items: center; gap: 10px; }
+  .brand-icon-wrap {
+    position: relative; width: 34px; height: 34px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; overflow: visible;
+  }
+  .brand-jail-bg {
+    position: absolute; inset: 1px; border-radius: 9px;
+    background: linear-gradient(145deg, #ffffff, #e8f0fb);
+    border: 1.5px solid #94a3b8;
+    opacity: 0; pointer-events: none; z-index: 1;
+  }
+  #brandFreeformSvg {
+    position: relative; z-index: 2; width: 34px; height: 34px;
+    overflow: visible; will-change: transform;
+  }
+  #brandBreakoutCanvas {
+    position: absolute; left: 50%; top: 50%;
+    width: 84px; height: 84px; transform: translate(-50%, -50%);
+    pointer-events: none; z-index: 5;
+  }
   .logo-dot {
     width: 10px; height: 10px; border-radius: 50%;
     background: var(--muted);
@@ -271,18 +291,31 @@
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-left">
-        <svg width="28" height="28" viewBox="0 0 64 64" style="flex-shrink:0;border-radius:8px;box-shadow:0 1px 4px rgba(15,23,42,0.08)" aria-hidden="true">
-          <defs>
-            <linearGradient id="amBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#E2ECF9"/></linearGradient>
-            <linearGradient id="amG1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#6366F1"/></linearGradient>
-            <linearGradient id="amG2" x1="1" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2DD4BF"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient>
-          </defs>
-          <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#amBg)" stroke="#CBD5E1" stroke-width="2"/>
-          <polygon points="32,11 32,21 21,50 14,50" fill="url(#amG1)"/>
-          <polygon points="32,11 50,50 43,50 32,21" fill="url(#amG2)"/>
-          <polygon points="22,37 42,37 44,41 20,41" fill="#F8FAFC" fill-opacity="0.95"/>
-          <circle cx="32" cy="31" r="2.6" fill="#FFFFFF"/>
-        </svg>
+        <div id="brandBreakoutWrap" class="brand-icon-wrap" onclick="replayDockBreakout()" title="点击重播破狱动画">
+          <div id="brandJailBg" class="brand-jail-bg"></div>
+          <svg id="brandFreeformSvg" viewBox="0 0 1024 1024" aria-hidden="true">
+            <defs>
+              <linearGradient id="amFLeft" x1="20%" y1="10%" x2="75%" y2="92%"><stop offset="0%" stop-color="#E0F2FE"/><stop offset="22%" stop-color="#38BDF8"/><stop offset="68%" stop-color="#6366F1"/><stop offset="100%" stop-color="#1E1B4B"/></linearGradient>
+              <linearGradient id="amFRight" x1="80%" y1="10%" x2="30%" y2="92%"><stop offset="0%" stop-color="#CCFBF1"/><stop offset="26%" stop-color="#2DD4BF"/><stop offset="70%" stop-color="#0284C7"/><stop offset="100%" stop-color="#0F172A"/></linearGradient>
+              <linearGradient id="amFBridge" x1="0%" y1="50%" x2="100%" y2="50%"><stop offset="0%" stop-color="#38BDF8"/><stop offset="50%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#2DD4BF"/></linearGradient>
+              <linearGradient id="amOrbit" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#38BDF8"/><stop offset="50%" stop-color="#818CF8"/><stop offset="100%" stop-color="#2DD4BF"/></linearGradient>
+            </defs>
+            <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(-24 512 548)" fill="none" stroke="url(#amOrbit)" stroke-width="18"/>
+            <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(24 512 548)" fill="none" stroke="#2DD4BF" stroke-opacity="0.9" stroke-width="14"/>
+            <polygon points="512,76 892,892 712,892 512,418 312,892 132,892" fill="#060A14" stroke="#0F172A" stroke-width="20" stroke-linejoin="round"/>
+            <polygon points="512,96 512,296 300,872 154,872" fill="url(#amFLeft)"/>
+            <polygon points="512,96 512,188 228,872 154,872" fill="#FFFFFF" fill-opacity="0.22"/>
+            <polygon points="512,96 870,872 724,872 512,296" fill="url(#amFRight)"/>
+            <polygon points="512,188 512,296 724,872 790,872" fill="#020617" fill-opacity="0.34"/>
+            <polygon points="334,624 690,624 728,696 296,696" fill="url(#amFBridge)"/>
+            <polygon points="512,358 638,624 386,624" fill="#050811" stroke="#38BDF8" stroke-width="8"/>
+            <circle cx="512" cy="96" r="22" fill="#FFFFFF" stroke="#38BDF8" stroke-width="6"/>
+            <circle cx="512" cy="514" r="24" fill="#FFFFFF" stroke="#38BDF8" stroke-width="6"/>
+            <circle cx="928" cy="364" r="24" fill="#2DD4BF" stroke="#060A14" stroke-width="6"/>
+            <circle cx="96" cy="364" r="24" fill="#38BDF8" stroke="#060A14" stroke-width="6"/>
+          </svg>
+          <canvas id="brandBreakoutCanvas" width="168" height="168"></canvas>
+        </div>
         <div>
           <div class="brand-title" style="display:flex;align-items:center;gap:6px">AetherMesh <span id="dot" class="logo-dot"></span></div>
           <div id="selfName" class="brand-sub">准备就绪</div>
@@ -907,15 +940,230 @@ async function uninstallDaemonService() {
   refresh();
 }
 
+let brandAnimRaf = 0;
+
+window.playBrandBreakout = function() {
+  const jail = document.getElementById('brandJailBg');
+  const svg = document.getElementById('brandFreeformSvg');
+  const canvas = document.getElementById('brandBreakoutCanvas');
+  if (!jail || !svg || !canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (brandAnimRaf) cancelAnimationFrame(brandAnimRaf);
+
+  const duration = 2200;
+  const start = performance.now();
+  const w = canvas.width;
+  const h = canvas.height;
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const boxSize = 64;
+  const bx = cx - boxSize * 0.5;
+  const by = cy - boxSize * 0.5;
+  const br = 16;
+
+  function rrPath(x, y, rw, rh, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + rw, y, x + rw, y + rh, r);
+    ctx.arcTo(x + rw, y + rh, x, y + rh, r);
+    ctx.arcTo(x, y + rh, x, y, r);
+    ctx.arcTo(x, y, x + rw, y, r);
+    ctx.closePath();
+  }
+
+  function frame(now) {
+    const p = Math.min(1, (now - start) / duration);
+    ctx.clearRect(0, 0, w, h);
+
+    if (p < 0.36) {
+      jail.style.opacity = '1';
+      let sx = 0, sy = 0;
+      if (p > 0.10) {
+        const amp = 2.6 * ((p - 0.10) / 0.26);
+        sx = Math.sin(p * 125) * amp;
+        sy = Math.cos(p * 105) * amp * 0.65;
+      }
+      const boxSX = p > 0.14 ? sx * 0.35 : 0;
+      const boxSY = p > 0.14 ? sy * 0.35 : 0;
+      jail.style.transform = `translate(${boxSX.toFixed(2)}px, ${boxSY.toFixed(2)}px)`;
+      svg.style.transform = `translate(${sx.toFixed(2)}px, ${sy.toFixed(2)}px) scale(0.76)`;
+
+      if (p > 0.10) {
+        const crackT = (p - 0.10) / 0.26;
+        const angles = [0.22, 0.98, 1.78, 2.52, 3.35, 4.12, 4.92, 5.68];
+        const maxR = 32 * crackT;
+        ctx.save();
+        rrPath(bx + boxSX, by + boxSY, boxSize, boxSize, br);
+        ctx.clip();
+
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        for (let i = 0; i < 8; i++) {
+          const a = angles[i];
+          const p0x = cx + boxSX, p0y = cy + boxSY;
+          const p1x = p0x + Math.cos(a - 0.08) * maxR * 0.45;
+          const p1y = p0y + Math.sin(a - 0.08) * maxR * 0.45;
+          const p2x = p0x + Math.cos(a + 0.10) * maxR;
+          const p2y = p0y + Math.sin(a + 0.10) * maxR;
+          ctx.moveTo(p0x, p0y); ctx.lineTo(p1x, p1y); ctx.lineTo(p2x, p2y);
+        }
+        if (crackT > 0.35) {
+          for (let i = 0; i < 8; i++) {
+            const a1 = angles[i], a2 = angles[(i + 1) % 8];
+            const wr1 = maxR * 0.45;
+            ctx.moveTo(cx + boxSX + Math.cos(a1 - 0.08) * wr1, cy + boxSY + Math.sin(a1 - 0.08) * wr1);
+            ctx.lineTo(cx + boxSX + Math.cos(a2 - 0.08) * wr1, cy + boxSY + Math.sin(a2 - 0.08) * wr1);
+            if (crackT > 0.62) {
+              const wr2 = maxR * 0.78;
+              ctx.moveTo(cx + boxSX + Math.cos(a1 + 0.05) * wr2, cy + boxSY + Math.sin(a1 + 0.05) * wr2);
+              ctx.lineTo(cx + boxSX + Math.cos(a2 + 0.05) * wr2, cy + boxSY + Math.sin(a2 + 0.05) * wr2);
+            }
+          }
+        }
+        ctx.strokeStyle = `rgba(5, 132, 219, ${(0.5 + 0.5 * crackT).toFixed(2)})`;
+        ctx.lineWidth = 3.2;
+        ctx.stroke();
+        ctx.strokeStyle = `rgba(200, 246, 255, ${(0.7 + 0.3 * crackT).toFixed(2)})`;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (p > 0.24) {
+        const rimT = (p - 0.24) / 0.12;
+        rrPath(bx + boxSX, by + boxSY, boxSize, boxSize, br);
+        ctx.strokeStyle = `rgba(14, 165, 233, ${(0.8 * rimT).toFixed(2)})`;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
+    } else {
+      jail.style.opacity = '0';
+      jail.style.transform = 'none';
+
+      let scale = 1.0;
+      if (p < 0.66) {
+        const t = (p - 0.36) / 0.30;
+        scale = 0.76 + (1.18 - 0.76) * (1 - Math.pow(1 - t, 3));
+      } else {
+        const t = (p - 0.66) / 0.34;
+        scale = 1.18 - 0.18 * (1 - Math.pow(1 - t, 2));
+      }
+      svg.style.transform = `scale(${scale.toFixed(4)})`;
+
+      if (p < 0.84) {
+        const st = (p - 0.36) / 0.48;
+        const easeOut = 1 - Math.pow(1 - st, 3);
+        const fade = Math.pow(1 - st, 1.35);
+
+        if (p < 0.48) {
+          const ft = 1 - (p - 0.36) / 0.12;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 20 + 24 * (1 - ft), 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(216, 247, 255, ${(0.75 * ft).toFixed(2)})`;
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, 18 + 50 * easeOut, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(0.88 * fade).toFixed(2)})`;
+        ctx.lineWidth = 4 * fade + 0.6;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, 14 + 42 * easeOut, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(14, 165, 233, ${(0.85 * fade).toFixed(2)})`;
+        ctx.lineWidth = 3 * fade + 0.5;
+        ctx.stroke();
+
+        const edges = [0, 1.02, 2.08, 3.12, 4.18, 5.22, Math.PI * 2];
+        for (let i = 0; i < 6; i++) {
+          const a0 = edges[i], a1 = edges[i + 1], mid = (a0 + a1) * 0.5;
+          const dist = 36 * easeOut;
+          const grav = 10 * st * st;
+          const rot = st * 1.45 * (i % 2 === 0 ? 1 : -1);
+          const cs = 1 - 0.18 * st;
+
+          ctx.save();
+          ctx.translate(cx + Math.cos(mid) * dist, cy + Math.sin(mid) * dist + grav);
+          ctx.rotate(rot);
+          ctx.scale(cs, cs);
+          ctx.translate(-cx, -cy);
+
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + Math.cos(a0) * 90, cy + Math.sin(a0) * 90);
+          ctx.lineTo(cx + Math.cos(mid) * 90, cy + Math.sin(mid) * 90);
+          ctx.lineTo(cx + Math.cos(a1) * 90, cy + Math.sin(a1) * 90);
+          ctx.closePath();
+          ctx.clip();
+
+          rrPath(bx, by, boxSize, boxSize, br);
+          ctx.fillStyle = `rgba(248, 251, 255, ${(0.96 * fade).toFixed(2)})`;
+          ctx.fill();
+          ctx.strokeStyle = `rgba(140, 171, 209, ${(0.85 * fade).toFixed(2)})`;
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a0) * 44, cy + Math.sin(a0) * 44);
+          ctx.lineTo(cx, cy);
+          ctx.lineTo(cx + Math.cos(a1) * 44, cy + Math.sin(a1) * 44);
+          ctx.strokeStyle = `rgba(14, 165, 233, ${(0.95 * fade).toFixed(2)})`;
+          ctx.lineWidth = 2.0;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        for (let i = 0; i < 12; i++) {
+          const ang = (Math.PI * 2 / 12) * i + 0.15;
+          const dist = 16 + 44 * easeOut * (0.82 + 0.28 * (i % 2));
+          const sx = cx + Math.cos(ang) * dist;
+          const sy = cy + Math.sin(ang) * dist + 8 * st * st;
+          const sz = 6.5 * (1 - 0.32 * st);
+
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(ang + st * 3.1 * (i % 2 === 0 ? 1 : -1));
+          ctx.beginPath();
+          ctx.moveTo(-sz, -sz * 0.55);
+          ctx.lineTo(sz * 0.95, -sz * 0.15);
+          ctx.lineTo(0, sz);
+          ctx.closePath();
+          ctx.fillStyle = `rgba(248, 251, 255, ${(0.94 * fade).toFixed(2)})`;
+          ctx.fill();
+          ctx.strokeStyle = `rgba(14, 165, 233, ${(0.95 * fade).toFixed(2)})`;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    if (p < 1) {
+      brandAnimRaf = requestAnimationFrame(frame);
+    } else {
+      ctx.clearRect(0, 0, w, h);
+      jail.style.opacity = '0';
+      jail.style.transform = 'none';
+      svg.style.transform = 'none';
+      brandAnimRaf = 0;
+    }
+  }
+  brandAnimRaf = requestAnimationFrame(frame);
+};
+
 async function replayDockBreakout() {
+  if (window.playBrandBreakout) window.playBrandBreakout();
   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.replayDock) {
     window.webkit.messageHandlers.replayDock.postMessage(null);
-    toast('已触发 Dock 破狱动画');
+    toast('已触发破狱动画');
     return;
   }
   const r = await api('/api/dock/replay', {});
-  if (r && r.error) return toast('无法重播：' + r.error);
-  toast('已触发 Dock 破狱动画');
+  if (r && r.error && navigator.platform && navigator.platform.indexOf('Mac') >= 0) {
+    return toast('无法重播：' + r.error);
+  }
+  toast('已触发破狱动画');
 }
 
 function render() {
@@ -1242,6 +1490,9 @@ function fullscreenDesktop() {
 
 refresh();
 loadPTYTabs();
+setTimeout(() => {
+  if (window.playBrandBreakout) window.playBrandBreakout();
+}, 450);
 setInterval(refresh, 1500);
 setInterval(() => {
   if (currentTab === 'console' && state.connected && selectedNode) {
