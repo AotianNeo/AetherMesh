@@ -1,0 +1,9 @@
+dist/
+*.exe
+*.sock
+*.log
+*.env
+.DS_Store
+config.json
+cmd/aethermesh-setup/payload/
+TODO.md

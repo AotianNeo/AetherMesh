@@ -1,0 +1,571 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+const (
+	FlagFIN uint8 = 0x01
+	FlagSYN uint8 = 0x02
+	FlagRST uint8 = 0x04
+	FlagPSH uint8 = 0x08
+	FlagACK uint8 = 0x10
+
+	visionTCPHeaderLen  = 20
+	visionTCPSegmentMax = 1140 // Keep total IPv4+TCP+ARQ well under 1200B PPPoE/tunnel MTU
+	arqHeaderLen      = 10   // type(1) + flags(1) + seq(4) + ack(4)
+	arqDataPacket     = 1
+	arqAckPacket      = 2
+
+	visionTCPInitialRTO   = 150 * time.Millisecond
+	visionTCPMaxRTO       = 1200 * time.Millisecond
+	visionTCPMaxRetries   = 14
+	visionTCPKeepalive    = 15 * time.Second
+	visionTCPWindowSize   = 65535
+	visionTCPMaxInflight  = 32
+	visionTCPMaxReorder   = 256
+)
+
+// TCPPacket represents a parsed IPv4 TCP segment without IPv4 header.
+type TCPPacket struct {
+	SrcPort uint16
+	DstPort uint16
+	Seq     uint32
+	Ack     uint32
+	DataOff uint8
+	Flags   uint8
+	Window  uint16
+	Urgent  uint16
+	Options []byte
+	Payload []byte
+}
+
+// ComputeTCPChecksum computes the RFC 793 TCP checksum with IPv4 pseudo-header.
+func ComputeTCPChecksum(srcIP, dstIP net.IP, tcpSegment []byte) uint16 {
+	s4 := srcIP.To4()
+	d4 := dstIP.To4()
+	if s4 == nil || d4 == nil {
+		return 0
+	}
+	var sum uint32
+	sum += uint32(s4[0])<<8 | uint32(s4[1])
+	sum += uint32(s4[2])<<8 | uint32(s4[3])
+	sum += uint32(d4[0])<<8 | uint32(d4[1])
+	sum += uint32(d4[2])<<8 | uint32(d4[3])
+	sum += uint32(6) // IPPROTO_TCP
+	sum += uint32(len(tcpSegment))
+
+	for i := 0; i+1 < len(tcpSegment); i += 2 {
+		sum += uint32(tcpSegment[i])<<8 | uint32(tcpSegment[i+1])
+	}
+	if len(tcpSegment)%2 == 1 {
+		sum += uint32(tcpSegment[len(tcpSegment)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+// BuildTCPPacket encodes a TCP segment with valid options padding and IPv4 checksum.
+func BuildTCPPacket(srcIP, dstIP net.IP, p TCPPacket) []byte {
+	opts := p.Options
+	if pad := len(opts) % 4; pad != 0 {
+		opts = append(append([]byte(nil), opts...), make([]byte, 4-pad)...)
+	}
+	hdrLen := visionTCPHeaderLen + len(opts)
+	seg := make([]byte, hdrLen+len(p.Payload))
+	binary.BigEndian.PutUint16(seg[0:2], p.SrcPort)
+	binary.BigEndian.PutUint16(seg[2:4], p.DstPort)
+	binary.BigEndian.PutUint32(seg[4:8], p.Seq)
+	binary.BigEndian.PutUint32(seg[8:12], p.Ack)
+	seg[12] = uint8(hdrLen/4) << 4
+	seg[13] = p.Flags
+	win := p.Window
+	if win == 0 {
+		win = visionTCPWindowSize
+	}
+	binary.BigEndian.PutUint16(seg[14:16], win)
+	binary.BigEndian.PutUint16(seg[18:20], p.Urgent)
+	copy(seg[visionTCPHeaderLen:hdrLen], opts)
+	copy(seg[hdrLen:], p.Payload)
+	binary.BigEndian.PutUint16(seg[16:18], ComputeTCPChecksum(srcIP, dstIP, seg))
+	return seg
+}
+
+// ParseTCPPacket decodes a raw TCP segment (starting at TCP header).
+func ParseTCPPacket(raw []byte) (TCPPacket, error) {
+	if len(raw) < visionTCPHeaderLen {
+		return TCPPacket{}, fmt.Errorf("tcp packet too short: %d", len(raw))
+	}
+	hdrLen := int(raw[12]>>4) * 4
+	if hdrLen < visionTCPHeaderLen || hdrLen > len(raw) {
+		return TCPPacket{}, fmt.Errorf("invalid tcp header length: %d", hdrLen)
+	}
+	return TCPPacket{
+		SrcPort: binary.BigEndian.Uint16(raw[0:2]),
+		DstPort: binary.BigEndian.Uint16(raw[2:4]),
+		Seq:     binary.BigEndian.Uint32(raw[4:8]),
+		Ack:     binary.BigEndian.Uint32(raw[8:12]),
+		DataOff: uint8(hdrLen / 4),
+		Flags:   raw[13],
+		Window:  binary.BigEndian.Uint16(raw[14:16]),
+		Urgent:  binary.BigEndian.Uint16(raw[18:20]),
+		Options: append([]byte(nil), raw[visionTCPHeaderLen:hdrLen]...),
+		Payload: append([]byte(nil), raw[hdrLen:]...),
+	}, nil
+}
+
+// synTCPOptions builds standard MSS=1180 + NOP + WindowScale=7 TCP SYN options (8 bytes).
+func synTCPOptions() []byte {
+	return []byte{
+		0x02, 0x04, 0x04, 0x9c, // MSS = 1180
+		0x01,                   // NOP
+		0x03, 0x03, 0x07,       // Window scale = 7
+	}
+}
+
+func randomUint32() uint32 {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return binary.BigEndian.Uint32(b[:])
+}
+
+// PacketIO abstracts raw IP/TCP segment I/O for VisionTCP sessions.
+type PacketIO interface {
+	SendPacket(dstIP net.IP, dstPort uint16, tcpSegment []byte) error
+	LocalIP() net.IP
+	LocalPort() uint16
+	Close() error
+}
+
+type visionTCPInflight struct {
+	seq      uint32
+	payload  []byte // ARQ-wrapped segment payload
+	sentAt   time.Time
+	rto      time.Duration
+	retries  int
+}
+
+// VisionTCPSession implements FrameConn over VisionTCP 3-way handshake + lightweight ARQ.
+type VisionTCPSession struct {
+	io         PacketIO
+	remoteIP   net.IP
+	remotePort uint16
+	isClient   bool
+
+	mu            sync.Mutex
+	tcpSeq        uint32
+	tcpAck        uint32
+	established   bool
+	closed        bool
+	handshakeCh   chan struct{}
+	handshakeOnce sync.Once
+
+	// ARQ send state
+	nextSendSeq uint32
+	sendUnacked uint32
+	inflight    map[uint32]*visionTCPInflight
+	sendSpaceCh chan struct{}
+
+	// ARQ receive state
+	nextRecvSeq uint32
+	reorderBuf  map[uint32][]byte
+	streamBuf   bytes.Buffer
+	recvNotify  chan struct{}
+	readMu      sync.Mutex
+	writeMu     sync.Mutex
+
+	doneCh    chan struct{}
+	closeOnce sync.Once
+}
+
+// NewVisionTCPSession initializes a VisionTCP session. Call DialHandshake or AcceptSYN next.
+func NewVisionTCPSession(pio PacketIO, remoteIP net.IP, remotePort uint16, isClient bool) *VisionTCPSession {
+	return &VisionTCPSession{
+		io:          pio,
+		remoteIP:    remoteIP.To4(),
+		remotePort:  remotePort,
+		isClient:    isClient,
+		tcpSeq:      randomUint32(),
+		handshakeCh: make(chan struct{}),
+		inflight:    make(map[uint32]*visionTCPInflight),
+		sendSpaceCh: make(chan struct{}, 1),
+		reorderBuf:  make(map[uint32][]byte),
+		recvNotify:  make(chan struct{}, 1),
+		doneCh:      make(chan struct{}),
+	}
+}
+
+func (s *VisionTCPSession) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: s.io.LocalIP(), Port: int(s.io.LocalPort())}
+}
+
+func (s *VisionTCPSession) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: s.remoteIP, Port: int(s.remotePort)}
+}
+
+func (s *VisionTCPSession) TransportName() string {
+	return "visiontcp"
+}
+
+func (s *VisionTCPSession) sendTCP(flags uint8, opts, payload []byte) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	seq := s.tcpSeq
+	ack := s.tcpAck
+	if flags&FlagSYN != 0 {
+		s.tcpSeq++
+	} else if len(payload) > 0 {
+		s.tcpSeq += uint32(len(payload))
+	}
+	s.mu.Unlock()
+
+	pkt := BuildTCPPacket(s.io.LocalIP(), s.remoteIP, TCPPacket{
+		SrcPort: s.io.LocalPort(),
+		DstPort: s.remotePort,
+		Seq:     seq,
+		Ack:     ack,
+		Flags:   flags,
+		Window:  visionTCPWindowSize,
+		Options: opts,
+		Payload: payload,
+	})
+	return s.io.SendPacket(s.remoteIP, s.remotePort, pkt)
+}
+
+// DialHandshake performs client-side VisionTCP 3-way handshake (SYN -> SYN-ACK -> ACK).
+func (s *VisionTCPSession) DialHandshake(ctx context.Context) error {
+	for attempt := 0; attempt < 6; attempt++ {
+		if err := s.sendTCP(FlagSYN, synTCPOptions(), nil); err != nil {
+			return err
+		}
+		select {
+		case <-s.handshakeCh:
+			go s.maintenanceLoop()
+			return nil
+		case <-ctx.Done():
+			_ = s.Close()
+			return ctx.Err()
+		case <-s.doneCh:
+			return net.ErrClosed
+		case <-time.After(350 * time.Millisecond):
+		}
+	}
+	_ = s.Close()
+	return fmt.Errorf("visiontcp handshake timeout with %s:%d", s.remoteIP, s.remotePort)
+}
+
+// AcceptSYN handles an incoming SYN on the server side and replies with SYN-ACK.
+func (s *VisionTCPSession) AcceptSYN(syn TCPPacket) error {
+	s.mu.Lock()
+	s.tcpAck = syn.Seq + 1
+	s.mu.Unlock()
+	if err := s.sendTCP(FlagSYN|FlagACK, synTCPOptions(), nil); err != nil {
+		return err
+	}
+	go s.maintenanceLoop()
+	return nil
+}
+
+// HandlePacket processes an incoming parsed TCPPacket belonging to this session.
+func (s *VisionTCPSession) HandlePacket(p TCPPacket) {
+	if p.Flags&FlagRST != 0 {
+		_ = s.Close()
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+
+	if s.isClient && !s.established && (p.Flags&(FlagSYN|FlagACK)) == (FlagSYN|FlagACK) {
+		s.tcpAck = p.Seq + 1
+		s.established = true
+		s.handshakeOnce.Do(func() { close(s.handshakeCh) })
+		s.mu.Unlock()
+		_ = s.sendTCP(FlagACK, nil, nil)
+		return
+	}
+
+	if !s.isClient && !s.established {
+		if p.Flags&FlagSYN != 0 {
+			// Retransmitted SYN before ACK
+			s.tcpAck = p.Seq + 1
+			s.mu.Unlock()
+			_ = s.sendTCP(FlagSYN|FlagACK, synTCPOptions(), nil)
+			return
+		}
+		if p.Flags&FlagACK != 0 {
+			s.established = true
+			s.handshakeOnce.Do(func() { close(s.handshakeCh) })
+		}
+	}
+
+	if len(p.Payload) > 0 {
+		s.tcpAck = p.Seq + uint32(len(p.Payload))
+	}
+	s.mu.Unlock()
+
+	if p.Flags&FlagFIN != 0 {
+		_ = s.sendTCP(FlagACK, nil, nil)
+		_ = s.Close()
+		return
+	}
+
+	if len(p.Payload) < arqHeaderLen {
+		return
+	}
+	pktType := p.Payload[0]
+	seq := binary.BigEndian.Uint32(p.Payload[2:6])
+	ack := binary.BigEndian.Uint32(p.Payload[6:10])
+	data := p.Payload[arqHeaderLen:]
+
+	s.applyRemoteAck(ack)
+
+	if pktType == arqDataPacket {
+		s.mu.Lock()
+		if seq == s.nextRecvSeq {
+			s.streamBuf.Write(data)
+			s.nextRecvSeq++
+			for {
+				buffered, ok := s.reorderBuf[s.nextRecvSeq]
+				if !ok {
+					break
+				}
+				delete(s.reorderBuf, s.nextRecvSeq)
+				s.streamBuf.Write(buffered)
+				s.nextRecvSeq++
+			}
+			select {
+			case s.recvNotify <- struct{}{}:
+			default:
+			}
+		} else if seq > s.nextRecvSeq && len(s.reorderBuf) < visionTCPMaxReorder {
+			if _, exists := s.reorderBuf[seq]; !exists {
+				cp := make([]byte, len(data))
+				copy(cp, data)
+				s.reorderBuf[seq] = cp
+			}
+		}
+		ackToSend := s.nextRecvSeq
+		s.mu.Unlock()
+
+		var ackPayload [arqHeaderLen]byte
+		ackPayload[0] = arqAckPacket
+		binary.BigEndian.PutUint32(ackPayload[6:10], ackToSend)
+		_ = s.sendTCP(FlagACK, nil, ackPayload[:])
+	}
+}
+
+func (s *VisionTCPSession) applyRemoteAck(ack uint32) {
+	s.mu.Lock()
+	if ack > s.sendUnacked {
+		for seq := s.sendUnacked; seq < ack; seq++ {
+			delete(s.inflight, seq)
+		}
+		s.sendUnacked = ack
+		select {
+		case s.sendSpaceCh <- struct{}{}:
+		default:
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *VisionTCPSession) maintenanceLoop() {
+	retransmitTick := time.NewTicker(40 * time.Millisecond)
+	keepaliveTick := time.NewTicker(visionTCPKeepalive)
+	defer retransmitTick.Stop()
+	defer keepaliveTick.Stop()
+
+	for {
+		select {
+		case <-s.doneCh:
+			return
+		case now := <-retransmitTick.C:
+			var toResend [][]byte
+			var fatal bool
+			s.mu.Lock()
+			for _, item := range s.inflight {
+				if now.Sub(item.sentAt) >= item.rto {
+					if item.retries >= visionTCPMaxRetries {
+						fatal = true
+						break
+					}
+					item.retries++
+					item.sentAt = now
+					item.rto *= 2
+					if item.rto > visionTCPMaxRTO {
+						item.rto = visionTCPMaxRTO
+					}
+					toResend = append(toResend, item.payload)
+				}
+			}
+			s.mu.Unlock()
+			if fatal {
+				_ = s.Close()
+				return
+			}
+			for _, pl := range toResend {
+				_ = s.sendTCP(FlagPSH|FlagACK, nil, pl)
+			}
+		case <-keepaliveTick.C:
+			s.mu.Lock()
+			ackVal := s.nextRecvSeq
+			est := s.established
+			s.mu.Unlock()
+			if est {
+				var ackPayload [arqHeaderLen]byte
+				ackPayload[0] = arqAckPacket
+				binary.BigEndian.PutUint32(ackPayload[6:10], ackVal)
+				_ = s.sendTCP(FlagACK, nil, ackPayload[:])
+			}
+		}
+	}
+}
+
+func (s *VisionTCPSession) Read(p []byte) (int, error) {
+	for {
+		s.mu.Lock()
+		if s.streamBuf.Len() > 0 {
+			n, err := s.streamBuf.Read(p)
+			s.mu.Unlock()
+			return n, err
+		}
+		if s.closed {
+			s.mu.Unlock()
+			return 0, io.EOF
+		}
+		s.mu.Unlock()
+
+		select {
+		case <-s.recvNotify:
+		case <-s.doneCh:
+			s.mu.Lock()
+			if s.streamBuf.Len() > 0 {
+				n, err := s.streamBuf.Read(p)
+				s.mu.Unlock()
+				return n, err
+			}
+			s.mu.Unlock()
+			return 0, io.EOF
+		}
+	}
+}
+
+func (s *VisionTCPSession) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		chunkLen := len(p)
+		if chunkLen > visionTCPSegmentMax {
+			chunkLen = visionTCPSegmentMax
+		}
+		chunk := p[:chunkLen]
+		p = p[chunkLen:]
+
+		for {
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return total, net.ErrClosed
+			}
+			if len(s.inflight) < visionTCPMaxInflight {
+				seq := s.nextSendSeq
+				s.nextSendSeq++
+				ackVal := s.nextRecvSeq
+
+				pkt := make([]byte, arqHeaderLen+len(chunk))
+				pkt[0] = arqDataPacket
+				binary.BigEndian.PutUint32(pkt[2:6], seq)
+				binary.BigEndian.PutUint32(pkt[6:10], ackVal)
+				copy(pkt[arqHeaderLen:], chunk)
+
+				s.inflight[seq] = &visionTCPInflight{
+					seq:     seq,
+					payload: pkt,
+					sentAt:  time.Now(),
+					rto:     visionTCPInitialRTO,
+				}
+				s.mu.Unlock()
+
+				if err := s.sendTCP(FlagPSH|FlagACK, nil, pkt); err != nil {
+					return total, err
+				}
+				total += chunkLen
+				break
+			}
+			s.mu.Unlock()
+
+			select {
+			case <-s.sendSpaceCh:
+			case <-s.doneCh:
+				return total, net.ErrClosed
+			}
+		}
+	}
+	return total, nil
+}
+
+func (s *VisionTCPSession) ReadFrame() ([]byte, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	return readLenFrame(s)
+}
+
+func (s *VisionTCPSession) WriteFrame(data []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if len(data) > MaxFrameBytes {
+		return fmt.Errorf("frame too large: %d > %d", len(data), MaxFrameBytes)
+	}
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
+	msg := make([]byte, 4+len(data))
+	copy(msg[:4], hdr[:])
+	copy(msg[4:], data)
+	_, err := s.Write(msg)
+	return err
+}
+
+func (s *VisionTCPSession) Close() error {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		wasEst := s.established
+		s.closed = true
+		s.mu.Unlock()
+		if wasEst {
+			// Best-effort FIN without blocking
+			pkt := BuildTCPPacket(s.io.LocalIP(), s.remoteIP, TCPPacket{
+				SrcPort: s.io.LocalPort(),
+				DstPort: s.remotePort,
+				Seq:     s.tcpSeq,
+				Ack:     s.tcpAck,
+				Flags:   FlagFIN | FlagACK,
+				Window:  visionTCPWindowSize,
+			})
+			_ = s.io.SendPacket(s.remoteIP, s.remotePort, pkt)
+		}
+		close(s.doneCh)
+		if s.isClient {
+			_ = s.io.Close()
+		}
+	})
+	return nil
+}
+
+var errVisionTCPClosed = errors.New("visiontcp session closed")

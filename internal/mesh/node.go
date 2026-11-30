@@ -1,0 +1,2627 @@
+package mesh
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"winassist/internal/config"
+	"winassist/internal/desktop"
+	"winassist/internal/executor"
+	"winassist/internal/p2p"
+	"winassist/internal/protocol"
+	"winassist/internal/signal"
+	"winassist/internal/transport"
+	"winassist/internal/tunnel"
+)
+
+type neighborLink struct {
+	nodeID string
+	tunnel *p2p.Tunnel
+}
+
+type peerRecord struct {
+	nodeID          string
+	os              string
+	arch            string
+	isAdmin         bool
+	canRelay        bool
+	friend          bool
+	scope           string
+	sessionKey      []byte
+	identityPub     ed25519.PublicKey
+	encMeta         string
+	directAddrs     []string
+	visionTCPPort     int
+	neighbors       []string
+	lastSeen        time.Time
+	directUpdatedAt time.Time
+}
+
+// Node is a full peer in the WinAssist Mesh network.
+// Every Node can act simultaneously as:
+//   - Controller (invoking RPC / PTY on any other Mesh node),
+//   - Host (executing commands / files / ConPTY for authorized peers), and
+//   - Relay (forwarding MeshPackets between peers that cannot directly hole-punch).
+type Node struct {
+	cfg        Config
+	realNodeID string
+	identity   *DeviceIdentity
+	e2eKey     []byte
+	trustedE2E []trustedKeyEntry
+	ice        p2p.ICEOptions
+	engine     *executor.Engine
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	sigCh  signal.Channel
+
+	mu          sync.RWMutex
+	neighbors   map[string]*neighborLink
+	peers       map[string]*peerRecord
+	realToRoute map[string]string
+	routeToReal map[string]string
+	dialing     map[string]chan struct{}
+	pendingSess map[string]*p2p.HostSession
+	pendingCand map[string][]string
+	seenOffers  map[string]time.Time
+	lastEcho    map[string]time.Time
+
+	callMu   sync.Mutex
+	calls    map[string]chan Packet
+	eventMu  sync.RWMutex
+	evSub    map[string]func(Packet)
+	ptySup      *executor.PTYSupervisor
+	desktopMgr  *desktop.Manager
+	desktopMu   sync.Mutex
+	desktopSubs map[string]string // subscriber routeID -> active desktop sessionID
+	tcpMu       sync.Mutex
+	tcpMgrs     map[string]*meshTCPManager // keyed by remote Src NodeID
+	tcpResolver *net.Resolver              // optional test resolver for DNS rebinding tests
+	relayCh     chan Packet
+	chatMu      sync.Mutex
+	chatMsgs    []protocol.ChatMessage
+
+	// Dedicated client-side dial waiters keyed by SessionID.
+	offerWaitMu sync.Mutex
+	offerWaiter map[string]chan signal.Message
+
+	inBandMu    sync.Mutex
+	inBandSeen  map[string]time.Time
+	relayQuota  *relayQuotaManager
+	pfs         *pfsManager
+	pfsWaitMu   sync.Mutex
+	pfsWaiter   map[string]chan struct{}
+	ota         *otaManager
+	directSrv     *transport.Server
+	transportMode transport.Mode
+	ipHandlerMu   sync.RWMutex
+	ipHandler     func(srcNode string, pkt []byte)
+}
+
+// NewNode creates a Mesh node ready to join the network.
+func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
+	cfg.NodeID = sanitizeNodeID(cfg.NodeID)
+	if cfg.NodeID == "" {
+		h, _ := os.Hostname()
+		cfg.NodeID = sanitizeNodeID(strings.ToLower(h))
+	}
+	if cfg.NodeID == "" {
+		cfg.NodeID = "node-" + uuid.NewString()[:6]
+	}
+	realID := cfg.NodeID
+
+	var (
+		id  *DeviceIdentity
+		err error
+	)
+	if testing.Testing() {
+		id, err = GenerateDeviceIdentity()
+	} else {
+		id, err = LoadOrCreateDeviceIdentity("")
+	}
+	if err != nil {
+		log.Printf("[mesh] device identity init warning: %v", err)
+		id, _ = GenerateDeviceIdentity()
+	}
+
+	var e2eKey []byte
+	if strings.TrimSpace(cfg.UserKey) != "" {
+		if cfg.PrivateOnly && (cfg.Room == "" || cfg.Room == config.DefaultGlobalMeshRoom) {
+			cfg.Room, cfg.Token = config.DerivePrivateSignalRoom(cfg.UserKey)
+		}
+		e2eKey = DeriveE2EKey(cfg.UserKey)
+		cfg.NodeID = DeriveRouteID(cfg.UserKey, realID)
+	} else if tok := strings.TrimSpace(cfg.Token); tok != "" && tok != config.DefaultGlobalMeshToken {
+		// In --code-only mode (UserKey == ""), derive an Argon2id E2E payload key from the room/token
+		// while still blocking privileged exec/files/desktop/PTY operations.
+		e2eKey = DeriveCodeE2EKey(cfg.Room, tok)
+	}
+
+	trusted, err := buildTrustedKeyEntries(cfg.UserKey, e2eKey, id, cfg.TrustedKeys)
+	if err != nil {
+		log.Printf("[mesh] invalid trust configuration warning: %v", err)
+		trusted = nil
+	}
+	n := &Node{
+		cfg:         cfg,
+		realNodeID:  realID,
+		identity:    id,
+		e2eKey:      e2eKey,
+		trustedE2E:  trusted,
+		ice:         ice,
+		engine:      executor.NewEngine(),
+		neighbors:   make(map[string]*neighborLink),
+		peers:       make(map[string]*peerRecord),
+		realToRoute: make(map[string]string),
+		routeToReal: make(map[string]string),
+		dialing:     make(map[string]chan struct{}),
+		pendingSess: make(map[string]*p2p.HostSession),
+		pendingCand: make(map[string][]string),
+		seenOffers:  make(map[string]time.Time),
+		lastEcho:    make(map[string]time.Time),
+		calls:       make(map[string]chan Packet),
+		evSub:       make(map[string]func(Packet)),
+		desktopSubs: make(map[string]string),
+		tcpMgrs:     make(map[string]*meshTCPManager),
+		relayCh:     make(chan Packet, 512),
+		offerWaiter: make(map[string]chan signal.Message),
+		inBandSeen:  make(map[string]time.Time),
+		relayQuota:    newRelayQuotaManager(cfg.RelayMaxStreams, cfg.RelayMaxKBps, cfg.RelayTotalKBps),
+		pfs:           newPFSManager(cfg.NodeID, id),
+		transportMode: transport.NormalizeMode(cfg.TransportMode),
+		pfsWaiter:   make(map[string]chan struct{}),
+	}
+	n.ota = newOTAManager(n, cfg.OTACacheDir, cfg.OTAMaxCacheBytes, cfg.OTAAutoApply)
+	n.ptySup = executor.NewPTYSupervisor(
+		func(subscribers []string, ptyID, dataB64 string) {
+			ev := protocol.PTYDataEvent{PTYID: ptyID, DataBase64: dataB64}
+			for _, sub := range subscribers {
+				_ = n.SendEvent(n.ctx, sub, protocol.EventPTYOutput, ev)
+			}
+		},
+		func(subscribers []string, ptyID string, exitCode int, errMsg string) {
+			ev := protocol.PTYExitEvent{PTYID: ptyID, ExitCode: exitCode, Error: errMsg}
+			for _, sub := range subscribers {
+				_ = n.SendEvent(n.ctx, sub, protocol.EventPTYExit, ev)
+			}
+		},
+	)
+	n.desktopMgr = desktop.NewManager(func(subscribers []string, frame protocol.DesktopFrameEvent) {
+		for _, sub := range subscribers {
+			_ = n.SendEvent(n.ctx, sub, protocol.EventDesktopFrame, frame)
+		}
+	})
+	return n
+}
+
+func (n *Node) hasE2E() bool {
+	if len(n.e2eKey) > 0 {
+		return true
+	}
+	for _, tk := range n.trustedE2E {
+		if tk.isPublicKey && len(tk.peerE2E) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// IdentityPublicKey returns this node's canonical aepk-<base64url> Ed25519 public key.
+func (n *Node) IdentityPublicKey() string {
+	if n.identity == nil {
+		return ""
+	}
+	return n.identity.PublicKeyString()
+}
+
+// AddTrustedKey registers an additional trust entry (aepk-<base64url>:<scope> or legacy key) before Start.
+func (n *Node) AddTrustedKey(rawKey, scope string) error {
+	entries, err := buildTrustedKeyEntries(n.cfg.UserKey, n.e2eKey, n.identity, map[string]string{rawKey: scope})
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	n.trustedE2E = append(n.trustedE2E, entries...)
+	n.mu.Unlock()
+	return nil
+}
+
+func sanitizeNodeID(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 6 && strings.EqualFold(s[len(s)-6:], ".local") {
+		s = s[:len(s)-6]
+	}
+	var b strings.Builder
+	lastDash := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			b.WriteByte(c)
+			lastDash = false
+		} else if c == '-' || c == ' ' || c == '.' {
+			if b.Len() > 0 && !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+		if b.Len() >= 63 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if len(out) > 63 {
+		out = strings.TrimRight(out[:63], "-")
+	}
+	return out
+}
+
+func isValidNodeID(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// NodeID returns this node's display identifier (real name when UserKey is set).
+func (n *Node) NodeID() string { return n.realNodeID }
+
+// RouteID returns this node's Mesh overlay routing identifier (blinded when UserKey is set).
+func (n *Node) RouteID() string { return n.cfg.NodeID }
+
+// RelayedPackets returns the total number of packets forwarded by this node as a Mesh relay.
+func (n *Node) RelayedPackets() int64 { return n.relayQuota.RelayedPackets() }
+
+// VirtualIP returns this node's deterministic 10.99.x.y virtual IPv4 address.
+func (n *Node) VirtualIP() string { return VirtualIPString(n.cfg.UserKey, n.realNodeID) }
+
+// SetIPHandler registers the Layer-3 TUN receiver callback for incoming IPv4 packets.
+func (n *Node) SetIPHandler(fn func(srcNode string, pkt []byte)) {
+	n.ipHandlerMu.Lock()
+	n.ipHandler = fn
+	n.ipHandlerMu.Unlock()
+}
+
+// SetTCPResolverForTest overrides the DNS resolver used by TCPManager dials (for testing).
+func (n *Node) SetTCPResolverForTest(r *net.Resolver) {
+	n.tcpMu.Lock()
+	n.tcpResolver = r
+	for _, tm := range n.tcpMgrs {
+		tm.resolver = r
+	}
+	n.tcpMu.Unlock()
+}
+
+// SetPTYSupervisorForTest overrides the PTY supervisor metadata dir and daemon binary (for testing).
+func (n *Node) SetPTYSupervisorForTest(metaDir, daemonBin string) {
+	if n.ptySup != nil {
+		n.ptySup.DetachAll()
+	}
+	n.ptySup = executor.NewPTYSupervisorWithDir(
+		metaDir,
+		daemonBin,
+		func(subscribers []string, ptyID, dataB64 string) {
+			ev := protocol.PTYDataEvent{PTYID: ptyID, DataBase64: dataB64}
+			for _, sub := range subscribers {
+				_ = n.SendEvent(n.ctx, sub, protocol.EventPTYOutput, ev)
+			}
+		},
+		func(subscribers []string, ptyID string, exitCode int, errMsg string) {
+			ev := protocol.PTYExitEvent{PTYID: ptyID, ExitCode: exitCode, Error: errMsg}
+			for _, sub := range subscribers {
+				_ = n.SendEvent(n.ctx, sub, protocol.EventPTYExit, ev)
+			}
+		},
+	)
+}
+
+// SendIPPacket sends a raw IPv4 packet over the encrypted Mesh overlay to dstNodeID.
+func (n *Node) SendIPPacket(ctx context.Context, dstNodeID string, rawIPv4 []byte) error {
+	return n.SendEvent(ctx, dstNodeID, protocol.EventMeshIP, protocol.IPPacketEvent{
+		DataBase64: base64.StdEncoding.EncodeToString(rawIPv4),
+	})
+}
+
+func (n *Node) isOwnPeer(routeID string) bool {
+	if len(n.e2eKey) == 0 {
+		return false
+	}
+	n.mu.RLock()
+	rec, ok := n.peers[routeID]
+	n.mu.RUnlock()
+	return ok && !rec.friend && rec.scope == "all"
+}
+
+// Start connects to all configured signaling channels, announces presence,
+// and begins serving incoming Mesh P2P links and relay traffic.
+func (n *Node) Start(ctx context.Context) error {
+	n.ctx, n.cancel = context.WithCancel(ctx)
+
+	if n.transportMode != transport.ModeWebRTC && strings.TrimSpace(n.cfg.DirectListenAddr) != "" {
+		if n.transportMode == transport.ModeAuto || n.transportMode == transport.ModeVisionTCP {
+			if hint := transport.VisionTCPPrivilegeHint(); hint != "" {
+				log.Printf("[mesh:%s] %s", n.cfg.NodeID, hint)
+			}
+		}
+		srv, serr := transport.Listen(n.cfg.DirectListenAddr, "", n.cfg.NodeID, n.transportMode, n.handleInboundTransportLink)
+		if serr != nil {
+			log.Printf("[mesh:%s] direct transport listen (%s) failed: %v", n.cfg.NodeID, n.cfg.DirectListenAddr, serr)
+		} else {
+			n.directSrv = srv
+			log.Printf("[mesh:%s] direct transport listening (mode=%s tcp=:%d visiontcp=:%d)",
+				n.cfg.NodeID, n.transportMode, srv.TCPPort(), srv.VisionTCPPort())
+		}
+	}
+
+	sigCh, err := signal.ConnectMulti(n.ctx, signal.MultiOptions{
+		URLs:          n.cfg.SignalURLs,
+		Room:          n.cfg.Room,
+		Token:         n.cfg.Token,
+		AutoReconnect: true,
+	})
+	if err != nil {
+		return fmt.Errorf("mesh signaling connect: %w", err)
+	}
+	n.sigCh = sigCh
+
+	go n.signalLoop()
+	go n.announceLoop()
+	go n.relayLoop()
+	n.broadcastAnnounce()
+	return nil
+}
+
+// Close shuts down all neighbor tunnels, PTYs, and signaling channels.
+func (n *Node) Close() error {
+	if n.cancel != nil {
+		n.cancel()
+	}
+	n.mu.Lock()
+	links := make([]*neighborLink, 0, len(n.neighbors))
+	for id, l := range n.neighbors {
+		links = append(links, l)
+		delete(n.neighbors, id)
+	}
+	n.mu.Unlock()
+
+	for _, l := range links {
+		_ = l.tunnel.Close()
+	}
+	if n.ptySup != nil {
+		n.ptySup.DetachAll()
+	}
+	if n.desktopMgr != nil {
+		n.desktopMgr.Close()
+	}
+	n.tcpMu.Lock()
+	for id, tm := range n.tcpMgrs {
+		tm.CloseAll()
+		delete(n.tcpMgrs, id)
+	}
+	n.tcpMu.Unlock()
+
+	if n.pfs != nil {
+		n.pfs.WipeAll()
+	}
+	if n.identity != nil {
+		n.identity.Wipe()
+	}
+	if n.directSrv != nil {
+		_ = n.directSrv.Close()
+	}
+	if n.sigCh != nil {
+		return n.sigCh.Close()
+	}
+	return nil
+}
+
+func (n *Node) announceLoop() {
+	ticker := time.NewTicker(12 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-ticker.C:
+			n.broadcastAnnounce()
+		}
+	}
+}
+
+func (n *Node) broadcastAnnounce() {
+	if n.sigCh == nil {
+		return
+	}
+	n.mu.RLock()
+	nbrs := make([]string, 0, len(n.neighbors))
+	for id := range n.neighbors {
+		nbrs = append(nbrs, id)
+	}
+	n.mu.RUnlock()
+	sort.Strings(nbrs)
+
+	directAddrs, visionTCPPort := n.collectAdvertisedDirectAddrs()
+	msg := signal.Message{
+		Role:      "mesh",
+		FromNode:  n.cfg.NodeID,
+		Type:      "announce",
+		Neighbors: nbrs,
+		CanRelay:  n.cfg.CanRelay,
+	}
+	if n.hasE2E() {
+		msg.EncMeta = n.sealLeaseSet(leaseSetMeta{
+			RealNodeID:  n.realNodeID,
+			OS:          runtime.GOOS,
+			Arch:        runtime.GOARCH,
+			IsAdmin:     executor.IsAdmin(),
+			DirectAddrs: directAddrs,
+			VisionTCPPort: visionTCPPort,
+		})
+	} else {
+		msg.OS = runtime.GOOS
+		msg.Arch = runtime.GOARCH
+		msg.IsAdmin = executor.IsAdmin()
+		msg.DirectAddrs = directAddrs
+		msg.VisionTCPPort = visionTCPPort
+	}
+	_ = n.sendSignal(n.ctx, msg)
+}
+
+func (n *Node) broadcastTopologyToNeighbors() {
+	n.mu.RLock()
+	nbrs := make([]string, 0, len(n.neighbors))
+	links := make([]*neighborLink, 0, len(n.neighbors))
+	for id, l := range n.neighbors {
+		nbrs = append(nbrs, id)
+		links = append(links, l)
+	}
+	known := make(map[string][]string, len(n.peers))
+	knownMeta := make(map[string]string, len(n.peers))
+	for id, rec := range n.peers {
+		if len(rec.neighbors) > 0 {
+			known[id] = append([]string(nil), rec.neighbors...)
+		}
+		if rec.encMeta != "" {
+			knownMeta[id] = rec.encMeta
+		}
+	}
+	n.mu.RUnlock()
+	sort.Strings(nbrs)
+
+	upd := TopologyUpdate{
+		FromNode:  n.cfg.NodeID,
+		Neighbors: nbrs,
+		CanRelay:  n.cfg.CanRelay,
+		Known:     known,
+		KnownMeta: knownMeta,
+	}
+	if n.hasE2E() {
+		upd.EncMeta = n.sealLeaseSet(leaseSetMeta{
+			RealNodeID: n.realNodeID,
+			OS:         runtime.GOOS,
+			Arch:       runtime.GOARCH,
+			IsAdmin:    executor.IsAdmin(),
+		})
+	} else {
+		upd.OS = runtime.GOOS
+		upd.Arch = runtime.GOARCH
+		upd.IsAdmin = executor.IsAdmin()
+	}
+	for _, l := range links {
+		if l.tunnel != nil && l.tunnel.RPC != nil {
+			_ = l.tunnel.RPC.SendEvent(protocol.EventMeshTopology, upd)
+		}
+	}
+}
+
+func (n *Node) markInBandSeen(msg signal.Message) bool {
+	if msg.Timestamp == 0 {
+		msg.Timestamp = time.Now().Unix()
+	}
+	var detail string
+	if len(msg.Candidates) > 0 {
+		sum := sha256.Sum256([]byte(strings.Join(msg.Candidates, "\n")))
+		detail = fmt.Sprintf("%x", sum[:8])
+	} else if msg.SDP != "" {
+		sum := sha256.Sum256([]byte(msg.SDP))
+		detail = fmt.Sprintf("%x", sum[:8])
+	}
+	key := fmt.Sprintf("%s|%s|%s|%s|%d|%s", msg.FromNode, msg.ToNode, msg.Type, msg.SessionID, msg.Timestamp, detail)
+	now := time.Now()
+	n.inBandMu.Lock()
+	defer n.inBandMu.Unlock()
+	if len(n.inBandSeen) > 512 {
+		for k, ts := range n.inBandSeen {
+			if now.Sub(ts) > 60*time.Second {
+				delete(n.inBandSeen, k)
+			}
+		}
+	}
+	if ts, ok := n.inBandSeen[key]; ok && now.Sub(ts) < 60*time.Second {
+		return false
+	}
+	n.inBandSeen[key] = now
+	return true
+}
+
+func (n *Node) floodInBandSignal(msg signal.Message, ttl int, excludeNeighbor string) {
+	if ttl <= 0 {
+		return
+	}
+	env := InBandSignalEnvelope{
+		Msg:    msg,
+		TTL:    ttl,
+		Origin: n.cfg.NodeID,
+	}
+	n.mu.RLock()
+	links := make([]*neighborLink, 0, len(n.neighbors))
+	for id, l := range n.neighbors {
+		if id != excludeNeighbor && l.tunnel != nil && l.tunnel.RPC != nil {
+			links = append(links, l)
+		}
+	}
+	n.mu.RUnlock()
+	for _, l := range links {
+		_ = l.tunnel.RPC.SendEvent(protocol.EventMeshSignal, env)
+	}
+}
+
+func (n *Node) sendSignal(ctx context.Context, msg signal.Message) error {
+	if msg.Timestamp == 0 {
+		msg.Timestamp = time.Now().Unix()
+	}
+	n.markInBandSeen(msg)
+	n.floodInBandSignal(msg, DefaultTTL, "")
+	if n.sigCh != nil {
+		return n.sigCh.Send(ctx, msg)
+	}
+	return nil
+}
+
+func (n *Node) signalLoop() {
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case msg, ok := <-n.sigCh.Receive():
+			if !ok {
+				return
+			}
+			if msg.Type != "announce" && !n.markInBandSeen(msg) {
+				continue
+			}
+			n.handleSignalMessage(msg)
+		}
+	}
+}
+
+func (n *Node) handleSignalMessage(msg signal.Message) {
+	if msg.Role != "mesh" || !isValidNodeID(msg.FromNode) || msg.FromNode == n.cfg.NodeID {
+		return
+	}
+
+	switch msg.Type {
+	case "announce":
+		n.handleAnnounce(msg)
+	case "offer":
+		if msg.ToNode == n.cfg.NodeID {
+			go n.handleIncomingOffer(msg)
+		}
+	case "answer", "candidates":
+		if msg.ToNode == n.cfg.NodeID {
+			// Deliver to either an outgoing dial waiter or an incoming HostSession.
+			n.offerWaitMu.Lock()
+			w, isDialer := n.offerWaiter[msg.SessionID]
+			n.offerWaitMu.Unlock()
+			if isDialer {
+				select {
+				case w <- msg:
+				default:
+				}
+				return
+			}
+			if msg.Type == "candidates" {
+				n.mu.Lock()
+				hs, ok := n.pendingSess[msg.SessionID]
+				if !ok {
+					n.pendingCand[msg.SessionID] = append(n.pendingCand[msg.SessionID], msg.Candidates...)
+				}
+				n.mu.Unlock()
+				if ok {
+					hs.AddRemoteCandidates(msg.Candidates)
+				}
+			}
+		}
+	}
+}
+
+func (n *Node) recordPeerMetaLocked(routeID, osName, archName string, isAdmin, canRelay bool, encMeta string, neighbors []string) {
+	if !isValidNodeID(routeID) {
+		return
+	}
+	rec, exists := n.peers[routeID]
+	if !exists {
+		rec = &peerRecord{nodeID: routeID}
+		n.peers[routeID] = rec
+	}
+	rec.canRelay = canRelay
+	if neighbors != nil {
+		rec.neighbors = append([]string(nil), neighbors...)
+	}
+	if encMeta != "" {
+		rec.encMeta = encMeta
+	}
+	rec.lastSeen = time.Now()
+
+	if n.hasE2E() {
+		if meta, sessKey, isFriend, scope, ok := n.tryOpenLeaseSet(routeID, rec.encMeta); ok {
+			safeRealID := sanitizeNodeID(meta.RealNodeID)
+			if safeRealID == "" {
+				return
+			}
+			var peerEdPub ed25519.PublicKey
+			if meta.IdentityPub != "" {
+				parsedPub, err := ParseIdentityPublicKey(meta.IdentityPub)
+				if err != nil {
+					return
+				}
+				if len(rec.identityPub) > 0 && !bytes.Equal(rec.identityPub, parsedPub) {
+					return
+				}
+				peerEdPub = parsedPub
+			}
+			rec.os = meta.OS
+			rec.arch = meta.Arch
+			rec.isAdmin = meta.IsAdmin
+			rec.friend = isFriend
+			rec.scope = scope
+			rec.sessionKey = sessKey
+			if len(meta.DirectAddrs) > 0 {
+				rec.directAddrs = append([]string(nil), meta.DirectAddrs...)
+			}
+			if meta.VisionTCPPort > 0 {
+				rec.visionTCPPort = meta.VisionTCPPort
+			}
+			if len(peerEdPub) > 0 {
+				rec.identityPub = peerEdPub
+			}
+			if prevRoute, hasPrev := n.realToRoute[safeRealID]; !hasPrev || prevRoute == routeID {
+				n.realToRoute[safeRealID] = routeID
+			} else if prevRec := n.peers[prevRoute]; prevRec == nil || (prevRec.friend && !isFriend) {
+				n.realToRoute[safeRealID] = routeID
+			}
+			n.routeToReal[routeID] = safeRealID
+		}
+	} else {
+		if osName != "" {
+			rec.os = osName
+		}
+		if archName != "" {
+			rec.arch = archName
+		}
+		rec.isAdmin = isAdmin
+	}
+}
+
+func (n *Node) handleAnnounce(msg signal.Message) {
+	if n.cfg.PrivateOnly && n.hasE2E() {
+		if _, _, _, _, ok := n.tryOpenLeaseSet(msg.FromNode, msg.EncMeta); !ok {
+			return
+		}
+	}
+	n.mu.Lock()
+	n.recordPeerMetaLocked(msg.FromNode, msg.OS, msg.Arch, msg.IsAdmin, msg.CanRelay, msg.EncMeta, msg.Neighbors)
+	if rec, ok := n.peers[msg.FromNode]; ok {
+		rec.directUpdatedAt = time.Now()
+		if !n.hasE2E() {
+			if len(msg.DirectAddrs) > 0 {
+				rec.directAddrs = append([]string(nil), msg.DirectAddrs...)
+			}
+			if msg.VisionTCPPort > 0 {
+				rec.visionTCPPort = msg.VisionTCPPort
+			}
+		}
+	}
+	_, alreadyConnected := n.neighbors[msg.FromNode]
+	canDial := n.canDirectPeerLocked(msg.FromNode)
+	shouldEcho := !alreadyConnected && canDial && (msg.FromNode < n.cfg.NodeID || n.cfg.PrivateOnly)
+	if shouldEcho {
+		if time.Since(n.lastEcho[msg.FromNode]) < 3*time.Second {
+			shouldEcho = false
+		} else {
+			n.lastEcho[msg.FromNode] = time.Now()
+		}
+	}
+	n.mu.Unlock()
+
+	if shouldEcho {
+		if n.cfg.NodeID < msg.FromNode {
+			n.broadcastAnnounce()
+		} else {
+			go n.broadcastAnnounce()
+		}
+	}
+
+	// Deterministic tie-breaker: lexicographically smaller NodeID initiates direct link
+	// so two peers do not race duplicate offers simultaneously.
+	if !alreadyConnected && n.cfg.NodeID < msg.FromNode && canDial {
+		go func(target string) {
+			ctx, cancel := context.WithTimeout(n.ctx, 12*time.Second)
+			defer cancel()
+			if err := n.DialNeighbor(ctx, target); err != nil {
+				log.Printf("[mesh:%s] dial neighbor %s failed: %v", n.cfg.NodeID, target, err)
+			}
+		}(msg.FromNode)
+	}
+}
+
+func (n *Node) isAuthorizedPeerLocked(routeID string) bool {
+	if !n.hasE2E() {
+		return true
+	}
+	rec, ok := n.peers[routeID]
+	_, hasReal := n.routeToReal[routeID]
+	return ok && (hasReal || len(rec.sessionKey) > 0)
+}
+
+func (n *Node) isAuthorizedPeer(routeID string) bool {
+	if !n.hasE2E() {
+		return true
+	}
+	n.mu.RLock()
+	ok := n.isAuthorizedPeerLocked(routeID)
+	n.mu.RUnlock()
+	return ok
+}
+
+func (n *Node) canDirectPeerLocked(remote string) bool {
+	if n.cfg.PrivateOnly && n.hasE2E() && !n.isAuthorizedPeerLocked(remote) {
+		return false
+	}
+	if n.cfg.AllowDirectPeer != nil {
+		return n.cfg.AllowDirectPeer(remote)
+	}
+	return true
+}
+
+func (n *Node) canDirectPeer(remote string) bool {
+	if n.cfg.PrivateOnly && n.hasE2E() && !n.isAuthorizedPeer(remote) {
+		return false
+	}
+	if n.cfg.AllowDirectPeer != nil {
+		return n.cfg.AllowDirectPeer(remote)
+	}
+	return true
+}
+
+// DialNeighbor establishes a direct WebRTC P2P link to a specific Mesh peer.
+func (n *Node) DialNeighbor(ctx context.Context, targetNodeID string) error {
+	if targetNodeID == "" || targetNodeID == n.cfg.NodeID {
+		return errors.New("invalid neighbor target")
+	}
+	if !n.canDirectPeer(targetNodeID) {
+		return fmt.Errorf("direct connection to %s blocked by policy/NAT", targetNodeID)
+	}
+
+	n.mu.Lock()
+	if _, ok := n.neighbors[targetNodeID]; ok {
+		n.mu.Unlock()
+		return nil
+	}
+	if waitCh, busy := n.dialing[targetNodeID]; busy {
+		n.mu.Unlock()
+		select {
+		case <-waitCh:
+			n.mu.RLock()
+			_, ok := n.neighbors[targetNodeID]
+			n.mu.RUnlock()
+			if ok {
+				return nil
+			}
+			return fmt.Errorf("concurrent dial to %s did not establish link", targetNodeID)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	doneCh := make(chan struct{})
+	n.dialing[targetNodeID] = doneCh
+	n.mu.Unlock()
+
+	defer func() {
+		n.mu.Lock()
+		delete(n.dialing, targetNodeID)
+		n.mu.Unlock()
+		close(doneCh)
+	}()
+
+	if n.transportMode != transport.ModeWebRTC {
+		if tunnel, derr := n.dialDirectNeighbor(ctx, targetNodeID); derr == nil && tunnel != nil {
+			n.registerNeighbor(targetNodeID, tunnel)
+			return nil
+		} else if n.transportMode == transport.ModeTCP || n.transportMode == transport.ModeVisionTCP {
+			if derr != nil {
+				return fmt.Errorf("direct transport dial %s (%s): %w", targetNodeID, n.transportMode, derr)
+			}
+		}
+	}
+
+	sessionID := uuid.NewString()
+	waitCh := make(chan signal.Message, 32)
+	n.offerWaitMu.Lock()
+	n.offerWaiter[sessionID] = waitCh
+	n.offerWaitMu.Unlock()
+	defer func() {
+		n.offerWaitMu.Lock()
+		delete(n.offerWaiter, sessionID)
+		n.offerWaitMu.Unlock()
+	}()
+
+	adapter := &targetedSignal{
+		node:     n,
+		fromNode: n.cfg.NodeID,
+		toNode:   targetNodeID,
+		recvCh:   waitCh,
+	}
+
+	tunnel, err := p2p.DialWithChannel(ctx, adapter, sessionID, n.ice)
+	if err != nil {
+		return fmt.Errorf("dial mesh neighbor %s: %w", targetNodeID, err)
+	}
+	n.registerNeighbor(targetNodeID, tunnel)
+	return nil
+}
+
+func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
+	var addrs []string
+	seen := make(map[string]struct{})
+	addAddr := func(a string) {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			return
+		}
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			addrs = append(addrs, a)
+		}
+	}
+	for _, a := range n.cfg.DirectAddrs {
+		addAddr(a)
+	}
+	fakePort := 0
+	if n.directSrv != nil {
+		fakePort = n.directSrv.VisionTCPPort()
+		tcpPort := n.directSrv.TCPPort()
+		if tcpPort > 0 && len(addrs) == 0 {
+			host, _, _ := net.SplitHostPort(strings.TrimSpace(n.cfg.DirectListenAddr))
+			if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
+				addAddr(net.JoinHostPort(ip.String(), fmt.Sprintf("%d", tcpPort)))
+			} else if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+				for _, ia := range ifAddrs {
+					ipNet, ok := ia.(*net.IPNet)
+					if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
+						continue
+					}
+					if v4 := ipNet.IP.To4(); v4 != nil {
+						addAddr(net.JoinHostPort(v4.String(), fmt.Sprintf("%d", tcpPort)))
+					}
+				}
+			}
+		}
+	}
+	return addrs, fakePort
+}
+
+func (n *Node) wrapFrameConnAsTunnel(remoteID string, fc transport.FrameConn) *p2p.Tunnel {
+	rpc := protocol.NewRPCChannel(func(frame []byte) error {
+		return fc.WriteFrame(frame)
+	}, nil)
+	t := p2p.NewCustomTunnel(rpc, fc.Close, protocol.ConnInfo{
+		Transport:       fc.TransportName(),
+		ICEState:        "connected",
+		LocalCandidate:  fc.LocalAddr().String(),
+		RemoteCandidate: fc.RemoteAddr().String(),
+		DirectP2P:       true,
+	})
+	go func() {
+		defer func() {
+			_ = t.Close()
+			n.unregisterNeighbor(remoteID, t)
+		}()
+		for {
+			frame, err := fc.ReadFrame()
+			if err != nil {
+				return
+			}
+			rpc.OnFrame(frame)
+		}
+	}()
+	return t
+}
+
+func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameConn) {
+	if !isValidNodeID(remoteID) || remoteID == n.cfg.NodeID || !n.canDirectPeer(remoteID) {
+		_ = fc.Close()
+		return
+	}
+	if n.cfg.PrivateOnly && n.hasE2E() {
+		n.mu.RLock()
+		_, known := n.peers[remoteID]
+		n.mu.RUnlock()
+		if !known {
+			_ = fc.Close()
+			return
+		}
+	}
+	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
+	n.registerNeighbor(remoteID, tunnel)
+	log.Printf("[mesh:%s] inbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), remoteID, fc.RemoteAddr())
+}
+
+func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2p.Tunnel, error) {
+	n.mu.RLock()
+	rec := n.peers[targetNodeID]
+	var addrs []string
+	var fakePort int
+	if rec != nil {
+		addrs = append(addrs, rec.directAddrs...)
+		fakePort = rec.visionTCPPort
+	}
+	n.mu.RUnlock()
+
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no direct addresses advertised")
+	}
+	limit := len(addrs)
+	if limit > 3 {
+		limit = 3
+	}
+	var lastErr error
+	for _, tcpAddr := range addrs[:limit] {
+		fakeAddr := ""
+		if fakePort > 0 {
+			if host, _, err := net.SplitHostPort(tcpAddr); err == nil {
+				fakeAddr = net.JoinHostPort(host, fmt.Sprintf("%d", fakePort))
+			}
+		}
+		dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		fc, remoteID, err := transport.DialAuto(dCtx, tcpAddr, fakeAddr, transport.DialOptions{
+			Mode:         n.transportMode,
+			LocalRouteID: n.cfg.NodeID,
+			VisionTCPPort:  fakePort,
+			Timeout:      3 * time.Second,
+		})
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if remoteID != targetNodeID {
+			_ = fc.Close()
+			lastErr = fmt.Errorf("route id mismatch: got %q want %q", remoteID, targetNodeID)
+			continue
+		}
+		log.Printf("[mesh:%s] outbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), targetNodeID, tcpAddr)
+		return n.wrapFrameConnAsTunnel(targetNodeID, fc), nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("all direct candidates failed")
+	}
+	return nil, lastErr
+}
+
+func (n *Node) handleIncomingOffer(offer signal.Message) {
+	if offer.SessionID == "" || !n.canDirectPeer(offer.FromNode) {
+		return
+	}
+	now := time.Now()
+	n.mu.Lock()
+	if len(n.seenOffers) > 256 {
+		for sid, ts := range n.seenOffers {
+			if now.Sub(ts) > 60*time.Second {
+				delete(n.seenOffers, sid)
+			}
+		}
+	}
+	if _, seen := n.seenOffers[offer.SessionID]; seen {
+		n.mu.Unlock()
+		return
+	}
+	n.seenOffers[offer.SessionID] = now
+	n.mu.Unlock()
+
+	adapter := &targetedSignal{
+		node:     n,
+		fromNode: n.cfg.NodeID,
+		toNode:   offer.FromNode,
+	}
+
+	hs, err := p2p.AcceptOffer(
+		n.ctx,
+		offer,
+		adapter,
+		n.ice,
+		func(t *p2p.Tunnel) protocol.RequestHandler {
+			return func(_ context.Context, req protocol.Envelope) protocol.Envelope {
+				return protocol.Envelope{Error: "use mesh_packet over mesh links"}
+			}
+		},
+		func(t *p2p.Tunnel) {
+			n.registerNeighbor(offer.FromNode, t)
+		},
+		func(t *p2p.Tunnel) {
+			n.mu.Lock()
+			delete(n.pendingSess, offer.SessionID)
+			delete(n.pendingCand, offer.SessionID)
+			n.mu.Unlock()
+			n.unregisterNeighbor(offer.FromNode, t)
+		},
+	)
+	if err != nil {
+		log.Printf("[mesh:%s] accept offer from %s failed: %v", n.cfg.NodeID, offer.FromNode, err)
+		return
+	}
+
+	n.mu.Lock()
+	n.pendingSess[offer.SessionID] = hs
+	queued := n.pendingCand[offer.SessionID]
+	delete(n.pendingCand, offer.SessionID)
+	n.mu.Unlock()
+	if len(queued) > 0 {
+		hs.AddRemoteCandidates(queued)
+	}
+}
+
+func (n *Node) registerNeighbor(remoteID string, t *p2p.Tunnel) {
+	if t.RPC != nil {
+		t.RPC.SetEventHandler(func(ev protocol.Envelope) {
+			n.handleLinkEvent(remoteID, ev)
+		})
+	}
+	n.mu.Lock()
+	old := n.neighbors[remoteID]
+	n.neighbors[remoteID] = &neighborLink{nodeID: remoteID, tunnel: t}
+	if rec, ok := n.peers[remoteID]; ok {
+		rec.lastSeen = time.Now()
+	} else {
+		n.peers[remoteID] = &peerRecord{nodeID: remoteID, canRelay: true, lastSeen: time.Now()}
+	}
+	n.mu.Unlock()
+
+	if old != nil && old.tunnel != t {
+		_ = old.tunnel.Close()
+	}
+
+	go func() {
+		<-t.Done()
+		n.unregisterNeighbor(remoteID, t)
+	}()
+
+	log.Printf("[mesh:%s] direct neighbor UP: %s", n.cfg.NodeID, remoteID)
+	n.broadcastTopologyToNeighbors()
+	n.broadcastAnnounce()
+	if n.hasE2E() && n.pfs != nil && !n.pfs.hasActiveSession(remoteID) {
+		if key, _ := n.sessionKeyForPeer(remoteID); len(key) > 0 {
+			go n.initiateRekey(remoteID, false)
+		}
+	}
+	if n.ota != nil {
+		go n.ota.MaybePushToPeer(remoteID)
+	}
+}
+
+func (n *Node) unregisterNeighbor(remoteID string, t *p2p.Tunnel) {
+	n.mu.Lock()
+	cur, ok := n.neighbors[remoteID]
+	if ok && cur.tunnel == t {
+		delete(n.neighbors, remoteID)
+	}
+	n.mu.Unlock()
+	if ok && cur.tunnel == t {
+		n.broadcastTopologyToNeighbors()
+		n.broadcastAnnounce()
+	}
+}
+
+// Peers returns all known Mesh nodes and the shortest route (direct or multi-hop relay) to each.
+// When UserKey is configured, only peers sharing the same UserKey (successfully decrypted LeaseSet)
+// are returned; foreign relay hops remain anonymous blinded RouteIDs.
+func (n *Node) Peers() []PeerInfo {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	adj := n.buildAdjacencyLocked()
+	nodeIDs := make(map[string]struct{})
+	for id := range n.peers {
+		if id != n.cfg.NodeID {
+			nodeIDs[id] = struct{}{}
+		}
+	}
+	for id := range n.neighbors {
+		if id != n.cfg.NodeID {
+			nodeIDs[id] = struct{}{}
+		}
+	}
+	for id, nbrs := range adj {
+		if id != n.cfg.NodeID {
+			nodeIDs[id] = struct{}{}
+		}
+		for _, nb := range nbrs {
+			if nb != n.cfg.NodeID {
+				nodeIDs[nb] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]PeerInfo, 0, len(nodeIDs))
+	for id := range nodeIDs {
+		displayID := id
+		if n.hasE2E() {
+			realName, ok := n.routeToReal[id]
+			if !ok {
+				// Foreign node with different UserKey: invisible in Peers()!
+				continue
+			}
+			displayID = realName
+		}
+
+		rec := n.peers[id]
+		nbrLink, isDirect := n.neighbors[id]
+		isLAN := false
+		if isDirect && nbrLink != nil && nbrLink.tunnel != nil {
+			isLAN = isPrivateLANCandidate(nbrLink.tunnel.ConnInfo().RemoteCandidate)
+		}
+		rawRoute := bfsRoute(adj, n.cfg.NodeID, id)
+		if !isDirect && rec != nil && !rec.lastSeen.IsZero() {
+			age := time.Since(rec.lastSeen)
+			if age > 90*time.Second || (len(rawRoute) == 0 && age > 30*time.Second) {
+				continue
+			}
+		}
+		displayRoute := make([]string, 0, len(rawRoute))
+		for _, hop := range rawRoute {
+			if hop == n.cfg.NodeID {
+				displayRoute = append(displayRoute, n.realNodeID)
+			} else if n.hasE2E() {
+				if rn, ok := n.routeToReal[hop]; ok {
+					displayRoute = append(displayRoute, rn)
+				} else {
+					displayRoute = append(displayRoute, hop)
+				}
+			} else {
+				displayRoute = append(displayRoute, hop)
+			}
+		}
+
+		info := PeerInfo{
+			NodeID: displayID,
+			Direct: isDirect,
+			LAN:    isLAN,
+			Route:  displayRoute,
+		}
+		if rec == nil || !rec.friend {
+			info.VirtualIP = VirtualIPString(n.cfg.UserKey, displayID)
+		}
+		if len(displayRoute) >= 2 {
+			info.NextHop = displayRoute[1]
+			info.Hops = len(displayRoute) - 1
+		}
+		if rec != nil {
+			info.OS = rec.os
+			info.Arch = rec.arch
+			info.IsAdmin = rec.isAdmin
+			info.CanRelay = rec.canRelay
+			info.Friend = rec.friend
+			info.Scope = rec.scope
+			info.Neighbors = append([]string(nil), rec.neighbors...)
+			info.LastSeen = rec.lastSeen
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	return out
+}
+
+func (n *Node) hasUserKey() bool {
+	return strings.TrimSpace(n.cfg.UserKey) != ""
+}
+
+func validateDialAddressSyntax(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid dial address: %w", err)
+	}
+	host = strings.Trim(host, "[]")
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".mesh") {
+		return fmt.Errorf("tcp friend cannot dial local hostnames (%s)", host)
+	}
+	return nil
+}
+
+func isPublicRoutableIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 {
+			return false
+		}
+		// Reject CGNAT (100.64.0.0/10), benchmarking (198.18.0.0/15), and reserved (>=240.0.0.0).
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return false
+		}
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return false
+		}
+		if v4[0] >= 240 {
+			return false
+		}
+	}
+	return true
+}
+
+func publicOnlyDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid dialed address %q: %w", address, err)
+	}
+	host = strings.Trim(host, "[]")
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	ip := net.ParseIP(host)
+	if !isPublicRoutableIP(ip) {
+		return fmt.Errorf("tcp friend cannot dial private/loopback/metadata IP %s", host)
+	}
+	return nil
+}
+
+func isPrivateLANCandidate(cand string) bool {
+	if cand == "" {
+		return false
+	}
+	if idx := strings.IndexByte(cand, ' '); idx > 0 {
+		cand = cand[:idx]
+	}
+	host := cand
+	if h, _, err := net.SplitHostPort(cand); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Exclude our 10.24.0.0/16 overlay subnet.
+		if v4[0] == 10 && v4[1] == 24 {
+			return false
+		}
+		if v4[0] == 10 {
+			return true
+		}
+		if v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31 {
+			return true
+		}
+		if v4[0] == 192 && v4[1] == 168 {
+			return true
+		}
+		return false
+	}
+	return ip.IsLinkLocalUnicast() || (len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc)
+}
+
+func (n *Node) resolveTargetRouteID(target string) string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if r, ok := n.realToRoute[target]; ok {
+		return r
+	}
+	return target
+}
+
+func (n *Node) buildAdjacencyLocked() map[string][]string {
+	adj := make(map[string][]string)
+	addEdge := func(a, b string) {
+		if a == "" || b == "" || a == b {
+			return
+		}
+		for _, x := range adj[a] {
+			if x == b {
+				return
+			}
+		}
+		adj[a] = append(adj[a], b)
+	}
+
+	for nbr := range n.neighbors {
+		addEdge(n.cfg.NodeID, nbr)
+		addEdge(nbr, n.cfg.NodeID)
+	}
+	for id, rec := range n.peers {
+		// Only relay through peers that allow relaying (or are direct endpoints).
+		for _, nbr := range rec.neighbors {
+			if rec.canRelay || id == n.cfg.NodeID {
+				addEdge(id, nbr)
+				addEdge(nbr, id)
+			}
+		}
+	}
+	return adj
+}
+
+func bfsRoute(adj map[string][]string, start, target string) []string {
+	if start == target {
+		return []string{start}
+	}
+	visited := map[string]bool{start: true}
+	queue := [][]string{{start}}
+	for len(queue) > 0 {
+		path := queue[0]
+		queue = queue[1:]
+		last := path[len(path)-1]
+		nbrs := append([]string(nil), adj[last]...)
+		sort.Strings(nbrs)
+		for _, next := range nbrs {
+			if visited[next] {
+				continue
+			}
+			newPath := append(append([]string(nil), path...), next)
+			if next == target {
+				return newPath
+			}
+			visited[next] = true
+			queue = append(queue, newPath)
+		}
+	}
+	return nil
+}
+
+func (n *Node) sessionKeyForPeer(routeID string) ([]byte, string) {
+	if !n.hasE2E() {
+		return nil, "all"
+	}
+	if routeID == n.cfg.NodeID {
+		return n.e2eKey, "all"
+	}
+	n.mu.RLock()
+	rec := n.peers[routeID]
+	n.mu.RUnlock()
+	if rec != nil && len(rec.sessionKey) > 0 {
+		scope := rec.scope
+		if scope == "" {
+			scope = "chat"
+		}
+		return rec.sessionKey, scope
+	}
+	return nil, ""
+}
+
+func (n *Node) peerIdentityPub(routeID string) ed25519.PublicKey {
+	n.mu.RLock()
+	rec := n.peers[routeID]
+	n.mu.RUnlock()
+	if rec != nil && len(rec.identityPub) > 0 {
+		return rec.identityPub
+	}
+	return nil
+}
+
+func (n *Node) notifyPFSReady(peerID string) {
+	n.pfsWaitMu.Lock()
+	if ch, ok := n.pfsWaiter[peerID]; ok {
+		close(ch)
+		delete(n.pfsWaiter, peerID)
+	}
+	n.pfsWaitMu.Unlock()
+}
+
+func (n *Node) ensurePFSSession(ctx context.Context, dstRouteID string) error {
+	if !n.hasE2E() || dstRouteID == n.cfg.NodeID {
+		return nil
+	}
+	key, _ := n.sessionKeyForPeer(dstRouteID)
+	if len(key) == 0 {
+		return fmt.Errorf("unknown or unauthorized peer %s", dstRouteID)
+	}
+	if n.pfs == nil {
+		return errors.New("pfs not initialized")
+	}
+	if n.pfs.hasActiveSession(dstRouteID) {
+		return nil
+	}
+
+	waitCtx := ctx
+	if waitCtx == nil {
+		waitCtx = n.ctx
+	}
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	if _, hasDeadline := waitCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(waitCtx, 8*time.Second)
+		defer cancel()
+	}
+
+	var nodeDone <-chan struct{}
+	if n.ctx != nil {
+		nodeDone = n.ctx.Done()
+	}
+
+	for attempt := 0; ; attempt++ {
+		if n.pfs.hasActiveSession(dstRouteID) {
+			return nil
+		}
+		n.pfsWaitMu.Lock()
+		ch, ok := n.pfsWaiter[dstRouteID]
+		if !ok {
+			ch = make(chan struct{})
+			n.pfsWaiter[dstRouteID] = ch
+		}
+		n.pfsWaitMu.Unlock()
+
+		sendErrCh := make(chan error, 1)
+		go func(force bool) {
+			sendErrCh <- n.initiateRekeyErr(dstRouteID, force)
+		}(attempt > 0)
+
+		retryWait := 3 * time.Second
+		select {
+		case err := <-sendErrCh:
+			if err != nil {
+				// Route/send failed before leaving node; retry sooner.
+				retryWait = 400 * time.Millisecond
+			}
+		case <-ch:
+			continue
+		case <-waitCtx.Done():
+			return fmt.Errorf("pfs handshake timeout for %s: %w", dstRouteID, waitCtx.Err())
+		case <-nodeDone:
+			return n.ctx.Err()
+		}
+
+		retryTimer := time.NewTimer(retryWait)
+		select {
+		case <-ch:
+			retryTimer.Stop()
+		case <-retryTimer.C:
+		case <-waitCtx.Done():
+			retryTimer.Stop()
+			return fmt.Errorf("pfs handshake timeout for %s: %w", dstRouteID, waitCtx.Err())
+		case <-nodeDone:
+			retryTimer.Stop()
+			return n.ctx.Err()
+		}
+	}
+}
+
+func (n *Node) buildStaticOutboundPacket(dstRouteID string, env protocol.Envelope) (Packet, error) {
+	pkt := Packet{
+		PacketID: uuid.NewString()[:12],
+		Src:      n.cfg.NodeID,
+		Dst:      dstRouteID,
+		Via:      []string{n.cfg.NodeID},
+		TTL:      DefaultTTL,
+	}
+	if n.hasE2E() {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			return pkt, err
+		}
+		key, _ := n.sessionKeyForPeer(dstRouteID)
+		if len(key) == 0 {
+			return pkt, fmt.Errorf("unknown or unauthorized peer %s", dstRouteID)
+		}
+		enc, err := sealE2E(key, n.cfg.NodeID+":"+dstRouteID, raw)
+		if err != nil {
+			return pkt, err
+		}
+		pkt.EncPayload = enc
+	} else {
+		pkt.Envelope = env
+	}
+	return pkt, nil
+}
+
+func (n *Node) buildOutboundPacket(dstRouteID string, env protocol.Envelope) (Packet, error) {
+	pkt := Packet{
+		PacketID: uuid.NewString()[:12],
+		Src:      n.cfg.NodeID,
+		Dst:      dstRouteID,
+		Via:      []string{n.cfg.NodeID},
+		TTL:      DefaultTTL,
+	}
+	if n.hasE2E() {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			return pkt, err
+		}
+		key, _ := n.sessionKeyForPeer(dstRouteID)
+		if len(key) == 0 {
+			return pkt, fmt.Errorf("unknown or unauthorized peer %s", dstRouteID)
+		}
+		aad := n.cfg.NodeID + ":" + dstRouteID
+		if n.pfs != nil {
+			if kid, enc, ok := n.pfs.seal(dstRouteID, aad, raw); ok {
+				pkt.KeyID = kid
+				pkt.EncPayload = enc
+				if n.pfs.needsRekey(dstRouteID) {
+					go n.initiateRekey(dstRouteID, false)
+				}
+				return pkt, nil
+			}
+			if n.pfs.needsRekey(dstRouteID) {
+				go n.initiateRekey(dstRouteID, false)
+			}
+		}
+		return pkt, fmt.Errorf("pfs session not established for %s", dstRouteID)
+	} else {
+		pkt.Envelope = env
+	}
+	return pkt, nil
+}
+
+// OTAStageAndPush stages a signed release locally and broadcasts it to all own-UserKey peers.
+func (n *Node) OTAStageAndPush(version string, artifacts map[string][]byte) (protocol.OTAManifest, error) {
+	if n.ota == nil {
+		return protocol.OTAManifest{}, errors.New("ota not initialized")
+	}
+	m, err := n.ota.StageLocalRelease(version, artifacts)
+	if err != nil {
+		return m, err
+	}
+	n.ota.BroadcastManifest()
+	return m, nil
+}
+
+// OTAStatus returns the local node's OTA version and cache status.
+func (n *Node) OTAStatus() protocol.OTAStatusResponse {
+	if n.ota == nil {
+		return protocol.OTAStatusResponse{CurrentVersion: BuildVersion}
+	}
+	return n.ota.Status()
+}
+
+// PFSKeyID returns the active PFS KeyID for the target peer (or empty if not yet established).
+func (n *Node) PFSKeyID(targetNodeID string) string {
+	if n.pfs == nil {
+		return ""
+	}
+	return n.pfs.currentKeyID(n.resolveTargetRouteID(targetNodeID))
+}
+
+// ForceRekey initiates an immediate X25519 PFS rekey handshake with targetNodeID.
+func (n *Node) ForceRekey(targetNodeID string) {
+	if !n.hasE2E() || n.pfs == nil {
+		return
+	}
+	n.initiateRekey(n.resolveTargetRouteID(targetNodeID), true)
+}
+
+func (n *Node) initiateRekey(dstRouteID string, force bool) {
+	_ = n.initiateRekeyErr(dstRouteID, force)
+}
+
+func (n *Node) initiateRekeyErr(dstRouteID string, force bool) error {
+	if !n.hasE2E() || n.pfs == nil || n.ctx == nil || n.ctx.Err() != nil {
+		return nil
+	}
+	rp, started, err := n.pfs.startInit(dstRouteID, force)
+	if err != nil {
+		return err
+	}
+	if !started {
+		return nil
+	}
+	return n.sendRekeyPayload(dstRouteID, rp)
+}
+
+func (n *Node) sendRekeyPayload(dstRouteID string, rp rekeyPayload) error {
+	if n.ctx == nil || n.ctx.Err() != nil {
+		return context.Canceled
+	}
+	raw, err := json.Marshal(rp)
+	if err != nil {
+		return err
+	}
+	env := protocol.Envelope{
+		ID:     uuid.NewString()[:8],
+		Type:   "event",
+		Method: protocol.EventMeshRekey,
+		Params: raw,
+	}
+	pkt, err := n.buildStaticOutboundPacket(dstRouteID, env)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, 8*time.Second)
+	defer cancel()
+	return n.forwardPacket(ctx, pkt)
+}
+
+// Call invokes an RPC method on any Mesh peer (dstNodeID), automatically using a
+// direct P2P link if available or routing transparently through any intermediate Mesh relay node.
+func (n *Node) Call(ctx context.Context, dstNodeID, method string, params any, out any) ([]string, error) {
+	if dstNodeID == "" {
+		return nil, errors.New("target node_id is required")
+	}
+	dstRouteID := n.resolveTargetRouteID(dstNodeID)
+
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return nil, fmt.Errorf("marshal params: %w", err)
+		}
+		rawParams = b
+	}
+
+	reqID := uuid.NewString()
+	respCh := make(chan Packet, 1)
+	n.callMu.Lock()
+	n.calls[reqID] = respCh
+	n.callMu.Unlock()
+	defer func() {
+		n.callMu.Lock()
+		delete(n.calls, reqID)
+		n.callMu.Unlock()
+	}()
+
+	if err := n.ensurePFSSession(ctx, dstRouteID); err != nil {
+		return nil, err
+	}
+
+	pkt, err := n.buildOutboundPacket(dstRouteID, protocol.Envelope{
+		ID:     reqID,
+		Type:   "req",
+		Method: method,
+		Params: rawParams,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := n.forwardPacket(ctx, pkt); err != nil {
+		return nil, err
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case respPkt := <-respCh:
+		if respPkt.Envelope.Error != "" {
+			return respPkt.Via, errors.New(respPkt.Envelope.Error)
+		}
+		if out != nil && len(respPkt.Envelope.Result) > 0 {
+			if err := json.Unmarshal(respPkt.Envelope.Result, out); err != nil {
+				return respPkt.Via, fmt.Errorf("unmarshal mesh rpc result: %w", err)
+			}
+		}
+		return respPkt.Via, nil
+	}
+}
+
+// SendEvent sends a one-way event (e.g. PTY input/resize or TCP data) to any Mesh peer across 1..N hops.
+func (n *Node) SendEvent(ctx context.Context, dstNodeID, method string, params any) error {
+	return n.SendEventStriped(ctx, dstNodeID, method, params, 0)
+}
+
+// SendEventStriped distributes chunks of a stream across up to K disjoint Mesh relay paths
+// using stripeIdx, automatically failing over to healthy alternate relays if a link fails.
+func (n *Node) SendEventStriped(ctx context.Context, dstNodeID, method string, params any, stripeIdx uint64) error {
+	dstRouteID := n.resolveTargetRouteID(dstNodeID)
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		rawParams = b
+	}
+	if err := n.ensurePFSSession(ctx, dstRouteID); err != nil {
+		return err
+	}
+	pkt, err := n.buildOutboundPacket(dstRouteID, protocol.Envelope{
+		Type:   "event",
+		Method: method,
+		Params: rawParams,
+	})
+	if err != nil {
+		return err
+	}
+	if pkt.Dst == n.cfg.NodeID {
+		n.deliverLocal(pkt)
+		return nil
+	}
+
+	n.mu.RLock()
+	adj := n.buildAdjacencyLocked()
+	paths := findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, pkt.Dst, 4)
+	n.mu.RUnlock()
+
+	if len(paths) > 1 {
+		start := int(stripeIdx % uint64(len(paths)))
+		for off := 0; off < len(paths); off++ {
+			cand := paths[(start+off)%len(paths)]
+			if cand != nil && cand.tunnel != nil && cand.tunnel.RPC != nil {
+				if err := cand.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt); err == nil {
+					return nil
+				}
+			}
+		}
+	}
+	return n.forwardPacket(ctx, pkt)
+}
+
+// SubscribeEvents registers a callback for incoming Mesh overlay events from a peer.
+func (n *Node) SubscribeEvents(key string, fn func(Packet)) func() {
+	n.eventMu.Lock()
+	n.evSub[key] = fn
+	n.eventMu.Unlock()
+	return func() {
+		n.eventMu.Lock()
+		delete(n.evSub, key)
+		n.eventMu.Unlock()
+	}
+}
+
+func (n *Node) forwardPacket(ctx context.Context, pkt Packet) error {
+	if pkt.Dst == n.cfg.NodeID {
+		n.deliverLocal(pkt)
+		return nil
+	}
+
+	n.mu.RLock()
+	// 1. Direct neighbor check (1 hop)
+	if link, ok := n.neighbors[pkt.Dst]; ok {
+		n.mu.RUnlock()
+		return link.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt)
+	}
+	// 2. Multi-hop route via topology BFS with automatic failover to alternate relays
+	adj := n.buildAdjacencyLocked()
+	paths := findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, pkt.Dst, 4)
+	n.mu.RUnlock()
+
+	for _, cand := range paths {
+		if cand != nil && cand.tunnel != nil && cand.tunnel.RPC != nil {
+			if err := cand.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt); err == nil {
+				return nil
+			}
+		}
+	}
+
+	// 3. On-demand direct dial if this node can reach Dst directly (enables any node to act as an on-demand relay!)
+	if n.canDirectPeer(pkt.Dst) {
+		dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := n.DialNeighbor(dialCtx, pkt.Dst)
+		cancel()
+		if err == nil {
+			n.mu.RLock()
+			link := n.neighbors[pkt.Dst]
+			n.mu.RUnlock()
+			if link != nil {
+				return link.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt)
+			}
+		}
+	}
+
+	return fmt.Errorf("no mesh route from %s to %s (direct unavailable and no relay path found)", n.cfg.NodeID, pkt.Dst)
+}
+
+func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
+	switch ev.Method {
+	case protocol.EventMeshTopology:
+		var upd TopologyUpdate
+		if json.Unmarshal(ev.Params, &upd) == nil && upd.FromNode != "" && upd.FromNode != n.cfg.NodeID {
+			n.mu.Lock()
+			n.recordPeerMetaLocked(upd.FromNode, upd.OS, upd.Arch, upd.IsAdmin, upd.CanRelay, upd.EncMeta, upd.Neighbors)
+			if rec, ok := n.peers[upd.FromNode]; ok {
+				rec.directUpdatedAt = time.Now()
+			}
+			for id, nbrs := range upd.Known {
+				if id == "" || id == n.cfg.NodeID || id == upd.FromNode {
+					continue
+				}
+				encMeta := upd.KnownMeta[id]
+				if existing, ok := n.peers[id]; !ok {
+					n.recordPeerMetaLocked(id, "", "", false, true, encMeta, nbrs)
+				} else {
+					if len(nbrs) > 0 && (len(existing.neighbors) == 0 || len(nbrs) > len(existing.neighbors) || time.Since(existing.directUpdatedAt) > 2*time.Second) {
+						existing.neighbors = append([]string(nil), nbrs...)
+					}
+					if encMeta != "" {
+						n.recordPeerMetaLocked(id, "", "", false, existing.canRelay, encMeta, nil)
+					}
+				}
+			}
+			for id, encMeta := range upd.KnownMeta {
+				if id == "" || id == n.cfg.NodeID || id == upd.FromNode || encMeta == "" {
+					continue
+				}
+				n.recordPeerMetaLocked(id, "", "", false, true, encMeta, nil)
+			}
+			n.mu.Unlock()
+			if n.hasE2E() && n.pfs != nil && !n.pfs.hasActiveSession(upd.FromNode) {
+				n.mu.RLock()
+				_, isNeighbor := n.neighbors[upd.FromNode]
+				n.mu.RUnlock()
+				if isNeighbor {
+					if key, _ := n.sessionKeyForPeer(upd.FromNode); len(key) > 0 {
+						go n.initiateRekey(upd.FromNode, false)
+					}
+				}
+			}
+			if n.ota != nil {
+				go n.ota.MaybePushToPeer(upd.FromNode)
+			}
+		}
+
+	case protocol.EventMeshPacket:
+		var pkt Packet
+		if err := json.Unmarshal(ev.Params, &pkt); err != nil {
+			log.Printf("[mesh:%s] drop EventMeshPacket unmarshal err: %v", n.cfg.NodeID, err)
+			return
+		}
+		if pkt.Src == "" || pkt.Src == n.cfg.NodeID {
+			return
+		}
+		if pkt.Dst == n.cfg.NodeID {
+			pkt.Via = append(pkt.Via, n.cfg.NodeID)
+			n.deliverLocal(pkt)
+			return
+		}
+		// Relay forwarding!
+		if !n.cfg.CanRelay || pkt.TTL <= 0 {
+			return
+		}
+		for _, visited := range pkt.Via {
+			if visited == n.cfg.NodeID {
+				return // loop detected; drop cleanly
+			}
+		}
+		pkt.TTL--
+		pkt.Via = append(pkt.Via, n.cfg.NodeID)
+		select {
+		case n.relayCh <- pkt:
+		default:
+			log.Printf("[mesh:%s] relay queue full, dropping %s -> %s", n.cfg.NodeID, pkt.Src, pkt.Dst)
+		}
+
+	case protocol.EventMeshSignal:
+		var env InBandSignalEnvelope
+		if err := json.Unmarshal(ev.Params, &env); err != nil {
+			return
+		}
+		if !n.markInBandSeen(env.Msg) {
+			return
+		}
+		n.handleSignalMessage(env.Msg)
+		if env.TTL > 1 {
+			n.floodInBandSignal(env.Msg, env.TTL-1, fromNeighbor)
+		}
+	}
+}
+
+func approxPacketBytes(pkt Packet) int {
+	n := len(pkt.EncPayload) + len(pkt.Envelope.Params) + 128
+	if n < 256 {
+		return 256
+	}
+	return n
+}
+
+func (n *Node) relayLoop() {
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case fwd := <-n.relayCh:
+			allowed, wait := n.relayQuota.AllowAndReserve(fwd.Src+"->"+fwd.Dst, approxPacketBytes(fwd), n.isOwnPeer(fwd.Src))
+			if !allowed {
+				continue
+			}
+			if wait > 0 {
+				t := time.NewTimer(wait)
+				select {
+				case <-n.ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+			ctx, cancel := context.WithTimeout(n.ctx, 12*time.Second)
+			if err := n.forwardPacket(ctx, fwd); err != nil {
+				log.Printf("[mesh:%s] relay %s -> %s failed: %v", n.cfg.NodeID, fwd.Src, fwd.Dst, err)
+			} else {
+				n.relayQuota.RecordRelayed()
+			}
+			cancel()
+		}
+	}
+}
+
+type managedMeshTCPConn struct {
+	conn    net.Conn
+	writeMu sync.Mutex
+	reorder *tunnel.ReorderBuffer
+}
+
+type meshTCPManager struct {
+	mu       sync.Mutex
+	conns    map[string]*managedMeshTCPConn
+	onData   func(streamID string, seq uint64, data []byte)
+	onClose  func(streamID string, finalSeq uint64, errMsg string)
+	resolver *net.Resolver
+}
+
+func newMeshTCPManager(onData func(string, uint64, []byte), onClose func(string, uint64, string), resolver *net.Resolver) *meshTCPManager {
+	return &meshTCPManager{
+		conns:    make(map[string]*managedMeshTCPConn),
+		onData:   onData,
+		onClose:  onClose,
+		resolver: resolver,
+	}
+}
+
+func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDialRequest, publicOnly bool) (protocol.TCPDialResponse, error) {
+	if req.Address == "" {
+		return protocol.TCPDialResponse{}, errors.New("address is required")
+	}
+	if publicOnly {
+		if err := validateDialAddressSyntax(req.Address); err != nil {
+			return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: %w", err)
+		}
+	}
+	timeout := time.Duration(req.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	d := &net.Dialer{
+		Timeout:  timeout,
+		Resolver: m.resolver,
+	}
+	if publicOnly {
+		d.Control = publicOnlyDialControl
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	conn, err := d.DialContext(dialCtx, "tcp", req.Address)
+	if err != nil {
+		if publicOnly {
+			return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: remote dial %s: %w", req.Address, err)
+		}
+		return protocol.TCPDialResponse{}, fmt.Errorf("remote dial %s: %w", req.Address, err)
+	}
+
+	id := uuid.NewString()[:12]
+	m.mu.Lock()
+	m.conns[id] = &managedMeshTCPConn{
+		conn:    conn,
+		reorder: tunnel.NewReorderBuffer(),
+	}
+	m.mu.Unlock()
+
+	go m.pumpRead(id, conn)
+
+	return protocol.TCPDialResponse{
+		StreamID:   id,
+		RemoteAddr: conn.RemoteAddr().String(),
+	}, nil
+}
+
+func (m *meshTCPManager) pumpRead(id string, conn net.Conn) {
+	buf := make([]byte, 12*1024)
+	var closeErr string
+	var seq uint64
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 && m.onData != nil {
+			seq++
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+			m.onData(id, seq, chunk)
+		}
+		if err != nil {
+			closeErr = err.Error()
+			break
+		}
+	}
+	m.Close(id)
+	if m.onClose != nil {
+		m.onClose(id, seq, closeErr)
+	}
+}
+
+func (m *meshTCPManager) WriteSeq(streamID string, seq uint64, dataB64 string) error {
+	raw, err := base64.StdEncoding.DecodeString(dataB64)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	mc, ok := m.conns[streamID]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("tcp stream %s not found", streamID)
+	}
+	mc.writeMu.Lock()
+	defer mc.writeMu.Unlock()
+	chunks, err := mc.reorder.Push(seq, raw)
+	if err != nil {
+		_ = mc.conn.Close()
+		return err
+	}
+	if len(chunks) == 0 && len(raw) > 0 && seq > 0 {
+		time.AfterFunc(16*time.Second, func() {
+			m.mu.Lock()
+			cur, alive := m.conns[streamID]
+			m.mu.Unlock()
+			if !alive || cur != mc {
+				return
+			}
+			mc.writeMu.Lock()
+			gapErr := mc.reorder.CheckGapTimeout()
+			mc.writeMu.Unlock()
+			if gapErr != nil {
+				log.Printf("[mesh] tcp WriteSeq stream=%s stalled: %v", streamID, gapErr)
+				m.Close(streamID)
+			}
+		})
+	}
+	for _, ch := range chunks {
+		if _, err := mc.conn.Write(ch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *meshTCPManager) Close(streamID string) {
+	m.mu.Lock()
+	mc, ok := m.conns[streamID]
+	if ok {
+		delete(m.conns, streamID)
+	}
+	m.mu.Unlock()
+	if ok {
+		_ = mc.conn.Close()
+	}
+}
+
+func (m *meshTCPManager) CloseAll() {
+	m.mu.Lock()
+	all := make([]net.Conn, 0, len(m.conns))
+	for id, mc := range m.conns {
+		all = append(all, mc.conn)
+		delete(m.conns, id)
+	}
+	m.mu.Unlock()
+	for _, c := range all {
+		_ = c.Close()
+	}
+}
+
+func (n *Node) getOrCreateTCPManager(remoteSrc string) *meshTCPManager {
+	n.tcpMu.Lock()
+	defer n.tcpMu.Unlock()
+	if tm, ok := n.tcpMgrs[remoteSrc]; ok {
+		return tm
+	}
+	tm := newMeshTCPManager(
+		func(streamID string, seq uint64, data []byte) {
+			if err := n.SendEventStriped(n.ctx, remoteSrc, protocol.EventTCPData, protocol.TCPDataEvent{
+				StreamID:   streamID,
+				Seq:        seq,
+				DataBase64: base64.StdEncoding.EncodeToString(data),
+			}, seq); err != nil {
+				log.Printf("[mesh:%s] tcp SendEventStriped to %s stream=%s seq=%d err: %v", n.cfg.NodeID, remoteSrc, streamID, seq, err)
+			}
+		},
+		func(streamID string, finalSeq uint64, errMsg string) {
+			if err := n.SendEvent(n.ctx, remoteSrc, protocol.EventTCPClose, protocol.TCPCloseEvent{
+				StreamID: streamID,
+				FinalSeq: finalSeq,
+				Error:    errMsg,
+			}); err != nil {
+				log.Printf("[mesh:%s] tcp close SendEvent to %s stream=%s err: %v", n.cfg.NodeID, remoteSrc, streamID, err)
+			}
+		},
+		n.tcpResolver,
+	)
+	n.tcpMgrs[remoteSrc] = tm
+	return tm
+}
+
+func (n *Node) deliverLocal(pkt Packet) {
+	peerScope := "all"
+	if n.hasE2E() {
+		aad := pkt.Src + ":" + n.cfg.NodeID
+		key, sc := n.sessionKeyForPeer(pkt.Src)
+		if len(key) == 0 || sc == "" {
+			log.Printf("[mesh:%s] drop packet from %s: unknown/unauthorized peer (scope=%q)", n.cfg.NodeID, pkt.Src, sc)
+			return
+		}
+		var (
+			plain []byte
+			err   error
+		)
+		if pkt.KeyID != "" {
+			if n.pfs == nil {
+				return
+			}
+			plain, err = n.pfs.open(pkt.Src, pkt.KeyID, aad, pkt.EncPayload)
+			if err != nil {
+				log.Printf("[mesh:%s] drop pfs packet from %s kid=%s: %v", n.cfg.NodeID, pkt.Src, pkt.KeyID, err)
+				return
+			}
+		} else {
+			// Strict PFS: only EventMeshRekey handshake packets may use the static session key.
+			plain, err = openE2E(key, aad, pkt.EncPayload)
+			if err != nil {
+				log.Printf("[mesh:%s] drop static packet from %s: %v", n.cfg.NodeID, pkt.Src, err)
+				return
+			}
+			var checkEnv protocol.Envelope
+			if json.Unmarshal(plain, &checkEnv) != nil || checkEnv.Type != "event" || checkEnv.Method != protocol.EventMeshRekey {
+				log.Printf("[mesh:%s] drop non-rekey static packet from %s (method=%q)", n.cfg.NodeID, pkt.Src, checkEnv.Method)
+				return
+			}
+		}
+		peerScope = sc
+		if err := json.Unmarshal(plain, &pkt.Envelope); err != nil {
+			log.Printf("[mesh:%s] deliverLocal unmarshal pkt=%s err=%v", n.cfg.NodeID, pkt.PacketID, err)
+			return
+		}
+	}
+
+	env := pkt.Envelope
+	switch env.Type {
+	case "resp":
+		n.callMu.Lock()
+		ch, ok := n.calls[env.ID]
+		if ok {
+			delete(n.calls, env.ID)
+		}
+		n.callMu.Unlock()
+		if ok {
+			ch <- pkt
+		}
+
+	case "event":
+		switch env.Method {
+		case protocol.EventPTYInput:
+			if peerScope != "all" || !n.hasUserKey() {
+				return
+			}
+			var p protocol.PTYDataEvent
+			if json.Unmarshal(env.Params, &p) == nil {
+				_ = n.ptySup.WriteInput(p.PTYID, pkt.Src, p.DataBase64)
+			}
+		case protocol.EventPTYResize:
+			if peerScope != "all" || !n.hasUserKey() {
+				return
+			}
+			var p protocol.PTYResizeEvent
+			if json.Unmarshal(env.Params, &p) == nil {
+				_ = n.ptySup.ResizeFor(p.PTYID, pkt.Src, p.Cols, p.Rows)
+			}
+		case protocol.EventDesktopInput:
+			if peerScope != "all" || n.cfg.RelayOnly || !n.hasUserKey() {
+				return
+			}
+			var p protocol.DesktopInputEvent
+			if json.Unmarshal(env.Params, &p) != nil || p.SessionID == "" {
+				return
+			}
+			n.desktopMu.Lock()
+			subSessID, isSub := n.desktopSubs[pkt.Src]
+			n.desktopMu.Unlock()
+			if !isSub || subSessID != p.SessionID {
+				return
+			}
+			_ = n.desktopMgr.InjectInput(p)
+		case protocol.EventTCPData:
+			if peerScope == "tcp" || peerScope == "all" {
+				var p protocol.TCPDataEvent
+				if json.Unmarshal(env.Params, &p) == nil {
+					if err := n.getOrCreateTCPManager(pkt.Src).WriteSeq(p.StreamID, p.Seq, p.DataBase64); err != nil && !strings.Contains(err.Error(), "not found") {
+						log.Printf("[mesh:%s] tcp WriteSeq from %s stream=%s seq=%d err: %v", n.cfg.NodeID, pkt.Src, p.StreamID, p.Seq, err)
+					}
+				}
+			}
+			n.dispatchEventSubscribers(pkt)
+		case protocol.EventTCPClose:
+			if peerScope == "tcp" || peerScope == "all" {
+				var p protocol.TCPCloseEvent
+				if json.Unmarshal(env.Params, &p) == nil {
+					n.getOrCreateTCPManager(pkt.Src).Close(p.StreamID)
+				}
+			}
+			n.dispatchEventSubscribers(pkt)
+		case protocol.EventMeshIP:
+			if peerScope != "all" || !n.hasUserKey() {
+				return
+			}
+			var p protocol.IPPacketEvent
+			if json.Unmarshal(env.Params, &p) == nil {
+				raw, err := base64.StdEncoding.DecodeString(p.DataBase64)
+				if err != nil || len(raw) < 20 {
+					return
+				}
+				if (raw[0] >> 4) != 4 {
+					return
+				}
+				ihl := int(raw[0]&0x0f) * 4
+				if ihl < 20 || ihl > len(raw) {
+					return
+				}
+				n.mu.RLock()
+				senderRealID, hasReal := n.routeToReal[pkt.Src]
+				rec := n.peers[pkt.Src]
+				n.mu.RUnlock()
+				if pkt.Src == n.cfg.NodeID {
+					senderRealID = n.realNodeID
+					hasReal = true
+				} else if !hasReal || senderRealID == "" || rec == nil || rec.friend {
+					return
+				}
+				senderVIP := DeriveVirtualIP(n.cfg.UserKey, senderRealID).To4()
+				if len(senderVIP) != 4 || !bytes.Equal(raw[12:16], senderVIP) {
+					return
+				}
+				n.ipHandlerMu.RLock()
+				h := n.ipHandler
+				n.ipHandlerMu.RUnlock()
+				if h != nil {
+					h(pkt.Src, raw)
+				}
+			}
+		case protocol.EventMeshRekey:
+			if !n.hasE2E() || n.pfs == nil || pkt.KeyID != "" {
+				return
+			}
+			var rp rekeyPayload
+			if err := json.Unmarshal(env.Params, &rp); err != nil {
+				log.Printf("[mesh:%s] rekey unmarshal from %s failed: %v", n.cfg.NodeID, pkt.Src, err)
+				return
+			}
+			staticKey, _ := n.sessionKeyForPeer(pkt.Src)
+			if len(staticKey) == 0 {
+				log.Printf("[mesh:%s] rekey phase=%s from %s dropped: missing static session key", n.cfg.NodeID, rp.Phase, pkt.Src)
+				return
+			}
+			expectedPeerPub := n.peerIdentityPub(pkt.Src)
+			switch rp.Phase {
+			case "init":
+				resp, err := n.pfs.handleInit(pkt.Src, staticKey, expectedPeerPub, rp)
+				if err != nil {
+					log.Printf("[mesh:%s] rekey handleInit from %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
+					return
+				}
+				if err := n.sendRekeyPayload(pkt.Src, resp); err != nil {
+					log.Printf("[mesh:%s] rekey send resp to %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
+				}
+			case "resp":
+				fin, err := n.pfs.handleResp(pkt.Src, staticKey, expectedPeerPub, rp)
+				if err != nil {
+					log.Printf("[mesh:%s] rekey handleResp from %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
+					return
+				}
+				if err := n.sendRekeyPayload(pkt.Src, fin); err != nil {
+					log.Printf("[mesh:%s] rekey send fin to %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
+				}
+				n.notifyPFSReady(pkt.Src)
+			case "fin":
+				if err := n.pfs.handleFin(pkt.Src, expectedPeerPub, rp); err != nil {
+					log.Printf("[mesh:%s] rekey handleFin from %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
+					return
+				}
+				n.notifyPFSReady(pkt.Src)
+			default:
+				log.Printf("[mesh:%s] rekey unknown phase %q from %s", n.cfg.NodeID, rp.Phase, pkt.Src)
+			}
+		case protocol.EventOTAManifest:
+			if len(n.e2eKey) == 0 || !n.hasUserKey() || n.ota == nil || peerScope != "all" {
+				return
+			}
+			var m protocol.OTAManifest
+			if json.Unmarshal(env.Params, &m) == nil {
+				n.ota.OnManifest(pkt.Src, m)
+			}
+		default:
+			n.dispatchEventSubscribers(pkt)
+		}
+
+	case "req":
+		go func() {
+			respEnv := n.executeLocalRPC(n.ctx, pkt.Src, peerScope, env)
+			respEnv.ID = env.ID
+			respEnv.Type = "resp"
+			reply, err := n.buildOutboundPacket(pkt.Src, respEnv)
+			if err != nil {
+				return
+			}
+			_ = n.forwardPacket(n.ctx, reply)
+		}()
+	}
+}
+
+func (n *Node) dispatchEventSubscribers(pkt Packet) {
+	n.eventMu.RLock()
+	subs := make([]func(Packet), 0, len(n.evSub))
+	for _, fn := range n.evSub {
+		subs = append(subs, fn)
+	}
+	n.eventMu.RUnlock()
+	for _, fn := range subs {
+		fn(pkt)
+	}
+}
+
+func (n *Node) executeLocalRPC(ctx context.Context, srcNode, scope string, req protocol.Envelope) protocol.Envelope {
+	okResp := func(v any) protocol.Envelope {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return protocol.Envelope{Error: err.Error()}
+		}
+		return protocol.Envelope{Result: b}
+	}
+	errResp := func(msg string) protocol.Envelope { return protocol.Envelope{Error: msg} }
+
+	switch req.Method {
+	case protocol.MethodPing:
+		return okResp(map[string]any{"pong": true, "node_id": n.realNodeID, "relay_only": n.cfg.RelayOnly, "ts": time.Now().UnixMilli()})
+	case protocol.MethodChatSend:
+		var msg protocol.ChatMessage
+		if err := json.Unmarshal(req.Params, &msg); err != nil {
+			return errResp("invalid chat_send params: " + err.Error())
+		}
+		n.mu.RLock()
+		if rn, ok := n.routeToReal[srcNode]; ok {
+			msg.From = rn
+		} else if msg.From == "" {
+			msg.From = srcNode
+		}
+		n.mu.RUnlock()
+		msg.To = n.realNodeID
+		if msg.Timestamp == 0 {
+			msg.Timestamp = time.Now().UnixMilli()
+		}
+		n.appendChatMessage(msg)
+		return okResp(map[string]any{"delivered": true, "ts": msg.Timestamp})
+	}
+
+	if scope == "chat" || scope == "control" {
+		return errResp("permission denied: one-way control target cannot control this node")
+	}
+
+	switch req.Method {
+	case protocol.MethodSysInfo:
+		return okResp(n.engine.SysInfo(protocol.ConnInfo{ICEState: "mesh"}))
+	case protocol.MethodOTAStatus:
+		if n.ota == nil {
+			return errResp("ota not initialized")
+		}
+		return okResp(n.ota.Status())
+	case protocol.MethodOTAFetchChunk:
+		if n.ota == nil {
+			return errResp("ota not initialized")
+		}
+		var otaReq protocol.OTAFetchChunkRequest
+		if err := json.Unmarshal(req.Params, &otaReq); err != nil {
+			return errResp("invalid ota_fetch_chunk params: " + err.Error())
+		}
+		resp, err := n.ota.HandleFetchChunk(otaReq)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(resp)
+	case protocol.MethodTCPDial:
+		var p protocol.TCPDialRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid tcp_dial params: " + err.Error())
+		}
+		res, err := n.getOrCreateTCPManager(srcNode).DialWithOptions(ctx, p, scope == "tcp")
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
+	}
+	if scope != "all" {
+		return errResp("permission denied: friend scope " + scope + " cannot execute commands or access files")
+	}
+	if !n.hasUserKey() {
+		return errResp("permission denied: UserKey is required for exec, files, desktop, and PTY")
+	}
+	if n.cfg.RelayOnly {
+		return errResp("node " + n.realNodeID + " is configured as relay-only")
+	}
+
+	switch req.Method {
+	case protocol.MethodExec:
+		var p protocol.ExecRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid exec params: " + err.Error())
+		}
+		return okResp(n.engine.Exec(ctx, p))
+	case protocol.MethodFileRead:
+		var p protocol.FileReadRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid file_read params: " + err.Error())
+		}
+		res, err := n.engine.FileRead(p)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
+	case protocol.MethodFileWrite:
+		var p protocol.FileWriteRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid file_write params: " + err.Error())
+		}
+		res, err := n.engine.FileWrite(p)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
+	case protocol.MethodFileList:
+		var p protocol.FileListRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid file_list params: " + err.Error())
+		}
+		res, err := n.engine.FileList(p)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
+	case protocol.MethodPTYOpen:
+		var p protocol.PTYOpenRequest
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp("invalid pty_open params: " + err.Error())
+			}
+		}
+		res, err := n.ptySup.Open(srcNode, p)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
+	case protocol.MethodPTYList:
+		return okResp(protocol.PTYListResponse{
+			Sessions: n.ptySup.List(srcNode),
+		})
+	case protocol.MethodPTYAttach:
+		var p protocol.PTYAttachRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid pty_attach params: " + err.Error())
+		}
+		res, err := n.ptySup.Attach(p.PTYID, srcNode, p.Cols, p.Rows)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
+	case protocol.MethodPTYClose:
+		var p protocol.PTYCloseRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid pty_close params: " + err.Error())
+		}
+		if err := n.ptySup.CloseFor(p.PTYID, srcNode); err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(map[string]any{"closed": true})
+	case protocol.MethodDesktopStart:
+		var p protocol.DesktopStartRequest
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return errResp("invalid desktop_start params: " + err.Error())
+			}
+		}
+		res, err := n.desktopMgr.Start(srcNode, p)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		n.desktopMu.Lock()
+		n.desktopSubs[srcNode] = res.SessionID
+		n.desktopMu.Unlock()
+		return okResp(res)
+	case protocol.MethodDesktopStop:
+		n.desktopMgr.Stop(srcNode)
+		n.desktopMu.Lock()
+		delete(n.desktopSubs, srcNode)
+		n.desktopMu.Unlock()
+		return okResp(map[string]any{"stopped": true})
+	default:
+		return errResp("unknown mesh method: " + req.Method)
+	}
+}
+
+func (n *Node) appendChatMessage(msg protocol.ChatMessage) {
+	n.chatMu.Lock()
+	defer n.chatMu.Unlock()
+	n.chatMsgs = append(n.chatMsgs, msg)
+	if len(n.chatMsgs) > 200 {
+		n.chatMsgs = append([]protocol.ChatMessage(nil), n.chatMsgs[len(n.chatMsgs)-200:]...)
+	}
+}
+
+// ChatHistory returns up to the last 200 E2E encrypted chat messages sent or received by this node.
+func (n *Node) ChatHistory() []protocol.ChatMessage {
+	n.chatMu.Lock()
+	defer n.chatMu.Unlock()
+	out := make([]protocol.ChatMessage, len(n.chatMsgs))
+	copy(out, n.chatMsgs)
+	return out
+}
+
+// SendChat sends an end-to-end encrypted chat message to dstNodeID (own device or trusted friend).
+func (n *Node) SendChat(ctx context.Context, dstNodeID, text string) (protocol.ChatMessage, []string, error) {
+	msg := protocol.ChatMessage{
+		ID:        uuid.NewString()[:12],
+		From:      n.realNodeID,
+		To:        dstNodeID,
+		Text:      text,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	via, err := n.Call(ctx, dstNodeID, protocol.MethodChatSend, msg, nil)
+	if err != nil {
+		return msg, via, err
+	}
+	n.appendChatMessage(msg)
+	return msg, via, nil
+}
+
+// targetedSignal adapts the shared Mesh signaling channel to a point-to-point
+// p2p.DialWithChannel / p2p.AcceptOffer exchange between two specific NodeIDs.
+type targetedSignal struct {
+	node     *Node
+	fromNode string
+	toNode   string
+	recvCh   chan signal.Message
+}
+
+func (t *targetedSignal) Send(ctx context.Context, msg signal.Message) error {
+	msg.Role = "mesh"
+	msg.FromNode = t.fromNode
+	msg.ToNode = t.toNode
+	return t.node.sendSignal(ctx, msg)
+}
+
+func (t *targetedSignal) Receive() <-chan signal.Message {
+	return t.recvCh
+}
+
+func (t *targetedSignal) Close() error {
+	return nil
+}
