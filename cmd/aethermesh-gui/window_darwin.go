@@ -88,8 +88,8 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
         NSBezierPath *prison = [NSBezierPath bezierPathWithRoundedRect:shakenPrison xRadius:radius yRadius:radius];
         [[NSColor colorWithSRGBRed:0.97 green:0.98 blue:1.00 alpha:0.98] setFill];
         [prison fill];
-        [[NSColor colorWithSRGBRed:0.64 green:0.74 blue:0.86 alpha:0.85] setStroke];
-        [prison setLineWidth:w * 0.022];
+        [[NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.15 alpha:0.94] setStroke];
+        [prison setLineWidth:w * 0.032];
         [prison stroke];
 
         // Trapped freeform icon shaking inside the white prison
@@ -235,8 +235,8 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
             NSBezierPath *chunkBox = [NSBezierPath bezierPathWithRoundedRect:prisonRect xRadius:radius yRadius:radius];
             [[NSColor colorWithSRGBRed:0.97 green:0.99 blue:1.00 alpha:0.96 * fade] setFill];
             [chunkBox fill];
-            [[NSColor colorWithSRGBRed:0.55 green:0.67 blue:0.82 alpha:0.85 * fade] setStroke];
-            [chunkBox setLineWidth:w * 0.020];
+            [[NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.15 alpha:0.94 * fade] setStroke];
+            [chunkBox setLineWidth:w * 0.030];
             [chunkBox stroke];
 
             // Glowing fractured edges along the split lines
