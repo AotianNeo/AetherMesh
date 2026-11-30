@@ -1,54 +1,51 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <!-- Deep obsidian titanium squircle base -->
-    <radialGradient id="bgGrad" cx="38%" cy="28%" r="78%">
-      <stop offset="0%" stop-color="#141C30"/>
-      <stop offset="52%" stop-color="#090D18"/>
-      <stop offset="100%" stop-color="#04060C"/>
+    <!-- Soft glacial porcelain squircle base -->
+    <radialGradient id="bgGrad" cx="35%" cy="24%" r="82%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="56%" stop-color="#F1F6FD"/>
+      <stop offset="100%" stop-color="#E2ECF9"/>
     </radialGradient>
 
-    <!-- Specular rim light -->
+    <!-- Cool metallic rim stroke -->
     <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
-      <stop offset="35%" stop-color="#818CF8" stop-opacity="0.22"/>
-      <stop offset="70%" stop-color="#2DD4BF" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="50%" stop-color="#93C5FD"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
     </linearGradient>
 
-    <!-- Ambient photonic aura -->
-    <radialGradient id="auraCyan" cx="50%" cy="46%" r="44%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.24"/>
+    <!-- Ambient sky aura -->
+    <radialGradient id="auraCyan" cx="50%" cy="46%" r="45%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
       <stop offset="55%" stop-color="#6366F1" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Left prism ribbon: electric cyan -> indigo -->
+    <!-- Left prism ribbon: electric sky -> cobalt -> indigo -->
     <linearGradient id="ribbonLeft" x1="20%" y1="12%" x2="72%" y2="90%">
-      <stop offset="0%" stop-color="#E0F2FE"/>
-      <stop offset="22%" stop-color="#38BDF8"/>
-      <stop offset="68%" stop-color="#6366F1"/>
-      <stop offset="100%" stop-color="#312E81"/>
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="48%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
     </linearGradient>
 
-    <!-- Right prism ribbon: emerald-cyan -> cobalt -->
+    <!-- Right prism ribbon: emerald-teal -> sky -> cobalt -->
     <linearGradient id="ribbonRight" x1="80%" y1="12%" x2="32%" y2="92%">
-      <stop offset="0%" stop-color="#CCFBF1"/>
-      <stop offset="26%" stop-color="#2DD4BF"/>
-      <stop offset="70%" stop-color="#0EA5E9"/>
-      <stop offset="100%" stop-color="#1E3A8A"/>
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="52%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
     </linearGradient>
 
     <!-- Cross-bridge photonic beam -->
     <linearGradient id="bridgeGrad" x1="0%" y1="50%" x2="100%" y2="50%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="50%" stop-color="#F8FAFC"/>
-      <stop offset="100%" stop-color="#2DD4BF"/>
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0D9488"/>
     </linearGradient>
 
     <!-- Node core glow -->
     <radialGradient id="nodeGlow" cx="50%" cy="50%" r="50%">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="45%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.75"/>
       <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
     </radialGradient>
 
@@ -57,12 +54,12 @@
     </clipPath>
   </defs>
 
-  <!-- Outer shadow frame -->
+  <!-- Light glacial squircle base -->
   <rect x="44" y="44" width="936" height="936" rx="212" ry="212" fill="url(#bgGrad)"/>
 
   <g clip-path="url(#squircleClip)">
     <!-- Subtle architectural coordinate grid -->
-    <g stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1.5">
+    <g stroke="#64748B" stroke-opacity="0.07" stroke-width="1.5">
       <line x1="256" y1="44" x2="256" y2="980"/>
       <line x1="512" y1="44" x2="512" y2="980"/>
       <line x1="768" y1="44" x2="768" y2="980"/>
@@ -71,38 +68,37 @@
       <line x1="44" y1="768" x2="980" y2="768"/>
     </g>
 
-    <!-- Ambient photonic glow -->
+    <!-- Ambient sky glow -->
     <circle cx="512" cy="496" r="410" fill="url(#auraCyan)"/>
 
     <!-- Precision orbital telemetry rings -->
-    <circle cx="512" cy="512" r="348" fill="none" stroke="#38BDF8" stroke-opacity="0.16" stroke-width="2" stroke-dasharray="10 14"/>
-    <circle cx="512" cy="512" r="276" fill="none" stroke="#818CF8" stroke-opacity="0.20" stroke-width="1.5"/>
-    <ellipse cx="512" cy="528" rx="330" ry="118" transform="rotate(-24 512 528)" fill="none" stroke="#2DD4BF" stroke-opacity="0.28" stroke-width="2"/>
-    <ellipse cx="512" cy="528" rx="330" ry="118" transform="rotate(24 512 528)" fill="none" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="2"/>
+    <circle cx="512" cy="512" r="348" fill="none" stroke="#0284C7" stroke-opacity="0.22" stroke-width="2" stroke-dasharray="10 14"/>
+    <circle cx="512" cy="512" r="276" fill="none" stroke="#6366F1" stroke-opacity="0.20" stroke-width="1.5"/>
+    <ellipse cx="512" cy="528" rx="330" ry="118" transform="rotate(-24 512 528)" fill="none" stroke="#0D9488" stroke-opacity="0.34" stroke-width="2.5"/>
+    <ellipse cx="512" cy="528" rx="330" ry="118" transform="rotate(24 512 528)" fill="none" stroke="#0284C7" stroke-opacity="0.28" stroke-width="2.5"/>
 
-    <!-- Isometric Aether Prism Monolith ("A" Topology) -->
-    <!-- Back shadow facet -->
-    <polygon points="512,188 764,772 678,772 512,386 346,772 260,772" fill="#020617" fill-opacity="0.65"/>
+    <!-- Subtle drop shadow for 3D elevation -->
+    <polygon points="512,196 778,780 682,780 512,396 342,780 246,780" fill="#0F172A" fill-opacity="0.10"/>
 
     <!-- Left crystalline prism wing -->
     <polygon points="512,180 512,324 342,764 236,764" fill="url(#ribbonLeft)"/>
     <!-- Left inner bevel highlight -->
-    <polygon points="512,180 512,248 292,764 236,764" fill="#FFFFFF" fill-opacity="0.16"/>
+    <polygon points="512,180 512,248 292,764 236,764" fill="#FFFFFF" fill-opacity="0.26"/>
 
     <!-- Right crystalline prism wing -->
     <polygon points="512,180 788,764 682,764 512,324" fill="url(#ribbonRight)"/>
-    <!-- Right inner shadow facet for 3D depth -->
-    <polygon points="512,248 512,324 682,764 732,764" fill="#040814" fill-opacity="0.32"/>
+    <!-- Right inner depth facet -->
+    <polygon points="512,248 512,324 682,764 732,764" fill="#0F172A" fill-opacity="0.14"/>
 
     <!-- Suspended Zero-Knowledge Hyper-Bridge -->
-    <polygon points="366,574 658,574 690,632 334,632" fill="url(#bridgeGrad)" fill-opacity="0.95"/>
-    <polygon points="366,574 658,574 670,594 354,594" fill="#FFFFFF" fill-opacity="0.45"/>
+    <polygon points="366,574 658,574 690,632 334,632" fill="url(#bridgeGrad)" fill-opacity="0.96"/>
+    <polygon points="366,574 658,574 670,594 354,594" fill="#FFFFFF" fill-opacity="0.42"/>
 
-    <!-- Inner Void Triangle Lattice -->
-    <polygon points="512,374 612,574 412,574" fill="#060A14" fill-opacity="0.88" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="2"/>
+    <!-- Light frosted inner void triangle -->
+    <polygon points="512,374 612,574 412,574" fill="#F8FAFC" fill-opacity="0.94" stroke="#38BDF8" stroke-opacity="0.70" stroke-width="2.5"/>
 
     <!-- Mesh Constellation Vectors inside & around apex -->
-    <g stroke="#E0F2FE" stroke-opacity="0.65" stroke-width="2.5" stroke-linecap="round">
+    <g stroke="#0284C7" stroke-opacity="0.55" stroke-width="2.5" stroke-linecap="round">
       <line x1="512" y1="180" x2="512" y2="494"/>
       <line x1="512" y1="494" x2="352" y2="603"/>
       <line x1="512" y1="494" x2="672" y2="603"/>
@@ -110,22 +106,18 @@
 
     <!-- Orbital & Vertex Nodes -->
     <circle cx="512" cy="180" r="24" fill="url(#nodeGlow)"/>
-    <circle cx="512" cy="180" r="9" fill="#FFFFFF"/>
+    <circle cx="512" cy="180" r="9" fill="#FFFFFF" stroke="#0284C7" stroke-width="3"/>
 
     <circle cx="512" cy="494" r="28" fill="url(#nodeGlow)"/>
-    <circle cx="512" cy="494" r="10" fill="#F8FAFC" stroke="#38BDF8" stroke-width="3"/>
+    <circle cx="512" cy="494" r="10" fill="#FFFFFF" stroke="#2563EB" stroke-width="3"/>
 
     <circle cx="289" cy="764" r="18" fill="url(#nodeGlow)"/>
-    <circle cx="289" cy="764" r="7" fill="#7DD3FC"/>
+    <circle cx="289" cy="764" r="7" fill="#38BDF8" stroke="#FFFFFF" stroke-width="2"/>
 
     <circle cx="735" cy="764" r="18" fill="url(#nodeGlow)"/>
-    <circle cx="735" cy="764" r="7" fill="#5EEAD4"/>
-
-    <!-- Tiny orbital satellites -->
-    <circle cx="806" cy="366" r="7" fill="#2DD4BF"/>
-    <circle cx="218" cy="366" r="7" fill="#38BDF8"/>
+    <circle cx="735" cy="764" r="7" fill="#14B8A6" stroke="#FFFFFF" stroke-width="2"/>
   </g>
 
-  <!-- Crisp metallic squircle border -->
-  <rect x="44" y="44" width="936" height="936" rx="212" ry="212" fill="none" stroke="url(#rimGrad)" stroke-width="3.5"/>
+  <!-- Crisp outer rim -->
+  <rect x="44" y="44" width="936" height="936" rx="212" ry="212" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
 </svg>

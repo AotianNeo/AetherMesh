@@ -73,16 +73,16 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
         CGFloat inset = w * 0.13;
         NSRect prisonRect = NSMakeRect(inset, inset, w - 2 * inset, h - 2 * inset);
         NSBezierPath *prison = [NSBezierPath bezierPathWithRoundedRect:prisonRect xRadius:w * 0.18 yRadius:h * 0.18];
-        [[NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.15 alpha:0.94] setFill];
+        [[NSColor colorWithSRGBRed:0.95 green:0.97 blue:1.00 alpha:0.96] setFill];
         [prison fill];
-        [[NSColor colorWithSRGBRed:0.45 green:0.55 blue:0.70 alpha:0.45] setStroke];
+        [[NSColor colorWithSRGBRed:0.58 green:0.70 blue:0.86 alpha:0.75] setStroke];
         [prison setLineWidth:2.0];
         [prison stroke];
 
         // Glowing cyan fracture lines growing from center
         if (p > 0.08) {
             CGFloat crackT = (p - 0.08) / 0.22;
-            [[NSColor colorWithSRGBRed:0.22 green:0.74 blue:0.97 alpha:(0.4 + 0.6 * crackT)] setStroke];
+            [[NSColor colorWithSRGBRed:0.02 green:0.52 blue:0.82 alpha:(0.5 + 0.5 * crackT)] setStroke];
             NSBezierPath *cracks = [NSBezierPath bezierPath];
             [cracks setLineWidth:1.8];
             const CGFloat angles[6] = {0.35, 1.25, 2.25, 3.35, 4.35, 5.45};
@@ -106,7 +106,7 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
         CGFloat ringR = w * (0.20 + 0.34 * easeOut);
         NSRect ringRect = NSMakeRect(cx - ringR, cy - ringR, ringR * 2.0, ringR * 2.0);
         NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:ringRect];
-        [[NSColor colorWithSRGBRed:0.22 green:0.85 blue:0.98 alpha:0.75 * fade] setStroke];
+        [[NSColor colorWithSRGBRed:0.05 green:0.65 blue:0.91 alpha:0.80 * fade] setStroke];
         [ring setLineWidth:3.5 * fade + 0.5];
         [ring stroke];
 
@@ -130,9 +130,9 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
             [shard lineToPoint:NSMakePoint(0, sz)];
             [shard closePath];
 
-            [[NSColor colorWithSRGBRed:0.12 green:0.18 blue:0.30 alpha:0.85 * fade] setFill];
+            [[NSColor colorWithSRGBRed:0.92 green:0.96 blue:1.00 alpha:0.92 * fade] setFill];
             [shard fill];
-            [[NSColor colorWithSRGBRed:0.49 green:0.83 blue:0.99 alpha:0.9 * fade] setStroke];
+            [[NSColor colorWithSRGBRed:0.05 green:0.65 blue:0.91 alpha:0.95 * fade] setStroke];
             [shard setLineWidth:1.2];
             [shard stroke];
             [NSGraphicsContext restoreGraphicsState];
