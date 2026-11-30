@@ -94,17 +94,15 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
 
         // Trapped freeform icon shaking inside the white prison
         if (self.freeformImg) {
-            CGFloat iw = w * 0.68;
-            CGFloat ih = h * 0.68;
+            CGFloat iw = w * 0.78;
+            CGFloat ih = h * 0.78;
             NSRect dst = NSMakeRect(cx - iw * 0.5 + shakeX, cy - ih * 0.5 + shakeY, iw, ih);
             [self.freeformImg drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
         }
 
-        // Translucent frosted glass overlay + radial & spider-web cracks ON TOP of the trapped icon
+        // Crisp radial & spider-web cracks clipped to the white prison (no white veil over icon)
         [NSGraphicsContext saveGraphicsState];
         [prison addClip];
-        [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.22] setFill];
-        NSRectFillUsingOperation(shakenPrison, NSCompositingOperationSourceOver);
 
         if (p > 0.10) {
             CGFloat crackT = (p - 0.10) / 0.26;
@@ -259,7 +257,7 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
     if (p < 0.66) {
         CGFloat t = (p - 0.36) / 0.30;
         CGFloat ease = 1.0 - pow(1.0 - t, 3.0);
-        scale = 0.68 + (1.15 - 0.68) * ease;
+        scale = 0.78 + (1.15 - 0.78) * ease;
     } else if (p < 1.0) {
         CGFloat t = (p - 0.66) / 0.34;
         CGFloat ease = 1.0 - pow(1.0 - t, 2.0);
