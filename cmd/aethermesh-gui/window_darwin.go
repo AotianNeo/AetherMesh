@@ -309,6 +309,7 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
 
 @interface AetherAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler>
 @property (strong) NSWindow *window;
+@property (weak) WKWebView *webView;
 - (void)replayDockFromMenu:(id)sender;
 @end
 
@@ -321,6 +322,9 @@ static void applyFreeformIconAndBreakJail(NSApplication *app);
 - (void)replayDockFromMenu:(id)sender {
     if (gDockBreakoutView) {
         [gDockBreakoutView startBreakoutAnimation];
+    }
+    if (self.webView) {
+        [self.webView evaluateJavaScript:@"window.playBrandBreakout && window.playBrandBreakout();" completionHandler:nil];
     }
 }
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -460,6 +464,7 @@ static void launchWKWebView(const char *cTitle, const char *cURL) {
         WKWebView *webview = [[WKWebView alloc] initWithFrame:[[window contentView] bounds] configuration:cfg];
         [webview setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
         [webview setValue:@NO forKey:@"drawsBackground"];
+        delegate.webView = webview;
 
         NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:cURL]];
         [webview loadRequest:[NSURLRequest requestWithURL:url]];
