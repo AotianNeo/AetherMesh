@@ -52,6 +52,22 @@ type multiChannel struct {
 	readyCh chan struct{}
 	ready   sync.Once
 	wg      sync.WaitGroup
+
+	hasPrimaryWAN bool
+	standbyCh     chan struct{}
+}
+
+func isStandbyTrackerURL(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "wt://")
+}
+
+func isPrimaryWANURL(raw string) bool {
+	u := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(u, "ws://") ||
+		strings.HasPrefix(u, "wss://") ||
+		strings.HasPrefix(u, "http://") ||
+		strings.HasPrefix(u, "https://") ||
+		strings.HasPrefix(u, "dht://")
 }
 
 // ConnectMulti dials all signaling URLs concurrently (Happy Eyeballs).
@@ -66,16 +82,28 @@ func ConnectMulti(ctx context.Context, opts MultiOptions) (Channel, error) {
 		return nil, errors.New("room and token are required")
 	}
 
+	hasPrimaryWAN := false
+	if opts.AutoReconnect {
+		for _, u := range opts.URLs {
+			if isPrimaryWANURL(u) {
+				hasPrimaryWAN = true
+				break
+			}
+		}
+	}
+
 	mctx, cancel := context.WithCancel(context.Background())
 	m := &multiChannel{
-		opts:    opts,
-		ctx:     mctx,
-		cancel:  cancel,
-		conns:   make(map[string]Channel),
-		errs:    make(map[string]string),
-		seen:    make(map[string]time.Time),
-		recvCh:  make(chan Message, 256),
-		readyCh: make(chan struct{}),
+		opts:          opts,
+		ctx:           mctx,
+		cancel:        cancel,
+		conns:         make(map[string]Channel),
+		errs:          make(map[string]string),
+		seen:          make(map[string]time.Time),
+		recvCh:        make(chan Message, 256),
+		readyCh:       make(chan struct{}),
+		hasPrimaryWAN: hasPrimaryWAN,
+		standbyCh:     make(chan struct{}),
 	}
 
 	// Track whether all initial attempts failed before any succeeded.
@@ -132,6 +160,53 @@ func ConnectMulti(ctx context.Context, opts MultiOptions) (Channel, error) {
 	}
 }
 
+func (m *multiChannel) primaryWANOnlineLocked() bool {
+	for u := range m.conns {
+		if isPrimaryWANURL(u) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *multiChannel) notifyStandbyLocked() {
+	if m.standbyCh != nil {
+		close(m.standbyCh)
+	}
+	m.standbyCh = make(chan struct{})
+	if !m.hasPrimaryWAN || !m.primaryWANOnlineLocked() {
+		return
+	}
+	for u, c := range m.conns {
+		if isStandbyTrackerURL(u) {
+			delete(m.conns, u)
+			m.errs[u] = "standby"
+			log.Printf("[signal:%s] standing by (primary/DHT channel online)", u)
+			go func(ch Channel) { _ = ch.Close() }(c)
+		}
+	}
+}
+
+func (m *multiChannel) waitUntilStandbyNeeded(url string) bool {
+	for {
+		m.mu.Lock()
+		if m.closed || !m.hasPrimaryWAN || !isStandbyTrackerURL(url) || !m.primaryWANOnlineLocked() {
+			m.mu.Unlock()
+			return m.ctx.Err() == nil
+		}
+		m.errs[url] = "standby"
+		ch := m.standbyCh
+		m.mu.Unlock()
+		m.emitStatus()
+
+		select {
+		case <-m.ctx.Done():
+			return false
+		case <-ch:
+		}
+	}
+}
+
 func (m *multiChannel) runWorker(url string, initWg *sync.WaitGroup) {
 	defer m.wg.Done()
 	initDone := false
@@ -149,6 +224,13 @@ func (m *multiChannel) runWorker(url string, initWg *sync.WaitGroup) {
 	for {
 		if m.ctx.Err() != nil {
 			return
+		}
+
+		if m.hasPrimaryWAN && isStandbyTrackerURL(url) {
+			markInit()
+			if !m.waitUntilStandbyNeeded(url) {
+				return
+			}
 		}
 
 		dialCtx, dialCancel := context.WithTimeout(m.ctx, 10*time.Second)
@@ -190,8 +272,18 @@ func (m *multiChannel) runWorker(url string, initWg *sync.WaitGroup) {
 			_ = ch.Close()
 			return
 		}
+		if m.hasPrimaryWAN && isStandbyTrackerURL(url) && m.primaryWANOnlineLocked() {
+			m.errs[url] = "standby"
+			m.mu.Unlock()
+			_ = ch.Close()
+			m.emitStatus()
+			continue
+		}
 		m.conns[url] = ch
 		delete(m.errs, url)
+		if isPrimaryWANURL(url) {
+			m.notifyStandbyLocked()
+		}
 		m.mu.Unlock()
 
 		m.ready.Do(func() { close(m.readyCh) })
@@ -208,11 +300,22 @@ func (m *multiChannel) runWorker(url string, initWg *sync.WaitGroup) {
 			delete(m.conns, url)
 			m.errs[url] = "disconnected"
 		}
+		primaryDown := isPrimaryWANURL(url) && !m.primaryWANOnlineLocked()
+		if primaryDown {
+			m.notifyStandbyLocked()
+		}
+		standbyPause := m.hasPrimaryWAN && isStandbyTrackerURL(url) && m.primaryWANOnlineLocked()
+		if standbyPause {
+			m.errs[url] = "standby"
+		}
 		m.mu.Unlock()
 		m.emitStatus()
 
 		if !m.opts.AutoReconnect || m.ctx.Err() != nil {
 			return
+		}
+		if standbyPause {
+			continue
 		}
 		log.Printf("[signal:%s] disconnected, reconnecting in %s...", url, backoff)
 		select {
