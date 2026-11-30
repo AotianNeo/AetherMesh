@@ -395,7 +395,7 @@ static void applyFreeformIconAndBreakJail(NSApplication *app) {
         return;
     }
 
-    // 1. Detect whether Icon Jail is present (first launch or post-update)
+    // 1. Detect whether Icon Jail is present (macOS 26+ first launch or post-update; legacy macOS < 26 uses frameless AppIcon.icns directly)
     BOOL needsBreakout = NO;
     NSOperatingSystemVersion ver = [[NSProcessInfo processInfo] operatingSystemVersion];
     NSString *bundlePath = [bundle bundlePath];
@@ -414,17 +414,6 @@ static void applyFreeformIconAndBreakJail(NSApplication *app) {
         if (shouldApply) {
             needsBreakout = YES;
             [[NSWorkspace sharedWorkspace] setIcon:freeformImg forFile:bundlePath options:0];
-        }
-    } else {
-        NSDictionary *srcAttr = [fm attributesOfItemAtPath:iconPath error:nil];
-        NSDate *srcDate = srcAttr[NSFileModificationDate];
-        NSString *stamp = srcDate ? [NSString stringWithFormat:@"%.0f", [srcDate timeIntervalSince1970]] : @"1";
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        NSString *prev = [defaults stringForKey:@"AetherMeshBreakoutStamp"];
-        if (!prev || ![prev isEqualToString:stamp]) {
-            needsBreakout = YES;
-            [defaults setObject:stamp forKey:@"AetherMeshBreakoutStamp"];
-            [defaults synchronize];
         }
     }
 
