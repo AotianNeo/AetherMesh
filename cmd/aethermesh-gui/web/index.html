@@ -1490,9 +1490,6 @@ function fullscreenDesktop() {
 
 refresh();
 loadPTYTabs();
-setTimeout(() => {
-  if (window.playBrandBreakout) window.playBrandBreakout();
-}, 450);
 setInterval(refresh, 1500);
 setInterval(() => {
   if (currentTab === 'console' && state.connected && selectedNode) {
