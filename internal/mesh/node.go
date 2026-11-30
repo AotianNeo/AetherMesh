@@ -811,6 +811,7 @@ func (n *Node) handleAnnounce(msg signal.Message) {
 			defer cancel()
 			tun, err := n.dialDirectNeighbor(ctx, target)
 			if err != nil {
+				log.Printf("[mesh:%s] reverse fallback direct dial %s failed: %v", n.cfg.NodeID, target, err)
 				return
 			}
 			n.registerNeighbor(target, tun)
@@ -1047,12 +1048,12 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 				fakeAddr = net.JoinHostPort(host, fmt.Sprintf("%d", fakePort))
 			}
 		}
-		dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		fc, remoteID, err := transport.DialAuto(dCtx, tcpAddr, fakeAddr, transport.DialOptions{
-			Mode:         n.transportMode,
-			LocalRouteID: n.cfg.NodeID,
-			VisionTCPPort:  fakePort,
-			Timeout:      3 * time.Second,
+			Mode:          n.transportMode,
+			LocalRouteID:  n.cfg.NodeID,
+			VisionTCPPort: fakePort,
+			Timeout:       2 * time.Second,
 		})
 		cancel()
 		if err != nil {

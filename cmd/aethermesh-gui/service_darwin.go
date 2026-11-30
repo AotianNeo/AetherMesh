@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	launchDaemonLabel = "com.aethermesh.daemon"
-	launchDaemonPlist = "/Library/LaunchDaemons/com.aethermesh.daemon.plist"
+	launchDaemonLabel  = "com.aethermesh.daemon"
+	launchDaemonPlist  = "/Library/LaunchDaemons/com.aethermesh.daemon.plist"
+	installedDaemonDir = "/Library/Application Support/AetherMesh"
+	installedDaemonBin = "/Library/Application Support/AetherMesh/aethermesh-daemon"
 )
 
 // ServiceStatus describes the macOS LaunchDaemon privilege-separation state.
@@ -123,10 +125,14 @@ func runWithAdminPrivileges(shellCmd string) error {
 	return nil
 }
 
-// InstallLaunchDaemon prompts once via macOS native authentication and registers com.aethermesh.daemon.
-func InstallLaunchDaemon(execPath, uiListen, cfgPath string) error {
+// InstallLaunchDaemon prompts once via macOS native authentication, copies the binary
+// into a root-owned protected directory, and registers com.aethermesh.daemon.
+func InstallLaunchDaemon(sourceExecPath, uiListen, cfgPath string) error {
+	if sourceExecPath == "" || !filepath.IsAbs(sourceExecPath) {
+		return fmt.Errorf("invalid executable path: %q", sourceExecPath)
+	}
 	home, _ := os.UserHomeDir()
-	plistXML, err := buildLaunchDaemonPlist(execPath, uiListen, cfgPath, home)
+	plistXML, err := buildLaunchDaemonPlist(installedDaemonBin, uiListen, cfgPath, home)
 	if err != nil {
 		return err
 	}
@@ -144,8 +150,18 @@ func InstallLaunchDaemon(execPath, uiListen, cfgPath string) error {
 		return err
 	}
 
+	tmpBin := installedDaemonBin + ".new"
 	sh := fmt.Sprintf(
-		"cp %s %s && chown root:wheel %s && chmod 644 %s && (launchctl bootout system/%s >/dev/null 2>&1 || true) && launchctl bootstrap system %s",
+		"mkdir -p %s && chown root:wheel %s && chmod 755 %s && cp %s %s && chown root:wheel %s && chmod 755 %s && mv -f %s %s && cp %s %s && chown root:wheel %s && chmod 644 %s && (launchctl bootout system/%s >/dev/null 2>&1 || true) && launchctl bootstrap system %s",
+		shellSingleQuote(installedDaemonDir),
+		shellSingleQuote(installedDaemonDir),
+		shellSingleQuote(installedDaemonDir),
+		shellSingleQuote(sourceExecPath),
+		shellSingleQuote(tmpBin),
+		shellSingleQuote(tmpBin),
+		shellSingleQuote(tmpBin),
+		shellSingleQuote(tmpBin),
+		shellSingleQuote(installedDaemonBin),
 		shellSingleQuote(tmpPath),
 		shellSingleQuote(launchDaemonPlist),
 		shellSingleQuote(launchDaemonPlist),
@@ -159,9 +175,10 @@ func InstallLaunchDaemon(execPath, uiListen, cfgPath string) error {
 // UninstallLaunchDaemon stops and removes com.aethermesh.daemon via macOS native authentication.
 func UninstallLaunchDaemon() error {
 	sh := fmt.Sprintf(
-		"(launchctl bootout system/%s >/dev/null 2>&1 || true) && rm -f %s",
+		"(launchctl bootout system/%s >/dev/null 2>&1 || true) && rm -f %s %s",
 		launchDaemonLabel,
 		shellSingleQuote(launchDaemonPlist),
+		shellSingleQuote(installedDaemonBin),
 	)
 	return runWithAdminPrivileges(sh)
 }

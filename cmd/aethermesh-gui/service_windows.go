@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,14 @@ type ServiceStatus struct {
 	Installed bool   `json:"installed"`
 	Running   bool   `json:"running"`
 	Label     string `json:"label,omitempty"`
+}
+
+func windowsInstalledDaemonPath() string {
+	pf := os.Getenv("ProgramFiles")
+	if strings.TrimSpace(pf) == "" {
+		pf = `C:\Program Files`
+	}
+	return filepath.Join(pf, "AetherMesh", "aethermesh-daemon.exe")
 }
 
 func getServiceStatus() ServiceStatus {
@@ -32,9 +41,9 @@ func getServiceStatus() ServiceStatus {
 	return st
 }
 
-func InstallLaunchDaemon(execPath, uiListen, cfgPath string) error {
-	if execPath == "" || !filepath.IsAbs(execPath) {
-		return fmt.Errorf("invalid executable path: %q", execPath)
+func InstallLaunchDaemon(sourceExecPath, uiListen, cfgPath string) error {
+	if sourceExecPath == "" || !filepath.IsAbs(sourceExecPath) {
+		return fmt.Errorf("invalid executable path: %q", sourceExecPath)
 	}
 	if err := validateLoopbackUIAddr(uiListen); err != nil {
 		return err
@@ -43,12 +52,21 @@ func InstallLaunchDaemon(execPath, uiListen, cfgPath string) error {
 		return fmt.Errorf("invalid config path: %q", cfgPath)
 	}
 
-	taskCmd := fmt.Sprintf(`\"%s\" --headless --ui-listen %s --config \"%s\"`, execPath, uiListen, cfgPath)
-	psScript := fmt.Sprintf(
-		`$p = Start-Process -FilePath schtasks.exe -ArgumentList '/Create','/F','/RU','SYSTEM','/RL','HIGHEST','/SC','ONSTART','/TN','%s','/TR','%s' -Verb RunAs -Wait -PassThru; if ($p.ExitCode -ne 0) { exit $p.ExitCode }; $r = Start-Process -FilePath schtasks.exe -ArgumentList '/Run','/TN','%s' -Verb RunAs -Wait -PassThru; exit $r.ExitCode`,
+	targetBin := windowsInstalledDaemonPath()
+	targetDir := filepath.Dir(targetBin)
+	taskCmd := fmt.Sprintf(`\"%s\" --headless --ui-listen %s --config \"%s\"`, targetBin, uiListen, cfgPath)
+	psInner := fmt.Sprintf(
+		`New-Item -ItemType Directory -Force -Path '%s' | Out-Null; Copy-Item -Force '%s' '%s'; & schtasks.exe /Create /F /RU SYSTEM /RL HIGHEST /SC ONSTART /TN '%s' /TR '%s'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & schtasks.exe /End /TN '%s' 2>$null; & schtasks.exe /Run /TN '%s'; exit $LASTEXITCODE`,
+		strings.ReplaceAll(targetDir, `'`, `''`),
+		strings.ReplaceAll(sourceExecPath, `'`, `''`),
+		strings.ReplaceAll(targetBin, `'`, `''`),
 		winDaemonTaskName,
 		strings.ReplaceAll(taskCmd, `'`, `''`),
 		winDaemonTaskName,
+		winDaemonTaskName,
+	)
+	psScript := fmt.Sprintf(`$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command',"%s" -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
+		strings.ReplaceAll(psInner, `"`, `\"`),
 	)
 	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psScript).CombinedOutput()
 	if err != nil {
@@ -58,10 +76,15 @@ func InstallLaunchDaemon(execPath, uiListen, cfgPath string) error {
 }
 
 func UninstallLaunchDaemon() error {
-	psScript := fmt.Sprintf(
-		`Start-Process -FilePath schtasks.exe -ArgumentList '/End','/TN','%s' -Verb RunAs -Wait | Out-Null; $p = Start-Process -FilePath schtasks.exe -ArgumentList '/Delete','/F','/TN','%s' -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
+	targetBin := windowsInstalledDaemonPath()
+	psInner := fmt.Sprintf(
+		`& schtasks.exe /End /TN '%s' 2>$null; & schtasks.exe /Delete /F /TN '%s'; $ec = $LASTEXITCODE; Remove-Item -Force -ErrorAction SilentlyContinue '%s'; exit $ec`,
 		winDaemonTaskName,
 		winDaemonTaskName,
+		strings.ReplaceAll(targetBin, `'`, `''`),
+	)
+	psScript := fmt.Sprintf(`$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command',"%s" -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
+		strings.ReplaceAll(psInner, `"`, `\"`),
 	)
 	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psScript).CombinedOutput()
 	if err != nil {
