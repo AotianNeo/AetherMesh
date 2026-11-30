@@ -59,7 +59,7 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
 
 - (void)drawRect:(NSRect)dirtyRect {
     [[NSColor clearColor] set];
-    NSRectFill(dirtyRect);
+    NSRectFillUsingOperation(dirtyRect, NSCompositingOperationClear);
 
     NSRect b = [self bounds];
     CGFloat w = b.size.width;
