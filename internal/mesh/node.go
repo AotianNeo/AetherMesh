@@ -80,8 +80,9 @@ type Node struct {
 	dialing     map[string]chan struct{}
 	pendingSess map[string]*p2p.HostSession
 	pendingCand map[string][]string
-	seenOffers  map[string]time.Time
-	lastEcho    map[string]time.Time
+	seenOffers    map[string]time.Time
+	lastEcho      map[string]time.Time
+	reverseDialAt map[string]time.Time
 
 	callMu   sync.Mutex
 	calls    map[string]chan Packet
@@ -174,8 +175,9 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		dialing:     make(map[string]chan struct{}),
 		pendingSess: make(map[string]*p2p.HostSession),
 		pendingCand: make(map[string][]string),
-		seenOffers:  make(map[string]time.Time),
-		lastEcho:    make(map[string]time.Time),
+		seenOffers:    make(map[string]time.Time),
+		lastEcho:      make(map[string]time.Time),
+		reverseDialAt: make(map[string]time.Time),
 		calls:       make(map[string]chan Packet),
 		evSub:       make(map[string]func(Packet)),
 		desktopSubs: make(map[string]string),
@@ -725,6 +727,8 @@ func (n *Node) recordPeerMetaLocked(routeID, osName, archName string, isAdmin, c
 	}
 }
 
+var reverseDirectFallbackDelay = 3500 * time.Millisecond
+
 func (n *Node) handleAnnounce(msg signal.Message) {
 	if n.cfg.PrivateOnly && n.hasE2E() {
 		if _, _, _, _, ok := n.tryOpenLeaseSet(msg.FromNode, msg.EncMeta); !ok {
@@ -754,6 +758,18 @@ func (n *Node) handleAnnounce(msg signal.Message) {
 			n.lastEcho[msg.FromNode] = time.Now()
 		}
 	}
+	hasDirectAddrs := false
+	if rec, ok := n.peers[msg.FromNode]; ok && len(rec.directAddrs) > 0 {
+		hasDirectAddrs = true
+	}
+	shouldReverseDial := !alreadyConnected && n.cfg.NodeID > msg.FromNode && canDial && hasDirectAddrs
+	if shouldReverseDial {
+		if time.Since(n.reverseDialAt[msg.FromNode]) < 8*time.Second {
+			shouldReverseDial = false
+		} else {
+			n.reverseDialAt[msg.FromNode] = time.Now()
+		}
+	}
 	n.mu.Unlock()
 
 	if shouldEcho {
@@ -773,6 +789,32 @@ func (n *Node) handleAnnounce(msg signal.Message) {
 			if err := n.DialNeighbor(ctx, target); err != nil {
 				log.Printf("[mesh:%s] dial neighbor %s failed: %v", n.cfg.NodeID, target, err)
 			}
+		}(msg.FromNode)
+	} else if shouldReverseDial {
+		baseCtx := n.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		go func(target string) {
+			select {
+			case <-baseCtx.Done():
+				return
+			case <-time.After(reverseDirectFallbackDelay):
+			}
+			n.mu.RLock()
+			_, connected := n.neighbors[target]
+			n.mu.RUnlock()
+			if connected {
+				return
+			}
+			ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
+			defer cancel()
+			tun, err := n.dialDirectNeighbor(ctx, target)
+			if err != nil {
+				return
+			}
+			n.registerNeighbor(target, tun)
+			log.Printf("[mesh:%s] reverse fallback direct neighbor UP: %s", n.cfg.NodeID, target)
 		}(msg.FromNode)
 	}
 }
