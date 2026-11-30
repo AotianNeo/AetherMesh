@@ -4,7 +4,7 @@ package desktop
 
 import (
 	"errors"
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 // Manager is a no-op stub for minimal router builds.

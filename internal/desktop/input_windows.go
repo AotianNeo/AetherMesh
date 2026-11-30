@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unsafe"
 
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 var procSendInput = modUser32.NewProc("SendInput")

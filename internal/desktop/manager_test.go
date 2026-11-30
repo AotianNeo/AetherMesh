@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 func TestManagerFrameDedupAndMultiSubscriber(t *testing.T) {

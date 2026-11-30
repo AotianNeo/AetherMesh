@@ -21,11 +21,11 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/config"
-	"winassist/internal/mesh"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
-	"winassist/internal/signal"
+	"aethermesh/internal/config"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/signal"
 )
 
 // TestMeshMultiHopRelay verifies that when node A and node C cannot connect directly
@@ -1096,7 +1096,7 @@ func TestMeshPTYSessionOwnership(t *testing.T) {
 	}
 	tmpDir := t.TempDir()
 	binPath := filepath.Join(tmpDir, "aethermesh-test-bin")
-	if out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/winassist").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/aethermesh").CombinedOutput(); err != nil {
 		t.Fatalf("build test binary: %v\n%s", err, string(out))
 	}
 

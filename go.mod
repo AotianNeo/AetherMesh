@@ -1,4 +1,4 @@
-module winassist
+module aethermesh
 
 go 1.27
 

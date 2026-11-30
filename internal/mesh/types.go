@@ -3,8 +3,8 @@ package mesh
 import (
 	"time"
 
-	"winassist/internal/protocol"
-	"winassist/internal/signal"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/signal"
 )
 
 const (
@@ -30,6 +30,7 @@ type TopologyUpdate struct {
 	FromNode  string              `json:"from_node"`
 	Neighbors []string            `json:"neighbors"`
 	CanRelay  bool                `json:"can_relay"`
+	Hidden    bool                `json:"hidden,omitempty"`
 	OS        string              `json:"os,omitempty"`
 	Arch      string              `json:"arch,omitempty"`
 	IsAdmin   bool                `json:"is_admin,omitempty"`
@@ -46,6 +47,7 @@ type PeerInfo struct {
 	Arch      string    `json:"arch,omitempty"`
 	IsAdmin   bool      `json:"is_admin"`
 	CanRelay  bool      `json:"can_relay"`
+	Hidden    bool      `json:"hidden,omitempty"`
 	Friend    bool      `json:"friend,omitempty"`
 	Scope     string    `json:"scope,omitempty"` // "chat", "tcp", or "all"
 	Direct    bool      `json:"direct"`
@@ -68,7 +70,10 @@ type Config struct {
 	SignalURLs []string
 	CanRelay        bool
 	RelayOnly       bool // If true, forward Mesh packets for peers but refuse local exec/file RPCs
-	RelayMaxStreams int  // Max concurrent foreign relayed flows (0 = unlimited)
+	HideRelay       bool     // Stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists
+	StealthLink     bool     // Enforce zero-plaintext HMAC+SHA256 authenticated transport handshakes
+	GuardPeers      []string // Optional fixed entry/upstream guard RouteIDs for multi-hop route pinning
+	RelayMaxStreams int      // Max concurrent foreign relayed flows (0 = unlimited)
 	RelayMaxKBps    int  // Max KB/s per foreign relayed flow (0 = unlimited)
 	RelayTotalKBps   int    // Max total KB/s across all foreign relayed flows (0 = unlimited)
 	OTACacheDir      string // Optional override for signed OTA artifact cache directory

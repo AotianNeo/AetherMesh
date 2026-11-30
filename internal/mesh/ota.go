@@ -24,15 +24,15 @@ import (
 	"sync"
 	"time"
 
-	"winassist/internal/config"
-	"winassist/internal/protocol"
+	"aethermesh/internal/config"
+	"aethermesh/internal/protocol"
 )
 
-// BuildVersion is the running binary version, overridable via -ldflags "-X winassist/internal/mesh.BuildVersion=...".
+// BuildVersion is the running binary version, overridable via -ldflags "-X aethermesh/internal/mesh.BuildVersion=...".
 var BuildVersion = "0.2.0"
 
 // EmbeddedOTAPublisherPublicKeyHex is the compiled-in Ed25519 publisher public key (32 bytes hex).
-// Override at build time via -ldflags "-X winassist/internal/mesh.EmbeddedOTAPublisherPublicKeyHex=<64-hex>".
+// Override at build time via -ldflags "-X aethermesh/internal/mesh.EmbeddedOTAPublisherPublicKeyHex=<64-hex>".
 var EmbeddedOTAPublisherPublicKeyHex = "25c7d15859cd8b44407be55e842f09c8727b32f14a8d8c225e384368fc6745d6"
 
 const (
@@ -572,7 +572,7 @@ type otaManager struct {
 func newOTAManager(node *Node, cacheDir string, maxCacheBytes int64, autoApply bool) *otaManager {
 	if strings.TrimSpace(cacheDir) == "" {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			cacheDir = filepath.Join(home, ".winassist", "ota-cache")
+			cacheDir = filepath.Join(home, ".aethermesh", "ota-cache")
 		} else {
 			cacheDir = filepath.Join(os.TempDir(), "aethermesh-ota")
 		}

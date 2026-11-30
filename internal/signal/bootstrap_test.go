@@ -15,8 +15,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-	"winassist/internal/config"
-	wcrypto "winassist/internal/crypto"
+	"aethermesh/internal/config"
+	wcrypto "aethermesh/internal/crypto"
 )
 
 func encodeCompactPeer(ua *net.UDPAddr) string {
@@ -248,7 +248,7 @@ func TestTopicHashZeroBrandPrefix(t *testing.T) {
 	if len(topic) != 32 {
 		t.Fatalf("expected 32-char hex TopicHash, got %d chars: %q", len(topic), topic)
 	}
-	if strings.Contains(topic, "winassist") || strings.Contains(topic, "/") {
+	if strings.Contains(topic, "aethermesh") || strings.Contains(topic, "/") {
 		t.Fatalf("TopicHash leaked brand prefix: %q", topic)
 	}
 	if _, err := hex.DecodeString(topic); err != nil {

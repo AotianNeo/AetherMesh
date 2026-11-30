@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 type captureFunc func(maxWidth, quality int) ([]byte, int, int, error)

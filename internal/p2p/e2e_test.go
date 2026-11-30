@@ -13,15 +13,15 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/config"
-	"winassist/internal/host"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
-	"winassist/internal/signal"
+	"aethermesh/internal/config"
+	"aethermesh/internal/host"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/signal"
 )
 
 func TestEndToEndP2PRPCAndChunking(t *testing.T) {
-	// Start an in-process WebSocket signaling relay (same as `winassist signal`).
+	// Start an in-process WebSocket signaling relay (same as `aethermesh signal`).
 	mux := http.NewServeMux()
 	mux.Handle("/signal", signal.NewServer())
 	ts := httptest.NewServer(mux)
@@ -75,11 +75,11 @@ func TestEndToEndP2PRPCAndChunking(t *testing.T) {
 	// 2. Verify structured command execution.
 	var execResp protocol.ExecResponse
 	if err := tunnel.RPC.Call(ctx, protocol.MethodExec, protocol.ExecRequest{
-		Command: "echo hello-winassist && echo err-line >&2",
+		Command: "echo hello-aethermesh && echo err-line >&2",
 	}, &execResp); err != nil {
 		t.Fatalf("exec failed: %v", err)
 	}
-	if execResp.ExitCode != 0 || !strings.Contains(execResp.Stdout, "hello-winassist") || !strings.Contains(execResp.Stderr, "err-line") {
+	if execResp.ExitCode != 0 || !strings.Contains(execResp.Stdout, "hello-aethermesh") || !strings.Contains(execResp.Stderr, "err-line") {
 		t.Fatalf("unexpected exec response: %+v", execResp)
 	}
 

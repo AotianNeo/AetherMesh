@@ -14,7 +14,7 @@ import (
 	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 // IsAdmin checks whether the current Windows process token is elevated.

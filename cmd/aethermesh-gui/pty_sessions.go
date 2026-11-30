@@ -10,8 +10,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
-	"winassist/internal/mesh"
-	"winassist/internal/protocol"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/protocol"
 )
 
 const maxScrollbackBytes = 256 * 1024

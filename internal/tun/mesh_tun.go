@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
-	"winassist/internal/mesh"
+	"aethermesh/internal/mesh"
 )
 
 const DefaultMTU = 1360

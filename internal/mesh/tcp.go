@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"winassist/internal/protocol"
-	"winassist/internal/tunnel"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/tunnel"
 )
 
 // DialTCP opens a multiplexed remote TCP connection on dstNodeID across 1..N Mesh hops.

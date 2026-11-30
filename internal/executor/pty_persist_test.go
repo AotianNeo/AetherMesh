@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 func TestPTYDaemonSurvivesSupervisorCrashAndMultiSubscriber(t *testing.T) {
@@ -20,7 +20,7 @@ func TestPTYDaemonSurvivesSupervisorCrashAndMultiSubscriber(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	binPath := filepath.Join(tmpDir, "aethermesh-test-bin")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/winassist")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/aethermesh")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build test binary: %v\n%s", err, string(out))
 	}

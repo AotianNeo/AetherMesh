@@ -248,15 +248,15 @@ func (c HostConfig) PairCode() PairCode {
 func DefaultConfigDir() string {
 	if runtime.GOOS == "windows" {
 		if pd := os.Getenv("ProgramData"); pd != "" {
-			return filepath.Join(pd, "WinAssist")
+			return filepath.Join(pd, "AetherMesh")
 		}
-		return `C:\ProgramData\WinAssist`
+		return `C:\ProgramData\AetherMesh`
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ".winassist"
+		return ".aethermesh"
 	}
-	return filepath.Join(home, ".winassist")
+	return filepath.Join(home, ".aethermesh")
 }
 
 // DefaultConfigPath returns the path to config.json.

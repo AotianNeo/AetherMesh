@@ -5,7 +5,7 @@ package winplatform
 import (
 	"errors"
 
-	"winassist/internal/config"
+	"aethermesh/internal/config"
 )
 
 type InstallOptions struct {

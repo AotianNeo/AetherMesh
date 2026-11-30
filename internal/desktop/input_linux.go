@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 func injectPlatformInput(ev protocol.DesktopInputEvent) error {

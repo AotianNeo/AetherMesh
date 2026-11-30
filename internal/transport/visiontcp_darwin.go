@@ -72,7 +72,7 @@ func newDarwinRawSocketIO(localIP net.IP, port uint16) (*darwinRawSocketIO, erro
 		fd:        fd,
 		localIP:   l4,
 		localPort: port,
-		pfAnchor:  fmt.Sprintf("com.aethermesh.visiontcp.%d", port),
+		pfAnchor:  fmt.Sprintf("com.apple/aethermesh_vtcp_%d", port),
 		sessions:  make(map[string]*VisionTCPSession),
 		acceptCh:  make(chan *VisionTCPSession, 64),
 		doneCh:    make(chan struct{}),
@@ -156,6 +156,7 @@ func (d *darwinRawSocketIO) installRSTSuppression() {
 	if err != nil {
 		return
 	}
+	_ = exec.Command(pfctl, "-e").Run()
 	rule := fmt.Sprintf("block drop out quick proto tcp from any port %d flags R/R\n", d.localPort)
 	cmd := exec.Command(pfctl, "-a", d.pfAnchor, "-f", "-")
 	cmd.Stdin = strings.NewReader(rule)
@@ -174,11 +175,12 @@ func (d *darwinRawSocketIO) Close() error {
 		d.removeRSTSuppression()
 		_ = syscall.Close(d.fd)
 		d.mu.Lock()
-		for _, s := range d.sessions {
-			_ = s.Close()
-		}
+		sessions := d.sessions
 		d.sessions = nil
 		d.mu.Unlock()
+		for _, s := range sessions {
+			_ = s.Close()
+		}
 	})
 	return nil
 }
@@ -224,6 +226,11 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 
 // DialVisionTCP opens an outbound VisionTCP connection on macOS and exchanges RouteIDs.
 func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
+	return DialVisionTCPWithKey(ctx, addr, localRouteID, nil)
+}
+
+// DialVisionTCPWithKey opens an outbound VisionTCP connection on macOS with optional stealth LinkKey.
+func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKey []byte) (FrameConn, string, error) {
 	if !VisionTCPSupported() {
 		return nil, "", ErrVisionTCPNotSupported
 	}
@@ -255,9 +262,15 @@ func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, s
 		_ = raw.Close()
 		return nil, "", err
 	}
-	remoteID, err := exchangeRouteID(sess, localRouteID)
+	var remoteID string
+	if len(linkKey) > 0 {
+		remoteID, err = exchangeRouteIDStealth(ctx, sess, localRouteID, linkKey, false, nil)
+	} else {
+		remoteID, err = exchangeRouteID(ctx, sess, localRouteID)
+	}
 	if err != nil {
 		_ = sess.Close()
+		_ = raw.Close()
 		return nil, "", err
 	}
 	return sess, remoteID, nil

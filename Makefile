@@ -1,6 +1,8 @@
-.PHONY: all mac windows linux router gui gui-mac gui-windows clean test
+.PHONY: all mac windows linux router gui gui-mac gui-windows build-hardened clean test
 
 DIST := dist
+GARBLE ?= $(if $(shell command -v garble 2>/dev/null),1,0)
+HARDEN_FLAGS := -trimpath -ldflags="-s -w -buildid="
 
 all: mac windows linux
 
@@ -17,21 +19,36 @@ gui-windows:
 
 mac:
 	@mkdir -p $(DIST)/darwin-arm64
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(DIST)/darwin-arm64/aethermesh ./cmd/winassist
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(DIST)/darwin-arm64/aethermesh ./cmd/aethermesh
 
 windows:
 	@mkdir -p $(DIST)/windows-amd64
-	@rm -f $(DIST)/windows-amd64/winassist-tray.exe $(DIST)/windows-amd64/winassist.exe
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(DIST)/windows-amd64/aethermesh.exe ./cmd/winassist
+	@rm -f $(DIST)/windows-amd64/aethermesh-tray.exe $(DIST)/windows-amd64/aethermesh.exe
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o $(DIST)/windows-amd64/aethermesh.exe ./cmd/aethermesh
 
 linux:
 	@mkdir -p $(DIST)/linux-amd64
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(DIST)/linux-amd64/aethermesh ./cmd/winassist
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(DIST)/linux-amd64/aethermesh ./cmd/aethermesh
 
 router:
 	@mkdir -p $(DIST)/linux-arm64 $(DIST)/linux-mipsle
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags router -trimpath -ldflags="-s -w" -o $(DIST)/linux-arm64/aethermesh-router ./cmd/aethermesh-router
 	CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -tags router -trimpath -ldflags="-s -w" -o $(DIST)/linux-mipsle/aethermesh-router ./cmd/aethermesh-router
+
+build-hardened:
+	@mkdir -p $(DIST)/hardened
+	@if [ "$(GARBLE)" = "1" ]; then \
+		command -v garble >/dev/null 2>&1 || { echo "error: GARBLE=1 requested but garble is not installed" >&2; exit 1; }; \
+		echo "[build-hardened] compiling with garble obfuscation + $(HARDEN_FLAGS)"; \
+		CGO_ENABLED=0 garble -literals -tiny build $(HARDEN_FLAGS) -o $(DIST)/hardened/aethermesh ./cmd/aethermesh; \
+		CGO_ENABLED=0 garble -literals -tiny build -tags router $(HARDEN_FLAGS) -o $(DIST)/hardened/aethermesh-router ./cmd/aethermesh-router; \
+		garble -literals -tiny build $(HARDEN_FLAGS) -o $(DIST)/hardened/aethermesh-gui ./cmd/aethermesh-gui; \
+	else \
+		echo "[build-hardened] compiling with $(HARDEN_FLAGS) (install garble or set GARBLE=1 for symbol/literal obfuscation)"; \
+		CGO_ENABLED=0 go build $(HARDEN_FLAGS) -o $(DIST)/hardened/aethermesh ./cmd/aethermesh; \
+		CGO_ENABLED=0 go build -tags router $(HARDEN_FLAGS) -o $(DIST)/hardened/aethermesh-router ./cmd/aethermesh-router; \
+		go build $(HARDEN_FLAGS) -o $(DIST)/hardened/aethermesh-gui ./cmd/aethermesh-gui; \
+	fi
 
 test:
 	go test -v ./...

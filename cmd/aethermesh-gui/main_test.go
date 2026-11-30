@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -105,6 +106,31 @@ func TestGUIMiddlewareRejectsNonLoopbackAndSpoofedHost(t *testing.T) {
 		if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
 			t.Fatalf("missing or weak Content-Security-Policy: %q", csp)
 		}
+	}
+}
+
+func TestRedactGUIConfigStealthFields(t *testing.T) {
+	cfg := guiConfig{
+		UserKey:     "0123456789abcdef0123456789abcdef",
+		NodeName:    "test-node",
+		HideRelay:   true,
+		StealthLink: true,
+		GuardPeers:  []string{"guard-a", "guard-b"},
+	}
+	red := redactGUIConfig(cfg)
+	if !red.HideRelay || !red.StealthLink {
+		t.Fatalf("expected HideRelay and StealthLink preserved in redacted config: %+v", red)
+	}
+	if len(red.GuardPeers) != 2 || red.GuardPeers[0] != "guard-a" || red.GuardPeers[1] != "guard-b" {
+		t.Fatalf("expected GuardPeers preserved in redacted config: %+v", red.GuardPeers)
+	}
+	b, err := json.Marshal(red)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.Contains(s, `"hide_relay":true`) || !strings.Contains(s, `"stealth_link":true`) || !strings.Contains(s, `"guard_peers":["guard-a","guard-b"]`) {
+		t.Fatalf("unexpected JSON serialization: %s", s)
 	}
 }
 

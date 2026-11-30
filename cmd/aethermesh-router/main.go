@@ -10,10 +10,10 @@ import (
 	"strings"
 	"syscall"
 
-	"winassist/internal/config"
-	"winassist/internal/executor"
-	"winassist/internal/mesh"
-	"winassist/internal/p2p"
+	"aethermesh/internal/config"
+	"aethermesh/internal/executor"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/p2p"
 )
 
 func main() {
@@ -75,7 +75,7 @@ func cmdMesh(args []string) error {
 	name := fs.String("name", "", "Mesh NodeID (defaults to hostname)")
 	key := fs.String("key", os.Getenv("AETHER_KEY"), "UserKey for E2E isolation")
 	code := fs.String("code", "", "optional dedicated Mesh room code")
-	signalRaw := fs.String("signal", os.Getenv("WINASSIST_SIGNALS"), "comma-separated signaling URLs")
+	signalRaw := fs.String("signal", os.Getenv("AETHERMESH_SIGNALS"), "comma-separated signaling URLs")
 	relayOnly := fs.Bool("relay-only", false, "only relay traffic, disable local command execution")
 	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT/WebTorrent signaling")
 	relayMaxStreams := fs.Int("relay-max-streams", 0, "max concurrent foreign relayed flows")
@@ -85,6 +85,9 @@ func cmdMesh(args []string) error {
 	transportFlag := fs.String("transport", envOrDefault("AETHER_TRANSPORT", "auto"), "direct transport mode: auto|visiontcp|tcp|webrtc")
 	directListen := fs.String("direct-listen", envOrDefault("AETHER_DIRECT_LISTEN", ":0"), "direct VisionTCP/TCP listen address")
 	directAddr := fs.String("direct-addr", os.Getenv("AETHER_DIRECT_ADDR"), "comma-separated public/LAN direct host:port addresses to advertise")
+	hideRelay := fs.Bool("hide-relay", false, "stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists")
+	stealthLink := fs.Bool("stealth-link", false, "enforce zero-plaintext HMAC+SHA256 authenticated transport handshakes")
+	guardPeers := fs.String("guard-peers", os.Getenv("AETHER_GUARD_PEERS"), "comma-separated guard RouteID list for multi-hop entry locking")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -113,9 +116,9 @@ func cmdMesh(args []string) error {
 	}
 
 	ice := p2p.ICEOptions{
-		TURNServer: os.Getenv("WINASSIST_TURN"),
-		TURNUser:   os.Getenv("WINASSIST_TURN_USER"),
-		TURNPass:   os.Getenv("WINASSIST_TURN_PASS"),
+		TURNServer: os.Getenv("AETHERMESH_TURN"),
+		TURNUser:   os.Getenv("AETHERMESH_TURN_USER"),
+		TURNPass:   os.Getenv("AETHERMESH_TURN_PASS"),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -129,6 +132,9 @@ func cmdMesh(args []string) error {
 		Token:            token,
 		SignalURLs:       urls,
 		RelayOnly:        *relayOnly,
+		HideRelay:        *hideRelay,
+		StealthLink:      *stealthLink,
+		GuardPeers:       config.ParseSignalList(*guardPeers),
 		RelayMaxStreams:  *relayMaxStreams,
 		RelayMaxKBps:     *relayMaxKBps,
 		RelayTotalKBps:   *relayTotalKBps,

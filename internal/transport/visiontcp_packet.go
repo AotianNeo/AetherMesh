@@ -283,7 +283,7 @@ func (s *VisionTCPSession) AcceptSYN(syn TCPPacket) error {
 // HandlePacket processes an incoming parsed TCPPacket belonging to this session.
 func (s *VisionTCPSession) HandlePacket(p TCPPacket) {
 	if p.Flags&FlagRST != 0 {
-		_ = s.Close()
+		// VisionTCP never emits RST; ignore stray OS-kernel RSTs.
 		return
 	}
 
@@ -387,11 +387,18 @@ func (s *VisionTCPSession) applyRemoteAck(ack uint32) {
 	s.mu.Unlock()
 }
 
+func randomKeepaliveDuration() time.Duration {
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	ms := 10000 + int(binary.BigEndian.Uint16(b[:]))%10001 // 10s..20s
+	return time.Duration(ms) * time.Millisecond
+}
+
 func (s *VisionTCPSession) maintenanceLoop() {
 	retransmitTick := time.NewTicker(40 * time.Millisecond)
-	keepaliveTick := time.NewTicker(visionTCPKeepalive)
+	keepaliveTimer := time.NewTimer(randomKeepaliveDuration())
 	defer retransmitTick.Stop()
-	defer keepaliveTick.Stop()
+	defer keepaliveTimer.Stop()
 
 	for {
 		select {
@@ -424,7 +431,7 @@ func (s *VisionTCPSession) maintenanceLoop() {
 			for _, pl := range toResend {
 				_ = s.sendTCP(FlagPSH|FlagACK, nil, pl)
 			}
-		case <-keepaliveTick.C:
+		case <-keepaliveTimer.C:
 			s.mu.Lock()
 			ackVal := s.nextRecvSeq
 			est := s.established
@@ -435,6 +442,7 @@ func (s *VisionTCPSession) maintenanceLoop() {
 				binary.BigEndian.PutUint32(ackPayload[6:10], ackVal)
 				_ = s.sendTCP(FlagACK, nil, ackPayload[:])
 			}
+			keepaliveTimer.Reset(randomKeepaliveDuration())
 		}
 	}
 }
@@ -543,9 +551,13 @@ func (s *VisionTCPSession) WriteFrame(data []byte) error {
 }
 
 func (s *VisionTCPSession) Close() error {
+	closedNow := false
 	s.closeOnce.Do(func() {
+		closedNow = true
 		s.mu.Lock()
 		wasEst := s.established
+		seq := s.tcpSeq
+		ack := s.tcpAck
 		s.closed = true
 		s.mu.Unlock()
 		if wasEst {
@@ -553,18 +565,18 @@ func (s *VisionTCPSession) Close() error {
 			pkt := BuildTCPPacket(s.io.LocalIP(), s.remoteIP, TCPPacket{
 				SrcPort: s.io.LocalPort(),
 				DstPort: s.remotePort,
-				Seq:     s.tcpSeq,
-				Ack:     s.tcpAck,
+				Seq:     seq,
+				Ack:     ack,
 				Flags:   FlagFIN | FlagACK,
 				Window:  visionTCPWindowSize,
 			})
 			_ = s.io.SendPacket(s.remoteIP, s.remotePort, pkt)
 		}
 		close(s.doneCh)
-		if s.isClient {
-			_ = s.io.Close()
-		}
 	})
+	if closedNow && s.isClient {
+		_ = s.io.Close()
+	}
 	return nil
 }
 

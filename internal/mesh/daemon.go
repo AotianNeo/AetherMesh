@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"winassist/internal/config"
-	"winassist/internal/protocol"
+	"aethermesh/internal/config"
+	"aethermesh/internal/protocol"
 )
 
 // DefaultMeshSocketPath returns the Unix socket for the local Mesh daemon.
@@ -310,7 +310,7 @@ func ServeLocalSocket(ctx context.Context, node *Node, sockPath string) error {
 	return nil
 }
 
-// LocalClient talks to a running `winassist mesh join` local daemon.
+// LocalClient talks to a running `aethermesh mesh join` local daemon.
 type LocalClient struct {
 	sockPath string
 	httpCli  *http.Client
@@ -341,7 +341,7 @@ func (c *LocalClient) Peers(ctx context.Context) (string, []PeerInfo, error) {
 	}
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("connect mesh daemon (%s): %w (hint: run `winassist mesh join --code <CODE>` first)", c.sockPath, err)
+		return "", nil, fmt.Errorf("connect mesh daemon (%s): %w (hint: run `aethermesh mesh join --code <CODE>` first)", c.sockPath, err)
 	}
 	defer resp.Body.Close()
 	var body struct {

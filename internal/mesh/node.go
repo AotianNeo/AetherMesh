@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,14 +23,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"winassist/internal/config"
-	"winassist/internal/desktop"
-	"winassist/internal/executor"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
-	"winassist/internal/signal"
-	"winassist/internal/transport"
-	"winassist/internal/tunnel"
+	"aethermesh/internal/config"
+	"aethermesh/internal/desktop"
+	"aethermesh/internal/executor"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/signal"
+	"aethermesh/internal/transport"
+	"aethermesh/internal/tunnel"
 )
 
 type neighborLink struct {
@@ -42,6 +44,7 @@ type peerRecord struct {
 	arch            string
 	isAdmin         bool
 	canRelay        bool
+	hidden          bool
 	friend          bool
 	scope           string
 	sessionKey      []byte
@@ -54,7 +57,7 @@ type peerRecord struct {
 	directUpdatedAt time.Time
 }
 
-// Node is a full peer in the WinAssist Mesh network.
+// Node is a full peer in the AetherMesh Mesh network.
 // Every Node can act simultaneously as:
 //   - Controller (invoking RPC / PTY on any other Mesh node),
 //   - Host (executing commands / files / ConPTY for authorized peers), and
@@ -105,6 +108,8 @@ type Node struct {
 
 	inBandMu    sync.Mutex
 	inBandSeen  map[string]time.Time
+	relaySeenMu sync.Mutex
+	relaySeen   map[string]time.Time
 	relayQuota  *relayQuotaManager
 	pfs         *pfsManager
 	pfsWaitMu   sync.Mutex
@@ -118,6 +123,19 @@ type Node struct {
 
 // NewNode creates a Mesh node ready to join the network.
 func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
+	if cfg.HideRelay {
+		cfg.CanRelay = true
+		cfg.RelayOnly = true
+		if cfg.RelayMaxStreams <= 0 {
+			cfg.RelayMaxStreams = 64
+		}
+		if ice.TURNServer != "" {
+			ice.ForceRelay = true
+		}
+		if strings.TrimSpace(cfg.NodeID) == "" && strings.TrimSpace(cfg.UserKey) == "" {
+			cfg.NodeID = "r-" + uuid.NewString()[:8]
+		}
+	}
 	cfg.NodeID = sanitizeNodeID(cfg.NodeID)
 	if cfg.NodeID == "" {
 		h, _ := os.Hostname()
@@ -160,6 +178,15 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		log.Printf("[mesh] invalid trust configuration warning: %v", err)
 		trusted = nil
 	}
+	if len(cfg.GuardPeers) > 0 {
+		cleaned := make([]string, 0, len(cfg.GuardPeers))
+		for _, g := range cfg.GuardPeers {
+			if g = strings.TrimSpace(g); g != "" {
+				cleaned = append(cleaned, g)
+			}
+		}
+		cfg.GuardPeers = cleaned
+	}
 	n := &Node{
 		cfg:         cfg,
 		realNodeID:  realID,
@@ -185,6 +212,7 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		relayCh:     make(chan Packet, 512),
 		offerWaiter: make(map[string]chan signal.Message),
 		inBandSeen:  make(map[string]time.Time),
+		relaySeen:   make(map[string]time.Time),
 		relayQuota:    newRelayQuotaManager(cfg.RelayMaxStreams, cfg.RelayMaxKBps, cfg.RelayTotalKBps),
 		pfs:           newPFSManager(cfg.NodeID, id),
 		transportMode: transport.NormalizeMode(cfg.TransportMode),
@@ -223,6 +251,16 @@ func (n *Node) hasE2E() bool {
 		}
 	}
 	return false
+}
+
+func (n *Node) deriveStealthLinkKey() []byte {
+	if !n.cfg.StealthLink || !n.hasE2E() || len(n.e2eKey) == 0 {
+		return nil
+	}
+	h := sha256.New()
+	h.Write([]byte("aethermesh-link-v2:"))
+	h.Write(n.e2eKey)
+	return h.Sum(nil)
 }
 
 // IdentityPublicKey returns this node's canonical aepk-<base64url> Ed25519 public key.
@@ -361,7 +399,7 @@ func (n *Node) isOwnPeer(routeID string) bool {
 func (n *Node) Start(ctx context.Context) error {
 	n.ctx, n.cancel = context.WithCancel(ctx)
 
-	if n.transportMode != transport.ModeWebRTC && strings.TrimSpace(n.cfg.DirectListenAddr) != "" {
+	if !n.cfg.HideRelay && n.transportMode != transport.ModeWebRTC && strings.TrimSpace(n.cfg.DirectListenAddr) != "" {
 		if n.transportMode == transport.ModeAuto || n.transportMode == transport.ModeVisionTCP {
 			if hint := transport.VisionTCPPrivilegeHint(); hint != "" {
 				log.Printf("[mesh:%s] %s", n.cfg.NodeID, hint)
@@ -371,6 +409,9 @@ func (n *Node) Start(ctx context.Context) error {
 		if serr != nil {
 			log.Printf("[mesh:%s] direct transport listen (%s) failed: %v", n.cfg.NodeID, n.cfg.DirectListenAddr, serr)
 		} else {
+			if linkKey := n.deriveStealthLinkKey(); len(linkKey) > 0 {
+				srv.SetLinkKey(linkKey)
+			}
 			n.directSrv = srv
 			log.Printf("[mesh:%s] direct transport listening (mode=%s tcp=:%d visiontcp=:%d)",
 				n.cfg.NodeID, n.transportMode, srv.TCPPort(), srv.VisionTCPPort())
@@ -439,16 +480,26 @@ func (n *Node) Close() error {
 	return nil
 }
 
+func randomAnnounceInterval() time.Duration {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 12 * time.Second
+	}
+	ms := 10000 + int(binary.BigEndian.Uint16(b[:]))%5001
+	return time.Duration(ms) * time.Millisecond
+}
+
 func (n *Node) announceLoop() {
-	ticker := time.NewTicker(12 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(randomAnnounceInterval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-n.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			n.broadcastAnnounce()
 			n.probeRelayedPeersForDirectUpgrade()
+			timer.Reset(randomAnnounceInterval())
 		}
 	}
 }
@@ -515,17 +566,22 @@ func (n *Node) broadcastAnnounce() {
 		Type:      "announce",
 		Neighbors: nbrs,
 		CanRelay:  n.cfg.CanRelay,
+		Hidden:    n.cfg.HideRelay,
 	}
 	if n.hasE2E() {
-		msg.EncMeta = n.sealLeaseSet(leaseSetMeta{
-			RealNodeID:  n.realNodeID,
-			OS:          runtime.GOOS,
-			Arch:        runtime.GOARCH,
-			IsAdmin:     executor.IsAdmin(),
-			DirectAddrs: directAddrs,
-			VisionTCPPort: visionTCPPort,
-		})
-	} else {
+		meta := leaseSetMeta{
+			RealNodeID: n.realNodeID,
+			Hidden:     n.cfg.HideRelay,
+		}
+		if !n.cfg.HideRelay {
+			meta.OS = runtime.GOOS
+			meta.Arch = runtime.GOARCH
+			meta.IsAdmin = executor.IsAdmin()
+			meta.DirectAddrs = directAddrs
+			meta.VisionTCPPort = visionTCPPort
+		}
+		msg.EncMeta = n.sealLeaseSet(meta)
+	} else if !n.cfg.HideRelay {
 		msg.OS = runtime.GOOS
 		msg.Arch = runtime.GOARCH
 		msg.IsAdmin = executor.IsAdmin()
@@ -560,20 +616,25 @@ func (n *Node) broadcastTopologyToNeighbors() {
 		FromNode:  n.cfg.NodeID,
 		Neighbors: nbrs,
 		CanRelay:  n.cfg.CanRelay,
+		Hidden:    n.cfg.HideRelay,
 		Known:     known,
 		KnownMeta: knownMeta,
 	}
 	if n.hasE2E() {
 		directAddrs, visionTCPPort := n.collectAdvertisedDirectAddrs()
-		upd.EncMeta = n.sealLeaseSet(leaseSetMeta{
-			RealNodeID:    n.realNodeID,
-			OS:            runtime.GOOS,
-			Arch:          runtime.GOARCH,
-			IsAdmin:       executor.IsAdmin(),
-			DirectAddrs:   directAddrs,
-			VisionTCPPort: visionTCPPort,
-		})
-	} else {
+		meta := leaseSetMeta{
+			RealNodeID: n.realNodeID,
+			Hidden:     n.cfg.HideRelay,
+		}
+		if !n.cfg.HideRelay {
+			meta.OS = runtime.GOOS
+			meta.Arch = runtime.GOARCH
+			meta.IsAdmin = executor.IsAdmin()
+			meta.DirectAddrs = directAddrs
+			meta.VisionTCPPort = visionTCPPort
+		}
+		upd.EncMeta = n.sealLeaseSet(meta)
+	} else if !n.cfg.HideRelay {
 		upd.OS = runtime.GOOS
 		upd.Arch = runtime.GOARCH
 		upd.IsAdmin = executor.IsAdmin()
@@ -707,6 +768,10 @@ func (n *Node) handleSignalMessage(msg signal.Message) {
 }
 
 func (n *Node) recordPeerMetaLocked(routeID, osName, archName string, isAdmin, canRelay bool, encMeta string, neighbors []string) {
+	n.recordPeerMetaWithHiddenLocked(routeID, osName, archName, isAdmin, canRelay, false, encMeta, neighbors)
+}
+
+func (n *Node) recordPeerMetaWithHiddenLocked(routeID, osName, archName string, isAdmin, canRelay, hidden bool, encMeta string, neighbors []string) {
 	if !isValidNodeID(routeID) {
 		return
 	}
@@ -716,6 +781,9 @@ func (n *Node) recordPeerMetaLocked(routeID, osName, archName string, isAdmin, c
 		n.peers[routeID] = rec
 	}
 	rec.canRelay = canRelay
+	if hidden {
+		rec.hidden = true
+	}
 	if neighbors != nil {
 		rec.neighbors = append([]string(nil), neighbors...)
 	}
@@ -741,17 +809,28 @@ func (n *Node) recordPeerMetaLocked(routeID, osName, archName string, isAdmin, c
 				}
 				peerEdPub = parsedPub
 			}
-			rec.os = meta.OS
-			rec.arch = meta.Arch
-			rec.isAdmin = meta.IsAdmin
+			if meta.Hidden || hidden {
+				rec.hidden = true
+			}
 			rec.friend = isFriend
 			rec.scope = scope
 			rec.sessionKey = sessKey
-			if len(meta.DirectAddrs) > 0 {
-				rec.directAddrs = append([]string(nil), meta.DirectAddrs...)
-			}
-			if meta.VisionTCPPort > 0 {
-				rec.visionTCPPort = meta.VisionTCPPort
+			if rec.hidden {
+				rec.os = ""
+				rec.arch = ""
+				rec.isAdmin = false
+				rec.directAddrs = nil
+				rec.visionTCPPort = 0
+			} else {
+				rec.os = meta.OS
+				rec.arch = meta.Arch
+				rec.isAdmin = meta.IsAdmin
+				if len(meta.DirectAddrs) > 0 {
+					rec.directAddrs = append([]string(nil), meta.DirectAddrs...)
+				}
+				if meta.VisionTCPPort > 0 {
+					rec.visionTCPPort = meta.VisionTCPPort
+				}
 			}
 			if len(peerEdPub) > 0 {
 				rec.identityPub = peerEdPub
@@ -764,13 +843,21 @@ func (n *Node) recordPeerMetaLocked(routeID, osName, archName string, isAdmin, c
 			n.routeToReal[routeID] = safeRealID
 		}
 	} else {
-		if osName != "" {
-			rec.os = osName
+		if rec.hidden {
+			rec.os = ""
+			rec.arch = ""
+			rec.isAdmin = false
+			rec.directAddrs = nil
+			rec.visionTCPPort = 0
+		} else {
+			if osName != "" {
+				rec.os = osName
+			}
+			if archName != "" {
+				rec.arch = archName
+			}
+			rec.isAdmin = isAdmin
 		}
-		if archName != "" {
-			rec.arch = archName
-		}
-		rec.isAdmin = isAdmin
 	}
 }
 
@@ -783,10 +870,10 @@ func (n *Node) handleAnnounce(msg signal.Message) {
 		}
 	}
 	n.mu.Lock()
-	n.recordPeerMetaLocked(msg.FromNode, msg.OS, msg.Arch, msg.IsAdmin, msg.CanRelay, msg.EncMeta, msg.Neighbors)
+	n.recordPeerMetaWithHiddenLocked(msg.FromNode, msg.OS, msg.Arch, msg.IsAdmin, msg.CanRelay, msg.Hidden, msg.EncMeta, msg.Neighbors)
 	if rec, ok := n.peers[msg.FromNode]; ok {
 		rec.directUpdatedAt = time.Now()
-		if !n.hasE2E() {
+		if !n.hasE2E() && !rec.hidden {
 			if len(msg.DirectAddrs) > 0 {
 				rec.directAddrs = append([]string(nil), msg.DirectAddrs...)
 			}
@@ -886,8 +973,26 @@ func (n *Node) isAuthorizedPeer(routeID string) bool {
 	return ok
 }
 
+func (n *Node) isAllowedByGuardPeersLocked(remote string) bool {
+	if len(n.cfg.GuardPeers) == 0 {
+		return true
+	}
+	for _, g := range n.cfg.GuardPeers {
+		if g == remote {
+			return true
+		}
+		if route, ok := n.realToRoute[g]; ok && route == remote {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *Node) canDirectPeerLocked(remote string) bool {
 	if n.cfg.PrivateOnly && n.hasE2E() && !n.isAuthorizedPeerLocked(remote) {
+		return false
+	}
+	if !n.isAllowedByGuardPeersLocked(remote) {
 		return false
 	}
 	if n.cfg.AllowDirectPeer != nil {
@@ -897,7 +1002,10 @@ func (n *Node) canDirectPeerLocked(remote string) bool {
 }
 
 func (n *Node) canDirectPeer(remote string) bool {
-	if n.cfg.PrivateOnly && n.hasE2E() && !n.isAuthorizedPeer(remote) {
+	n.mu.RLock()
+	allowed := (!n.cfg.PrivateOnly || !n.hasE2E() || n.isAuthorizedPeerLocked(remote)) && n.isAllowedByGuardPeersLocked(remote)
+	n.mu.RUnlock()
+	if !allowed {
 		return false
 	}
 	if n.cfg.AllowDirectPeer != nil {
@@ -984,6 +1092,9 @@ func (n *Node) DialNeighbor(ctx context.Context, targetNodeID string) error {
 }
 
 func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
+	if n.cfg.HideRelay {
+		return nil, 0
+	}
 	var addrs []string
 	seen := make(map[string]struct{})
 	addAddr := func(a string) {
@@ -1099,6 +1210,7 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 		fc, remoteID, err := transport.DialAuto(dCtx, tcpAddr, fakeAddr, transport.DialOptions{
 			Mode:          n.transportMode,
 			LocalRouteID:  n.cfg.NodeID,
+			LinkKey:       n.deriveStealthLinkKey(),
 			VisionTCPPort: fakePort,
 			Timeout:       2 * time.Second,
 		})
@@ -1266,6 +1378,11 @@ func (n *Node) Peers() []PeerInfo {
 
 	out := make([]PeerInfo, 0, len(nodeIDs))
 	for id := range nodeIDs {
+		rec := n.peers[id]
+		if rec != nil && rec.hidden && rec.canRelay {
+			// Hidden relays are filtered out from Peers() even if they share UserKey.
+			continue
+		}
 		displayID := id
 		if n.hasE2E() {
 			realName, ok := n.routeToReal[id]
@@ -1276,7 +1393,6 @@ func (n *Node) Peers() []PeerInfo {
 			displayID = realName
 		}
 
-		rec := n.peers[id]
 		nbrLink, isDirect := n.neighbors[id]
 		isLAN := false
 		if isDirect && nbrLink != nil && nbrLink.tunnel != nil {
@@ -1293,6 +1409,8 @@ func (n *Node) Peers() []PeerInfo {
 		for _, hop := range rawRoute {
 			if hop == n.cfg.NodeID {
 				displayRoute = append(displayRoute, n.realNodeID)
+			} else if hopRec := n.peers[hop]; hopRec != nil && hopRec.hidden && hopRec.canRelay {
+				displayRoute = append(displayRoute, "hidden-relay")
 			} else if n.hasE2E() {
 				if rn, ok := n.routeToReal[hop]; ok {
 					displayRoute = append(displayRoute, rn)
@@ -1322,6 +1440,7 @@ func (n *Node) Peers() []PeerInfo {
 			info.Arch = rec.arch
 			info.IsAdmin = rec.isAdmin
 			info.CanRelay = rec.canRelay
+			info.Hidden = rec.hidden
 			info.Friend = rec.friend
 			info.Scope = rec.scope
 			info.Neighbors = append([]string(nil), rec.neighbors...)
@@ -1927,13 +2046,34 @@ func (n *Node) forwardPacket(ctx context.Context, pkt Packet) error {
 	return fmt.Errorf("no mesh route from %s to %s (direct unavailable and no relay path found)", n.cfg.NodeID, pkt.Dst)
 }
 
+func (n *Node) markRelayPacketSeen(pktID string) bool {
+	if pktID == "" {
+		return true
+	}
+	now := time.Now()
+	n.relaySeenMu.Lock()
+	defer n.relaySeenMu.Unlock()
+	if len(n.relaySeen) > 2048 {
+		for k, ts := range n.relaySeen {
+			if now.Sub(ts) > 60*time.Second {
+				delete(n.relaySeen, k)
+			}
+		}
+	}
+	if ts, ok := n.relaySeen[pktID]; ok && now.Sub(ts) < 60*time.Second {
+		return false
+	}
+	n.relaySeen[pktID] = now
+	return true
+}
+
 func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 	switch ev.Method {
 	case protocol.EventMeshTopology:
 		var upd TopologyUpdate
 		if json.Unmarshal(ev.Params, &upd) == nil && upd.FromNode != "" && upd.FromNode != n.cfg.NodeID {
 			n.mu.Lock()
-			n.recordPeerMetaLocked(upd.FromNode, upd.OS, upd.Arch, upd.IsAdmin, upd.CanRelay, upd.EncMeta, upd.Neighbors)
+			n.recordPeerMetaWithHiddenLocked(upd.FromNode, upd.OS, upd.Arch, upd.IsAdmin, upd.CanRelay, upd.Hidden, upd.EncMeta, upd.Neighbors)
 			if rec, ok := n.peers[upd.FromNode]; ok {
 				rec.directUpdatedAt = time.Now()
 			}
@@ -1949,7 +2089,7 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 						existing.neighbors = append([]string(nil), nbrs...)
 					}
 					if encMeta != "" {
-						n.recordPeerMetaLocked(id, "", "", false, existing.canRelay, encMeta, nil)
+						n.recordPeerMetaWithHiddenLocked(id, "", "", false, existing.canRelay, existing.hidden, encMeta, nil)
 					}
 				}
 			}
@@ -1957,7 +2097,11 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 				if id == "" || id == n.cfg.NodeID || id == upd.FromNode || encMeta == "" {
 					continue
 				}
-				n.recordPeerMetaLocked(id, "", "", false, true, encMeta, nil)
+				hidden := false
+				if existing, ok := n.peers[id]; ok {
+					hidden = existing.hidden
+				}
+				n.recordPeerMetaWithHiddenLocked(id, "", "", false, true, hidden, encMeta, nil)
 			}
 			n.mu.Unlock()
 			if n.hasE2E() && n.pfs != nil && !n.pfs.hasActiveSession(upd.FromNode) {
@@ -1993,13 +2137,18 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 		if !n.cfg.CanRelay || pkt.TTL <= 0 {
 			return
 		}
+		if !n.markRelayPacketSeen(pkt.PacketID) {
+			return
+		}
 		for _, visited := range pkt.Via {
 			if visited == n.cfg.NodeID {
 				return // loop detected; drop cleanly
 			}
 		}
 		pkt.TTL--
-		pkt.Via = append(pkt.Via, n.cfg.NodeID)
+		if !n.cfg.HideRelay {
+			pkt.Via = append(pkt.Via, n.cfg.NodeID)
+		}
 		select {
 		case n.relayCh <- pkt:
 		default:

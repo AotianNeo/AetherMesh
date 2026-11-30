@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-// DialFunc opens a remote TCP stream (routed through the WinAssist P2P/Mesh tunnel)
+// DialFunc opens a remote TCP stream (routed through the AetherMesh P2P/Mesh tunnel)
 // and returns a standard net.Conn-compatible io.ReadWriteCloser.
 type DialFunc func(ctx context.Context, addr string) (io.ReadWriteCloser, error)
 

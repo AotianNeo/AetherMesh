@@ -8,10 +8,10 @@ import (
 	"net"
 
 	"github.com/pion/turn/v5"
-	wsignal "winassist/internal/signal"
+	wsignal "aethermesh/internal/signal"
 )
 
-// Config configures the all-in-one WinAssist private relay (WebSocket signaling + UDP/TCP TURN).
+// Config configures the all-in-one AetherMesh private relay (WebSocket signaling + UDP/TCP TURN).
 type Config struct {
 	PublicIP     string
 	TurnPort     int
@@ -39,7 +39,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.TurnPort = 3478
 	}
 	if cfg.Realm == "" {
-		cfg.Realm = "winassist"
+		cfg.Realm = "aethermesh"
 	}
 	if cfg.MinPort == 0 {
 		cfg.MinPort = 49152

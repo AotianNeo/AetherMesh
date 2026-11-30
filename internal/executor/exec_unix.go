@@ -11,7 +11,7 @@ import (
 	"strings"
 	"syscall"
 
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 // IsAdmin checks whether the current Unix process is running as root.

@@ -79,7 +79,7 @@ func TestMDNSBeaconFormatAndZeroFingerprint(t *testing.T) {
 	if len(pkt1) < 12 || binary.BigEndian.Uint16(pkt1[2:4]) != 0x8400 {
 		t.Fatalf("expected standard mDNS response header 0x8400")
 	}
-	for _, forbidden := range []string{"AMLD", "sender_id", "aethermesh", "winassist"} {
+	for _, forbidden := range []string{"AMLD", "sender_id", "aethermesh"} {
 		if bytes.Contains(bytes.ToLower(pkt1), []byte(forbidden)) {
 			t.Fatalf("mDNS beacon leaked forbidden string %q", forbidden)
 		}

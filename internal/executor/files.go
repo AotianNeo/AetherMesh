@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 const (

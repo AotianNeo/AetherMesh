@@ -9,7 +9,7 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 type shellSession struct {
@@ -86,7 +86,7 @@ func (m *SessionManager) Exec(ctx context.Context, eng *Engine, req protocol.Ses
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	marker := "__WINASSIST_CWD_" + uuid.NewString()[:8] + "__"
+	marker := "__AETHERMESH_CWD_" + uuid.NewString()[:8] + "__"
 	var wrapped string
 	if runtime.GOOS == "windows" {
 		if s.shell == "cmd" {

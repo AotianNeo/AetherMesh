@@ -12,13 +12,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"winassist/internal/config"
-	"winassist/internal/executor"
-	"winassist/internal/mesh"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
-	"winassist/internal/signal"
-	"winassist/internal/tunnel"
+	"aethermesh/internal/config"
+	"aethermesh/internal/executor"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/signal"
+	"aethermesh/internal/tunnel"
 )
 
 // Status represents the live state of the remote host agent (reported to CLI or tray).

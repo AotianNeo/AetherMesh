@@ -31,6 +31,11 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 
 // DialVisionTCP returns ErrVisionTCPNotSupported on non-Linux platforms.
 func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
+	return DialVisionTCPWithKey(ctx, addr, localRouteID, nil)
+}
+
+// DialVisionTCPWithKey returns ErrVisionTCPNotSupported on non-Linux platforms.
+func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, _ []byte) (FrameConn, string, error) {
 	_ = net.IPv4zero
 	return nil, "", ErrVisionTCPNotSupported
 }
