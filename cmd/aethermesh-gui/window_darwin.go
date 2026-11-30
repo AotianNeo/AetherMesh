@@ -18,6 +18,7 @@ package main
 @end
 
 static AetherBreakoutDockView *gDockBreakoutView = nil;
+static BOOL gShouldPlayInitialBreakout = NO;
 
 @implementation AetherBreakoutDockView
 - (BOOL)isOpaque {
@@ -307,7 +308,7 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
 }
 @end
 
-@interface AetherAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler>
+@interface AetherAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate>
 @property (strong) NSWindow *window;
 @property (assign) WKWebView *webView;
 - (void)replayDockFromMenu:(id)sender;
@@ -318,6 +319,12 @@ static void applyFreeformIconAndBreakJail(NSApplication *app);
 @implementation AetherAppDelegate
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     applyFreeformIconAndBreakJail(NSApp);
+}
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    if (gShouldPlayInitialBreakout) {
+        gShouldPlayInitialBreakout = NO;
+        [webView evaluateJavaScript:@"window.playBrandBreakout && window.playBrandBreakout();" completionHandler:nil];
+    }
 }
 - (void)replayDockFromMenu:(id)sender {
     if (gDockBreakoutView) {
@@ -388,7 +395,40 @@ static void applyFreeformIconAndBreakJail(NSApplication *app) {
         return;
     }
 
-    // 1. Live Dock Jail Break + Launch Breakout Animation
+    // 1. Detect whether Icon Jail is present (first launch or post-update)
+    BOOL needsBreakout = NO;
+    NSOperatingSystemVersion ver = [[NSProcessInfo processInfo] operatingSystemVersion];
+    NSString *bundlePath = [bundle bundlePath];
+    if (ver.majorVersion >= 26 && [bundlePath hasSuffix:@".app"]) {
+        NSString *customIconFork = [bundlePath stringByAppendingPathComponent:@"Icon\r"];
+        BOOL shouldApply = ![fm fileExistsAtPath:customIconFork];
+        if (!shouldApply) {
+            NSDictionary *forkAttr = [fm attributesOfItemAtPath:customIconFork error:nil];
+            NSDictionary *srcAttr = [fm attributesOfItemAtPath:iconPath error:nil];
+            NSDate *forkDate = forkAttr[NSFileModificationDate];
+            NSDate *srcDate = srcAttr[NSFileModificationDate];
+            if (forkDate && srcDate && [srcDate compare:forkDate] == NSOrderedDescending) {
+                shouldApply = YES;
+            }
+        }
+        if (shouldApply) {
+            needsBreakout = YES;
+            [[NSWorkspace sharedWorkspace] setIcon:freeformImg forFile:bundlePath options:0];
+        }
+    } else {
+        NSDictionary *srcAttr = [fm attributesOfItemAtPath:iconPath error:nil];
+        NSDate *srcDate = srcAttr[NSFileModificationDate];
+        NSString *stamp = srcDate ? [NSString stringWithFormat:@"%.0f", [srcDate timeIntervalSince1970]] : @"1";
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        NSString *prev = [defaults stringForKey:@"AetherMeshBreakoutStamp"];
+        if (!prev || ![prev isEqualToString:stamp]) {
+            needsBreakout = YES;
+            [defaults setObject:stamp forKey:@"AetherMeshBreakoutStamp"];
+            [defaults synchronize];
+        }
+    }
+
+    // 2. Attach Dock tile view; animate ONLY when Icon Jail was detected
     NSDockTile *tile = [app dockTile];
     NSSize tileSize = [tile size];
     if (tileSize.width <= 0 || tileSize.height <= 0) {
@@ -397,35 +437,30 @@ static void applyFreeformIconAndBreakJail(NSApplication *app) {
     AetherBreakoutDockView *dockView = [[AetherBreakoutDockView alloc] initWithFrame:NSMakeRect(0, 0, tileSize.width, tileSize.height)];
     dockView.freeformImg = freeformImg;
     dockView.ownerTile = tile;
-    dockView.progress = 0.0;
     gDockBreakoutView = dockView;
     [tile setContentView:dockView];
-    [dockView setNeedsDisplay:YES];
-    [tile display];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [dockView startBreakoutAnimation];
-    });
 
-    // 2. Finder & Static Dock Jail Break on macOS 26+ (Tahoe and newer)
-    NSOperatingSystemVersion ver = [[NSProcessInfo processInfo] operatingSystemVersion];
-    if (ver.majorVersion >= 26) {
-        NSString *bundlePath = [bundle bundlePath];
-        if ([bundlePath hasSuffix:@".app"]) {
-            NSString *customIconFork = [bundlePath stringByAppendingPathComponent:@"Icon\r"];
-            BOOL shouldApply = ![fm fileExistsAtPath:customIconFork];
-            if (!shouldApply) {
-                NSDictionary *forkAttr = [fm attributesOfItemAtPath:customIconFork error:nil];
-                NSDictionary *srcAttr = [fm attributesOfItemAtPath:iconPath error:nil];
-                NSDate *forkDate = forkAttr[NSFileModificationDate];
-                NSDate *srcDate = srcAttr[NSFileModificationDate];
-                if (forkDate && srcDate && [srcDate compare:forkDate] == NSOrderedDescending) {
-                    shouldApply = YES;
+    if (needsBreakout) {
+        gShouldPlayInitialBreakout = YES;
+        dockView.progress = 0.0;
+        [dockView setNeedsDisplay:YES];
+        [tile display];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [dockView startBreakoutAnimation];
+            id del = [app delegate];
+            if ([del respondsToSelector:@selector(webView)]) {
+                WKWebView *wv = [del performSelector:@selector(webView)];
+                if (wv && gShouldPlayInitialBreakout) {
+                    gShouldPlayInitialBreakout = NO;
+                    [wv evaluateJavaScript:@"window.playBrandBreakout && window.playBrandBreakout();" completionHandler:nil];
                 }
             }
-            if (shouldApply) {
-                [[NSWorkspace sharedWorkspace] setIcon:freeformImg forFile:bundlePath options:0];
-            }
-        }
+        });
+    } else {
+        gShouldPlayInitialBreakout = NO;
+        dockView.progress = 1.0;
+        [dockView setNeedsDisplay:YES];
+        [tile display];
     }
 }
 
@@ -464,6 +499,7 @@ static void launchWKWebView(const char *cTitle, const char *cURL) {
         WKWebView *webview = [[WKWebView alloc] initWithFrame:[[window contentView] bounds] configuration:cfg];
         [webview setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
         [webview setValue:@NO forKey:@"drawsBackground"];
+        [webview setNavigationDelegate:delegate];
         delegate.webView = webview;
 
         NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:cURL]];
