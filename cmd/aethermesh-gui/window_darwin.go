@@ -309,7 +309,7 @@ static AetherBreakoutDockView *gDockBreakoutView = nil;
 
 @interface AetherAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler>
 @property (strong) NSWindow *window;
-@property (weak) WKWebView *webView;
+@property (assign) WKWebView *webView;
 - (void)replayDockFromMenu:(id)sender;
 @end
 
