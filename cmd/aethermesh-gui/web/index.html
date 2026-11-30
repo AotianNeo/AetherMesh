@@ -903,12 +903,17 @@ function copySudoVisionTCP() {
 
 async function installDaemonService() {
   const btn = document.getElementById('installDaemonBtn');
-  if (btn) { btn.disabled = true; btn.textContent = '等待系统授权...'; }
+  const sbtn = document.getElementById('installDaemonSettingsBtn');
+  const setBtns = (disabled, text) => {
+    if (btn) { btn.disabled = disabled; if (text) btn.textContent = text; }
+    if (sbtn) { sbtn.disabled = disabled; if (text) sbtn.textContent = text; }
+  };
+  setBtns(true, '等待系统授权...');
   try {
     const r = await api('/api/service/install', {});
     if (r && r.error) {
       toast('授权失败：' + r.error);
-      if (btn) { btn.disabled = false; btn.textContent = '一次授权后台服务'; }
+      setBtns(false, (state.service && state.service.installed) ? '重装并重启后台服务' : '一次授权后台服务');
       return;
     }
     toast('请在系统弹窗完成 Touch ID / 密码授权...');
@@ -916,11 +921,12 @@ async function installDaemonService() {
     const poll = setInterval(async () => {
       if (Date.now() - waitStart > 45000) {
         clearInterval(poll);
-        if (btn) { btn.disabled = false; btn.textContent = '一次授权后台服务'; }
+        setBtns(false, (state.service && state.service.installed) ? '重装并重启后台服务' : '一次授权后台服务');
         return;
       }
+      if (Date.now() - waitStart < 1500) return;
       try {
-        const res = await fetch('/', { cache: 'no-store' });
+        const res = await fetch('/api/state', { cache: 'no-store' });
         if (res.ok) {
           clearInterval(poll);
           location.reload();
@@ -929,7 +935,7 @@ async function installDaemonService() {
     }, 800);
   } catch (e) {
     toast('请求失败');
-    if (btn) { btn.disabled = false; btn.textContent = '一次授权后台服务'; }
+    setBtns(false, (state.service && state.service.installed) ? '重装并重启后台服务' : '一次授权后台服务');
   }
 }
 
@@ -1186,7 +1192,11 @@ function render() {
   }
   const instSettingsBtn = document.getElementById('installDaemonSettingsBtn');
   if (instSettingsBtn) {
-    instSettingsBtn.style.display = (state.service && state.service.supported && !state.visiontcp_supported) ? 'inline-flex' : 'none';
+    const supported = !!(state.service && state.service.supported);
+    instSettingsBtn.style.display = supported ? 'inline-flex' : 'none';
+    if (!instSettingsBtn.disabled) {
+      instSettingsBtn.textContent = (state.service && state.service.installed) ? '重装并重启后台服务' : '一次授权后台服务';
+    }
   }
   const uninstBtn = document.getElementById('uninstallDaemonBtn');
   if (uninstBtn) {
