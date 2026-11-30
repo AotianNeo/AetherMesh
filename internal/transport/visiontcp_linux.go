@@ -195,11 +195,12 @@ func (l *linuxRawSocketIO) Close() error {
 		l.removeRSTSuppression()
 		_ = syscall.Close(l.fd)
 		l.mu.Lock()
-		for _, s := range l.sessions {
-			_ = s.Close()
-		}
+		sessions := l.sessions
 		l.sessions = nil
 		l.mu.Unlock()
+		for _, s := range sessions {
+			_ = s.Close()
+		}
 	})
 	return nil
 }
@@ -245,6 +246,11 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 
 // DialVisionTCP opens an outbound VisionTCP connection on Linux and exchanges RouteIDs.
 func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
+	return DialVisionTCPWithKey(ctx, addr, localRouteID, nil)
+}
+
+// DialVisionTCPWithKey opens an outbound VisionTCP connection on Linux with optional stealth LinkKey.
+func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKey []byte) (FrameConn, string, error) {
 	if !VisionTCPSupported() {
 		return nil, "", ErrVisionTCPNotSupported
 	}
@@ -276,9 +282,15 @@ func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, s
 		_ = raw.Close()
 		return nil, "", err
 	}
-	remoteID, err := exchangeRouteID(sess, localRouteID)
+	var remoteID string
+	if len(linkKey) > 0 {
+		remoteID, err = exchangeRouteIDStealth(ctx, sess, localRouteID, linkKey, false, nil)
+	} else {
+		remoteID, err = exchangeRouteID(ctx, sess, localRouteID)
+	}
 	if err != nil {
 		_ = sess.Close()
+		_ = raw.Close()
 		return nil, "", err
 	}
 	return sess, remoteID, nil

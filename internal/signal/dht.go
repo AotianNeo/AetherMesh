@@ -83,7 +83,7 @@ func dhtCachePath() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".winassist", "dht-cache.json")
+	return filepath.Join(home, ".aethermesh", "dht-cache.json")
 }
 
 func loadDHTCache() []string {

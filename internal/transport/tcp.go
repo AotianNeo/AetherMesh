@@ -56,7 +56,12 @@ func DialTCP(ctx context.Context, addr string, opts DialOptions) (FrameConn, str
 		return nil, "", err
 	}
 	fc := wrapTCPConn(raw)
-	remoteID, err := exchangeRouteID(fc, opts.LocalRouteID)
+	var remoteID string
+	if len(opts.LinkKey) > 0 {
+		remoteID, err = exchangeRouteIDStealth(ctx, fc, opts.LocalRouteID, opts.LinkKey, false, nil)
+	} else {
+		remoteID, err = exchangeRouteID(ctx, fc, opts.LocalRouteID)
+	}
 	if err != nil {
 		_ = fc.Close()
 		return nil, "", err

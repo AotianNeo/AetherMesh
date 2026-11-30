@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
-	"winassist/internal/config"
-	"winassist/internal/mesh"
-	"winassist/internal/protocol"
+	"aethermesh/internal/config"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/protocol"
 )
 
 const (
@@ -171,7 +171,7 @@ func RunUpgradeWatchdog(targetExe, backupExe string, oldPID int, healthFile stri
 	if oldPID > 0 {
 		waitForProcessExit(oldPID, 8*time.Second)
 	}
-	// Ensure no other stale winassist.exe holds a lock on targetExe.
+	// Ensure no other stale aethermesh.exe holds a lock on targetExe.
 	terminateOtherInstances()
 	time.Sleep(400 * time.Millisecond)
 

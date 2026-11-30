@@ -9,9 +9,9 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
-	"winassist/internal/daemon"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
+	"aethermesh/internal/daemon"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
 )
 
 // Options configures how the MCP server reaches the remote Windows host.
@@ -30,7 +30,7 @@ func NewServer(opts Options) (*server.MCPServer, func()) {
 	bridge := &tunnelBridge{opts: opts}
 
 	s := server.NewMCPServer(
-		"winassist",
+		"aethermesh",
 		"1.0.0",
 		server.WithToolCapabilities(false),
 	)

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"winassist/internal/mesh"
-	"winassist/internal/protocol"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/protocol"
 )
 
 type desktopViewer struct {

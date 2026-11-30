@@ -543,6 +543,18 @@
                 <span>静默局域网发现（在严格企业内网关闭 mDNS 局域网广播，仅走公网加密引导）</span>
               </label>
             </div>
+            <div class="field field-full">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:500;">
+                <input id="cfgHideRelay" type="checkbox" style="width:15px;height:15px;" />
+                <span>隐藏中继身份（隐身模式 — 零入站监听端口，不向对端列表暴露身份与地址）</span>
+              </label>
+            </div>
+            <div class="field field-full">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:500;">
+                <input id="cfgStealthLink" type="checkbox" style="width:15px;height:15px;" />
+                <span>隐身加密握手（抗主动探测 — 启用零明文 HMAC+SHA256 传输认证）</span>
+              </label>
+            </div>
             <div class="field">
               <label>TURN 兜底服务器 (可选)</label>
               <input id="cfgTurn" class="input input-mono" />
@@ -679,7 +691,10 @@ async function saveAndReconnect() {
     turn_pass: document.getElementById('cfgTurnPass').value.trim(),
     agent_listen: document.getElementById('cfgAgentListen').value.trim() || '127.0.0.1:10808',
     agent_exit: state.agent_exit || (state.config && state.config.agent_exit) || '',
-    disable_lan: !!document.getElementById('cfgDisableLAN').checked
+    disable_lan: !!document.getElementById('cfgDisableLAN').checked,
+    hide_relay: !!document.getElementById('cfgHideRelay').checked,
+    stealth_link: !!document.getElementById('cfgStealthLink').checked,
+    guard_peers: (state.config && Array.isArray(state.config.guard_peers)) ? state.config.guard_peers : undefined
   };
   const r = await api('/api/connect', cfg);
   if (r.error) return toast('连接失败：' + r.error);
@@ -1430,6 +1445,8 @@ function render() {
     }
     document.getElementById('cfgAgentListen').value = state.config.agent_listen || '127.0.0.1:10808';
     document.getElementById('cfgDisableLAN').checked = !!state.config.disable_lan;
+    document.getElementById('cfgHideRelay').checked = !!state.config.hide_relay;
+    document.getElementById('cfgStealthLink').checked = !!state.config.stealth_link;
   }
 }
 

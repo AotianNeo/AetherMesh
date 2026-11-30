@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 // PTYHandle abstracts a platform pseudo-terminal (Windows ConPTY or Unix PTY).

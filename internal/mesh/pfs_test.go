@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/config"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
-	"winassist/internal/signal"
+	"aethermesh/internal/config"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/signal"
 )
 
 func TestIdentityKeypairTrustParsingAndECDH(t *testing.T) {

@@ -16,8 +16,8 @@ import (
 
 // DeriveKey derives a 32-byte AES-256 key from room and token using HKDF-SHA256.
 func DeriveKey(room, token string) ([]byte, error) {
-	salt := sha256.Sum256([]byte("winassist/salt/v1/" + room))
-	reader := hkdf.New(sha256.New, []byte(token), salt[:], []byte("winassist/signal-aead/v1"))
+	salt := sha256.Sum256([]byte("aethermesh/salt/v1/" + room))
+	reader := hkdf.New(sha256.New, []byte(token), salt[:], []byte("aethermesh/signal-aead/v1"))
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(reader, key); err != nil {
 		return nil, fmt.Errorf("hkdf derive key: %w", err)
@@ -28,7 +28,7 @@ func DeriveKey(room, token string) ([]byte, error) {
 // TopicHash derives an opaque signaling topic name from room and token so
 // public brokers never see the plaintext room id.
 func TopicHash(room, token string) string {
-	h := sha256.Sum256([]byte("winassist/topic/v1/" + room + ":" + token))
+	h := sha256.Sum256([]byte("aethermesh/topic/v1/" + room + ":" + token))
 	return hex.EncodeToString(h[:16])
 }
 

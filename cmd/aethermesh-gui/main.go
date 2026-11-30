@@ -22,14 +22,14 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"winassist/internal/config"
-	"winassist/internal/executor"
-	"winassist/internal/mesh"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
-	"winassist/internal/agent"
-	"winassist/internal/transport"
-	"winassist/internal/tun"
+	"aethermesh/internal/agent"
+	"aethermesh/internal/config"
+	"aethermesh/internal/executor"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/transport"
+	"aethermesh/internal/tun"
 )
 
 //go:embed web/*
@@ -38,16 +38,19 @@ var webFS embed.FS
 const guiContentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 type guiConfig struct {
-	UserKey     string `json:"user_key"`
-	NodeName    string `json:"node_name"`
-	TrustRaw    string `json:"trust_raw"`
-	SignalURLs  string `json:"signal_urls"`
-	TURNServer  string `json:"turn_server"`
-	TURNUser    string `json:"turn_user"`
-	TURNPass    string `json:"turn_pass"`
-	AgentListen string `json:"agent_listen"`
-	AgentExit   string `json:"agent_exit"`
-	DisableLAN  bool   `json:"disable_lan,omitempty"`
+	UserKey     string   `json:"user_key"`
+	NodeName    string   `json:"node_name"`
+	TrustRaw    string   `json:"trust_raw"`
+	SignalURLs  string   `json:"signal_urls"`
+	TURNServer  string   `json:"turn_server"`
+	TURNUser    string   `json:"turn_user"`
+	TURNPass    string   `json:"turn_pass"`
+	AgentListen string   `json:"agent_listen"`
+	AgentExit   string   `json:"agent_exit"`
+	DisableLAN  bool     `json:"disable_lan,omitempty"`
+	HideRelay   bool     `json:"hide_relay"`
+	StealthLink bool     `json:"stealth_link"`
+	GuardPeers  []string `json:"guard_peers,omitempty"`
 }
 
 var guiConfigPathOverride string
@@ -60,7 +63,7 @@ func guiConfigPath() string {
 	if err != nil {
 		return "aethermesh-gui.json"
 	}
-	return filepath.Join(home, ".winassist", "gui-config.json")
+	return filepath.Join(home, ".aethermesh", "gui-config.json")
 }
 
 func loadGUIConfig() guiConfig {
@@ -80,13 +83,13 @@ func loadGUIConfig() guiConfig {
 	if v := os.Getenv("AETHER_KEY"); v != "" && cfg.UserKey == "" {
 		cfg.UserKey = v
 	}
-	if v := os.Getenv("WINASSIST_SIGNALS"); v != "" && cfg.SignalURLs == "" {
+	if v := os.Getenv("AETHERMESH_SIGNALS"); v != "" && cfg.SignalURLs == "" {
 		cfg.SignalURLs = v
 	}
-	if v := os.Getenv("WINASSIST_TURN"); v != "" && cfg.TURNServer == "" {
+	if v := os.Getenv("AETHERMESH_TURN"); v != "" && cfg.TURNServer == "" {
 		cfg.TURNServer = v
-		cfg.TURNUser = os.Getenv("WINASSIST_TURN_USER")
-		cfg.TURNPass = os.Getenv("WINASSIST_TURN_PASS")
+		cfg.TURNUser = os.Getenv("AETHERMESH_TURN_USER")
+		cfg.TURNPass = os.Getenv("AETHERMESH_TURN_PASS")
 	}
 	if !cfg.DisableLAN {
 		cfg.SignalURLs = strings.Join(config.EnsureLANSignal(config.ParseSignalList(cfg.SignalURLs)), ",")
@@ -105,19 +108,22 @@ func saveGUIConfig(cfg guiConfig) {
 const secretMask = "***"
 
 type redactedGUIConfig struct {
-	UserKey     string `json:"user_key"`
-	HasUserKey  bool   `json:"has_user_key"`
-	NodeName    string `json:"node_name"`
-	TrustRaw    string `json:"trust_raw"`
-	HasTrustRaw bool   `json:"has_trust_raw"`
-	SignalURLs  string `json:"signal_urls"`
-	TURNServer  string `json:"turn_server"`
-	TURNUser    string `json:"turn_user"`
-	TURNPass    string `json:"turn_pass"`
-	HasTURNPass bool   `json:"has_turn_pass"`
-	AgentListen string `json:"agent_listen"`
-	AgentExit   string `json:"agent_exit"`
-	DisableLAN  bool   `json:"disable_lan,omitempty"`
+	UserKey     string   `json:"user_key"`
+	HasUserKey  bool     `json:"has_user_key"`
+	NodeName    string   `json:"node_name"`
+	TrustRaw    string   `json:"trust_raw"`
+	HasTrustRaw bool     `json:"has_trust_raw"`
+	SignalURLs  string   `json:"signal_urls"`
+	TURNServer  string   `json:"turn_server"`
+	TURNUser    string   `json:"turn_user"`
+	TURNPass    string   `json:"turn_pass"`
+	HasTURNPass bool     `json:"has_turn_pass"`
+	AgentListen string   `json:"agent_listen"`
+	AgentExit   string   `json:"agent_exit"`
+	DisableLAN  bool     `json:"disable_lan,omitempty"`
+	HideRelay   bool     `json:"hide_relay"`
+	StealthLink bool     `json:"stealth_link"`
+	GuardPeers  []string `json:"guard_peers,omitempty"`
 }
 
 func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
@@ -129,6 +135,9 @@ func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
 		AgentListen: cfg.AgentListen,
 		AgentExit:   cfg.AgentExit,
 		DisableLAN:  cfg.DisableLAN,
+		HideRelay:   cfg.HideRelay,
+		StealthLink: cfg.StealthLink,
+		GuardPeers:  append([]string(nil), cfg.GuardPeers...),
 	}
 	if cfg.UserKey != "" {
 		out.UserKey = secretMask
@@ -243,14 +252,17 @@ func (s *appState) connectMesh(cfg guiConfig) error {
 	trusted := parseTrustRaw(cfg.TrustRaw)
 	ctx, cancel := context.WithCancel(context.Background())
 	node := mesh.NewNode(mesh.Config{
-		NodeID:      strings.TrimSpace(cfg.NodeName),
-		UserKey:     key,
-		TrustedKeys: trusted,
-		PrivateOnly: true,
-		Room:        config.DefaultGlobalMeshRoom,
-		Token:       config.DefaultGlobalMeshToken,
+		NodeID:           strings.TrimSpace(cfg.NodeName),
+		UserKey:          key,
+		TrustedKeys:      trusted,
+		PrivateOnly:      true,
+		Room:             config.DefaultGlobalMeshRoom,
+		Token:            config.DefaultGlobalMeshToken,
 		SignalURLs:       urls,
 		CanRelay:         true,
+		HideRelay:        cfg.HideRelay,
+		StealthLink:      cfg.StealthLink,
+		GuardPeers:       append([]string(nil), cfg.GuardPeers...),
 		TransportMode:    "auto",
 		DirectListenAddr: ":0",
 	}, p2p.ICEOptions{
@@ -739,23 +751,23 @@ func (s *appState) routes() http.Handler {
 		s.mu.Lock()
 		node := s.node
 		resp := map[string]any{
-			"connected":    node != nil,
-			"status":       s.statusText,
-			"node_id":      s.nodeID,
-			"route_id":     s.routeID,
-			"virtual_ip":   s.virtualIP,
-			"tun_active":   s.meshTUN != nil,
-			"tun_iface":    s.tunIface,
-			"agent_active":      s.agentActive,
-			"agent_listen":      s.agentListen,
-			"agent_exit":        s.agentExit,
+			"connected":           node != nil,
+			"status":              s.statusText,
+			"node_id":             s.nodeID,
+			"route_id":            s.routeID,
+			"virtual_ip":          s.virtualIP,
+			"tun_active":          s.meshTUN != nil,
+			"tun_iface":           s.tunIface,
+			"agent_active":        s.agentActive,
+			"agent_listen":        s.agentListen,
+			"agent_exit":          s.agentExit,
 			"visiontcp_supported": transport.VisionTCPSupported(),
 			"visiontcp_hint":      transport.VisionTCPPrivilegeHint(),
-			"service":            getServiceStatus(),
-			"backend_build_hash": s.buildHash,
-			"config":             redactGUIConfig(s.cfg),
-			"peers":        []mesh.PeerInfo{},
-			"chats":        []protocol.ChatMessage{},
+			"service":             getServiceStatus(),
+			"backend_build_hash":  s.buildHash,
+			"config":              redactGUIConfig(s.cfg),
+			"peers":               []mesh.PeerInfo{},
+			"chats":               []protocol.ChatMessage{},
 		}
 		s.mu.Unlock()
 		if node != nil {

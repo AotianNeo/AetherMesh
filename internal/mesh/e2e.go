@@ -17,7 +17,7 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/argon2"
-	"winassist/internal/config"
+	"aethermesh/internal/config"
 )
 
 const (
@@ -124,13 +124,14 @@ func buildTrustedKeyEntries(userKey string, e2eKey []byte, selfID *DeviceIdentit
 }
 
 type leaseSetMeta struct {
-	RealNodeID  string   `json:"real_node_id"`
-	OS          string   `json:"os,omitempty"`
-	Arch        string   `json:"arch,omitempty"`
-	IsAdmin     bool     `json:"is_admin,omitempty"`
-	IdentityPub string   `json:"id_pub,omitempty"`
-	IdentitySig string   `json:"id_sig,omitempty"`
-	DirectAddrs []string `json:"direct_addrs,omitempty"`
+	RealNodeID    string   `json:"real_node_id"`
+	OS            string   `json:"os,omitempty"`
+	Arch          string   `json:"arch,omitempty"`
+	IsAdmin       bool     `json:"is_admin,omitempty"`
+	Hidden        bool     `json:"hidden,omitempty"`
+	IdentityPub   string   `json:"id_pub,omitempty"`
+	IdentitySig   string   `json:"id_sig,omitempty"`
+	DirectAddrs   []string `json:"direct_addrs,omitempty"`
 	VisionTCPPort int      `json:"visiontcp_port,omitempty"`
 }
 

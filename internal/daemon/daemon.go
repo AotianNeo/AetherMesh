@@ -16,9 +16,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-	"winassist/internal/config"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
+	"aethermesh/internal/config"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
 )
 
 // DefaultSocketPath returns the local Unix domain socket used by Mac CLI / Agents.
@@ -38,7 +38,7 @@ type LocalRPCResponse struct {
 	Error  string          `json:"error,omitempty"`
 }
 
-// ptyWSMessage is exchanged between local `winassist shell` and the local daemon over /pty.
+// ptyWSMessage is exchanged between local `aethermesh shell` and the local daemon over /pty.
 type ptyWSMessage struct {
 	Type     string `json:"type"` // open | opened | input | output | resize | exit | error
 	Shell    string `json:"shell,omitempty"`

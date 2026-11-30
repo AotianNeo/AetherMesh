@@ -23,19 +23,19 @@ import (
 	"time"
 
 	"golang.org/x/term"
-	"winassist/internal/config"
-	"winassist/internal/daemon"
-	"winassist/internal/executor"
-	"winassist/internal/host"
-	"winassist/internal/mcpserver"
-	"winassist/internal/mesh"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
-	"winassist/internal/agent"
-	"winassist/internal/relay"
-	wsignal "winassist/internal/signal"
-	"winassist/internal/tun"
-	"winassist/internal/winplatform"
+	"aethermesh/internal/agent"
+	"aethermesh/internal/config"
+	"aethermesh/internal/daemon"
+	"aethermesh/internal/executor"
+	"aethermesh/internal/host"
+	"aethermesh/internal/mcpserver"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/relay"
+	wsignal "aethermesh/internal/signal"
+	"aethermesh/internal/tun"
+	"aethermesh/internal/winplatform"
 )
 
 func main() {
@@ -135,28 +135,28 @@ func printUsage() {
         以系统托盘模式运行（单文件无黑框）
 
   Mac 控制端 / AI Agent 接入:
-    winassist connect --code <PAIR_CODE> [--signal <URL>] [--socket <PATH>]
+    aethermesh connect --code <PAIR_CODE> [--signal <URL>] [--socket <PATH>]
         通过内网打洞建立持久 P2P 隧道，并在本地开启低延迟 Unix Socket 守护进程
-    winassist exec [--json] [--shell powershell|pwsh|cmd] [--cwd <DIR>] [--timeout 30] [--code <PAIR_CODE>] <COMMAND>
+    aethermesh exec [--json] [--shell powershell|pwsh|cmd] [--cwd <DIR>] [--timeout 30] [--code <PAIR_CODE>] <COMMAND>
         在远程 Windows 上执行命令（优先复用本地 connect 守护进程，也可直接传 --code）
-    winassist sysinfo [--json] [--code <PAIR_CODE>]
+    aethermesh sysinfo [--json] [--code <PAIR_CODE>]
         查询远端系统信息、管理员权限状态（is_admin）与 P2P 打洞链路详情
-    winassist upload [--code <PAIR_CODE>] <LOCAL_FILE> <REMOTE_PATH>
+    aethermesh upload [--code <PAIR_CODE>] <LOCAL_FILE> <REMOTE_PATH>
         上传本地文件到 Windows
-    winassist download [--code <PAIR_CODE>] <REMOTE_PATH> <LOCAL_FILE>
+    aethermesh download [--code <PAIR_CODE>] <REMOTE_PATH> <LOCAL_FILE>
         从 Windows 下载文件到 Mac
-    winassist ls [--json] [--code <PAIR_CODE>] [REMOTE_DIR]
+    aethermesh ls [--json] [--code <PAIR_CODE>] [REMOTE_DIR]
         列举 Windows 远端目录
-    winassist shell [--shell pwsh|powershell|cmd] [--cwd <DIR>] [--code <PAIR_CODE>]
+    aethermesh shell [--shell pwsh|powershell|cmd] [--cwd <DIR>] [--code <PAIR_CODE>]
         进入真正的全双工交互式 PTY/ConPTY 远程终端（支持 agy TUI、Tab 补全、方向键、Ctrl+C 与窗口缩放）
-    winassist upgrade [--code <PAIR_CODE>] <LOCAL_WINASSIST_EXE>
-        从本机上传新版 winassist.exe 到远程 Windows 并触发多进程守护热更新（健康检查失败自动回退旧版）
-    winassist mcp [--code <PAIR_CODE>] [--signal <URL>] [--socket <PATH>] [--allow-write] [--allow-exec]
+    aethermesh upgrade [--code <PAIR_CODE>] <LOCAL_AETHERMESH_EXE>
+        从本机上传新版 aethermesh.exe 到远程 Windows 并触发多进程守护热更新（健康检查失败自动回退旧版）
+    aethermesh mcp [--code <PAIR_CODE>] [--signal <URL>] [--socket <PATH>] [--allow-write] [--allow-exec]
         作为标准 MCP Server (stdio) 启动（默认只读，写入/执行需显式启用），供 Antigravity / Claude Code / Codex 直接调用
 
-    winassist forward -L [localHost:]localPort:remoteHost:remotePort [-L ...] [--code <PAIR_CODE>]
+    aethermesh forward -L [localHost:]localPort:remoteHost:remotePort [-L ...] [--code <PAIR_CODE>]
         类似 ssh -L 的本地端口映射（例如将远程 Windows 3389 或内网服务映射到本机端口）
-    winassist agent [--listen 127.0.0.1:10808] [--auth <USER:PASS>] [--code <PAIR_CODE>]
+    aethermesh agent [--listen 127.0.0.1:10808] [--auth <USER:PASS>] [--code <PAIR_CODE>]
         类似 ssh -D 的 SOCKS5 + HTTP/CONNECT 双协议Agent服务器（默认仅限回环地址；非回环监听必须指定 --auth）
 
   Mesh 多跳中转网络（I2P 式全网共享盲中继 + 端到端单密钥零知识隔离）:
@@ -186,7 +186,7 @@ func printUsage() {
         为 dist 目录下的跨平台构建产物生成并签名 OTA Manifest
 
   自建私有信令 / TURN / Mesh Agent:
-    winassist relay --public-ip <SERVER_IP> --user <USER> --pass <PASS> [--mesh-code <CODE>]
+    aethermesh relay --public-ip <SERVER_IP> --user <USER> --pass <PASS> [--mesh-code <CODE>]
         在公网服务器上启动私有加密信令 + TURN 中继 + Mesh Agent
 `)
 }
@@ -200,9 +200,9 @@ func cmdHost(args []string) error {
 	meshNameFlag := fs.String("mesh-name", os.Getenv("AETHER_MESH_NAME"), "optional Mesh node ID")
 	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT and WebTorrent signaling channels")
 	sigURL := fs.String("signal", "", "override signaling URL")
-	turnURL := fs.String("turn", os.Getenv("WINASSIST_TURN"), "optional TURN server URL")
-	turnUser := fs.String("turn-user", os.Getenv("WINASSIST_TURN_USER"), "optional TURN username")
-	turnPass := fs.String("turn-pass", os.Getenv("WINASSIST_TURN_PASS"), "optional TURN password")
+	turnURL := fs.String("turn", os.Getenv("AETHERMESH_TURN"), "optional TURN server URL")
+	turnUser := fs.String("turn-user", os.Getenv("AETHERMESH_TURN_USER"), "optional TURN username")
+	turnPass := fs.String("turn-pass", os.Getenv("AETHERMESH_TURN_PASS"), "optional TURN password")
 	_ = fs.Parse(args)
 
 	cfg, err := config.LoadOrCreateHostConfig(*cfgPath)
@@ -237,7 +237,7 @@ func cmdHost(args []string) error {
 			cfg.SignalURLs = urls
 			cfg.SignalURL = urls[0]
 		}
-	} else if envSigs := os.Getenv("WINASSIST_SIGNALS"); envSigs != "" {
+	} else if envSigs := os.Getenv("AETHERMESH_SIGNALS"); envSigs != "" {
 		urls := config.ParseSignalList(envSigs)
 		if len(urls) > 0 {
 			cfg.SignalURLs = urls
@@ -255,16 +255,16 @@ func cmdHost(args []string) error {
 
 	pairStr := cfg.PairCode().String()
 	fmt.Println("================================================================")
-	fmt.Printf("  WinAssist Host 已启动 | 管理员权限: %v\n", executor.IsAdmin())
+	fmt.Printf("  AetherMesh Host 已启动 | 管理员权限: %v\n", executor.IsAdmin())
 	fmt.Printf("  配对码 (Pair Code): %s\n", pairStr)
 	fmt.Printf("  信令通道: %s\n", cfg.SignalURL)
 	fmt.Println("----------------------------------------------------------------")
 	if cfg.SignalURL == config.DefaultDHTSignal {
-		fmt.Printf("  Mac 常驻连接: winassist connect --code %s\n", pairStr)
-		fmt.Printf("  AI MCP 接入 : winassist mcp --code %s\n", pairStr)
+		fmt.Printf("  Mac 常驻连接: aethermesh connect --code %s\n", pairStr)
+		fmt.Printf("  AI MCP 接入 : aethermesh mcp --code %s\n", pairStr)
 	} else {
-		fmt.Printf("  Mac 常驻连接: winassist connect --code %s --signal %s\n", pairStr, cfg.SignalURL)
-		fmt.Printf("  AI MCP 接入 : winassist mcp --code %s --signal %s\n", pairStr, cfg.SignalURL)
+		fmt.Printf("  Mac 常驻连接: aethermesh connect --code %s --signal %s\n", pairStr, cfg.SignalURL)
+		fmt.Printf("  AI MCP 接入 : aethermesh mcp --code %s --signal %s\n", pairStr, cfg.SignalURL)
 	}
 	fmt.Println("================================================================")
 
@@ -285,7 +285,7 @@ func cmdTray(args []string) error {
 
 func cmdApplyUpgrade(args []string) error {
 	fs := flag.NewFlagSet("apply-upgrade", flag.ExitOnError)
-	target := fs.String("target", "", "target winassist.exe path")
+	target := fs.String("target", "", "target aethermesh.exe path")
 	backup := fs.String("backup", "", "backup exe path")
 	oldPID := fs.Int("old-pid", 0, "previous host PID")
 	healthFile := fs.String("health-file", "", "health probe path")
@@ -301,7 +301,7 @@ func cmdUpgrade(args []string) error {
 	_ = fs.Parse(args)
 
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: winassist upgrade <local_winassist.exe>")
+		return fmt.Errorf("usage: aethermesh upgrade <local_aethermesh.exe>")
 	}
 	localBin := fs.Arg(0)
 	raw, err := os.ReadFile(localBin)
@@ -323,7 +323,7 @@ func cmdUpgrade(args []string) error {
 	}
 	defer cli.Close()
 
-	stagedPath := `C:\ProgramData\WinAssist\updates\winassist.new.exe`
+	stagedPath := `C:\ProgramData\AetherMesh\updates\aethermesh.new.exe`
 	fmt.Printf("[1/3] Uploading %s (%d bytes, sha256=%s...) -> %s\n", localBin, len(raw), shaHex[:12], stagedPath)
 	var writeResp protocol.FileWriteResponse
 	if err := cli.Call(ctx, protocol.MethodFileWrite, protocol.FileWriteRequest{
@@ -368,10 +368,10 @@ func cmdInstall(args []string) error {
 
 	pairStr := cfg.PairCode().String()
 	fmt.Println("================================================================")
-	fmt.Println("  WinAssist 安装成功！已注册开机管理员自启计划任务并启动到托盘。")
+	fmt.Println("  AetherMesh 安装成功！已注册开机管理员自启计划任务并启动到托盘。")
 	fmt.Printf("  配置文件: %s\n", *cfgPath)
 	fmt.Printf("  配对码  : %s\n", pairStr)
-	fmt.Printf("  Mac 连接: winassist connect --code %s\n", pairStr)
+	fmt.Printf("  Mac 连接: aethermesh connect --code %s\n", pairStr)
 	fmt.Println("================================================================")
 	return nil
 }
@@ -384,7 +384,7 @@ func cmdUninstall(args []string) error {
 	if err := winplatform.Uninstall(*purge); err != nil {
 		return err
 	}
-	fmt.Println("WinAssist 已完成卸载。")
+	fmt.Println("AetherMesh 已完成卸载。")
 	return nil
 }
 
@@ -397,7 +397,7 @@ func parseDialOptions(codeStr, sigURL, turnURL, turnUser, turnPass string, timeo
 	if sigURL != "" {
 		urls = config.ParseSignalList(sigURL)
 	}
-	if envMulti := os.Getenv("WINASSIST_SIGNALS"); envMulti != "" && len(urls) == 0 {
+	if envMulti := os.Getenv("AETHERMESH_SIGNALS"); envMulti != "" && len(urls) == 0 {
 		urls = config.ParseSignalList(envMulti)
 	}
 	// Ensure multi-channel resilience: if 0 or 1 channel was specified (and not a local test loopback URL),
@@ -423,19 +423,19 @@ func parseDialOptions(codeStr, sigURL, turnURL, turnUser, turnPass string, timeo
 
 func openClient(ctx context.Context, codeStr, sigURL, sockPath, turnURL, turnUser, turnPass string) (*daemon.Client, error) {
 	if codeStr == "" {
-		codeStr = os.Getenv("WINASSIST_CODE")
+		codeStr = os.Getenv("AETHERMESH_CODE")
 	}
 	if sigURL == "" {
-		sigURL = os.Getenv("WINASSIST_SIGNAL")
+		sigURL = os.Getenv("AETHERMESH_SIGNAL")
 	}
 	if turnURL == "" {
-		turnURL = os.Getenv("WINASSIST_TURN")
+		turnURL = os.Getenv("AETHERMESH_TURN")
 	}
 	if turnUser == "" {
-		turnUser = os.Getenv("WINASSIST_TURN_USER")
+		turnUser = os.Getenv("AETHERMESH_TURN_USER")
 	}
 	if turnPass == "" {
-		turnPass = os.Getenv("WINASSIST_TURN_PASS")
+		turnPass = os.Getenv("AETHERMESH_TURN_PASS")
 	}
 	if codeStr != "" && sockPath == "" {
 		opts, err := parseDialOptions(codeStr, sigURL, turnURL, turnUser, turnPass, 30)
@@ -449,16 +449,16 @@ func openClient(ctx context.Context, codeStr, sigURL, sockPath, turnURL, turnUse
 
 func cmdConnect(args []string) error {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
-	codeFlag := fs.String("code", os.Getenv("WINASSIST_CODE"), "pair code from Windows host")
-	sigURL := fs.String("signal", os.Getenv("WINASSIST_SIGNAL"), "signaling URL")
+	codeFlag := fs.String("code", os.Getenv("AETHERMESH_CODE"), "pair code from Windows host")
+	sigURL := fs.String("signal", os.Getenv("AETHERMESH_SIGNAL"), "signaling URL")
 	sockPath := fs.String("socket", daemon.DefaultSocketPath(), "local Unix socket path")
-	turnURL := fs.String("turn", os.Getenv("WINASSIST_TURN"), "optional TURN server URL")
-	turnUser := fs.String("turn-user", os.Getenv("WINASSIST_TURN_USER"), "optional TURN username")
-	turnPass := fs.String("turn-pass", os.Getenv("WINASSIST_TURN_PASS"), "optional TURN password")
+	turnURL := fs.String("turn", os.Getenv("AETHERMESH_TURN"), "optional TURN server URL")
+	turnUser := fs.String("turn-user", os.Getenv("AETHERMESH_TURN_USER"), "optional TURN username")
+	turnPass := fs.String("turn-pass", os.Getenv("AETHERMESH_TURN_PASS"), "optional TURN password")
 	_ = fs.Parse(args)
 
 	if *codeFlag == "" {
-		return fmt.Errorf("--code is required (or set WINASSIST_CODE)")
+		return fmt.Errorf("--code is required (or set AETHERMESH_CODE)")
 	}
 	opts, err := parseDialOptions(*codeFlag, *sigURL, *turnURL, *turnUser, *turnPass, 30)
 	if err != nil {
@@ -571,7 +571,7 @@ func cmdUpload(args []string) error {
 	_ = fs.Parse(args)
 
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: winassist upload <local_file> <remote_path>")
+		return fmt.Errorf("usage: aethermesh upload <local_file> <remote_path>")
 	}
 	localPath, remotePath := fs.Arg(0), fs.Arg(1)
 	raw, err := os.ReadFile(localPath)
@@ -609,7 +609,7 @@ func cmdDownload(args []string) error {
 	_ = fs.Parse(args)
 
 	if fs.NArg() != 2 {
-		return fmt.Errorf("usage: winassist download <remote_path> <local_file>")
+		return fmt.Errorf("usage: aethermesh download <remote_path> <local_file>")
 	}
 	remotePath, localPath := fs.Arg(0), fs.Arg(1)
 
@@ -776,12 +776,12 @@ func cmdShell(args []string) error {
 
 func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	codeFlag := fs.String("code", os.Getenv("WINASSIST_CODE"), "pair code (if omitted, connects via local daemon socket)")
-	sigURL := fs.String("signal", os.Getenv("WINASSIST_SIGNAL"), "signaling URL")
+	codeFlag := fs.String("code", os.Getenv("AETHERMESH_CODE"), "pair code (if omitted, connects via local daemon socket)")
+	sigURL := fs.String("signal", os.Getenv("AETHERMESH_SIGNAL"), "signaling URL")
 	sockPath := fs.String("socket", daemon.DefaultSocketPath(), "local daemon socket path")
-	turnURL := fs.String("turn", os.Getenv("WINASSIST_TURN"), "optional TURN server URL")
-	turnUser := fs.String("turn-user", os.Getenv("WINASSIST_TURN_USER"), "optional TURN username")
-	turnPass := fs.String("turn-pass", os.Getenv("WINASSIST_TURN_PASS"), "optional TURN password")
+	turnURL := fs.String("turn", os.Getenv("AETHERMESH_TURN"), "optional TURN server URL")
+	turnUser := fs.String("turn-user", os.Getenv("AETHERMESH_TURN_USER"), "optional TURN username")
+	turnPass := fs.String("turn-pass", os.Getenv("AETHERMESH_TURN_PASS"), "optional TURN password")
 	allowWrite := fs.Bool("allow-write", false, "enable mutating win_write_file MCP tool (read-only by default)")
 	allowExec := fs.Bool("allow-exec", false, "enable win_exec and shell session MCP tools (read-only by default)")
 	_ = fs.Parse(args)
@@ -822,9 +822,9 @@ func cmdRelay(args []string) error {
 	pubIP := fs.String("public-ip", "", "public IPv4 address of this VPS")
 	turnPort := fs.Int("turn-port", 3478, "TURN UDP/TCP listening port")
 	sigListen := fs.String("signal-listen", ":9527", "WebSocket signaling listen address (empty to disable)")
-	user := fs.String("user", "winassist", "TURN username")
+	user := fs.String("user", "aethermesh", "TURN username")
 	pass := fs.String("pass", "", "TURN password")
-	realm := fs.String("realm", "winassist", "TURN realm")
+	realm := fs.String("realm", "aethermesh", "TURN realm")
 	minPort := fs.Int("min-port", 49152, "TURN relay min UDP port")
 	maxPort := fs.Int("max-port", 65535, "TURN relay max UDP port")
 	meshCode := fs.String("mesh-code", "", "optional pair code to also join the Mesh network as a public relay node")
@@ -898,11 +898,11 @@ func cmdMesh(args []string) error {
 	case "join":
 		fs := flag.NewFlagSet("mesh join", flag.ExitOnError)
 		keyFlag := fs.String("key", os.Getenv("AETHER_KEY"), "user isolation key for global shared blind-relay Mesh (recommended)")
-		codeFlag := fs.String("code", os.Getenv("WINASSIST_CODE"), "optional dedicated Mesh room code or passphrase")
+		codeFlag := fs.String("code", os.Getenv("AETHERMESH_CODE"), "optional dedicated Mesh room code or passphrase")
 		nameFlag := fs.String("name", "", "Mesh NodeID (defaults to hostname)")
 		var trustFlags multiStringFlag
 		fs.Var(&trustFlags, "trust", "friend key with optional scope: <FRIEND_KEY>[:chat|tcp|all] (repeatable)")
-		sigFlag := fs.String("signal", os.Getenv("WINASSIST_SIGNALS"), "comma-separated signaling URLs")
+		sigFlag := fs.String("signal", os.Getenv("AETHERMESH_SIGNALS"), "comma-separated signaling URLs")
 		sockPath := fs.String("socket", mesh.DefaultMeshSocketPath(), "local Mesh control socket")
 		relayOnly := fs.Bool("relay-only", false, "only relay traffic, disable local command execution")
 		relayMaxStreams := fs.Int("relay-max-streams", 0, "max concurrent foreign relayed flows (0 = unlimited)")
@@ -914,6 +914,9 @@ func cmdMesh(args []string) error {
 		transportFlag := fs.String("transport", envOrDefault("AETHER_TRANSPORT", "auto"), "direct transport mode: auto|visiontcp|tcp|webrtc")
 		directListen := fs.String("direct-listen", envOrDefault("AETHER_DIRECT_LISTEN", ":0"), "direct VisionTCP/TCP listen address")
 		directAddr := fs.String("direct-addr", os.Getenv("AETHER_DIRECT_ADDR"), "comma-separated public/LAN direct host:port addresses to advertise")
+		hideRelay := fs.Bool("hide-relay", false, "stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists")
+		stealthLink := fs.Bool("stealth-link", false, "enforce zero-plaintext HMAC+SHA256 authenticated transport handshakes")
+		guardPeers := fs.String("guard-peers", os.Getenv("AETHER_GUARD_PEERS"), "comma-separated guard RouteID list for multi-hop entry locking")
 		_ = fs.Parse(rest)
 
 		var room, token, userKey string
@@ -934,7 +937,7 @@ func cmdMesh(args []string) error {
 		trusted := parseTrustSpecs(trustFlags, os.Getenv("AETHER_TRUST_KEYS"))
 		urls := config.ParseSignalList(*sigFlag)
 		if len(urls) == 0 {
-			if single := os.Getenv("WINASSIST_SIGNAL"); single != "" {
+			if single := os.Getenv("AETHERMESH_SIGNAL"); single != "" {
 				urls = config.MergeSignalURLs([]string{single}, config.DefaultSignalURLs)
 			} else {
 				urls = append([]string(nil), config.DefaultSignalURLs...)
@@ -954,6 +957,9 @@ func cmdMesh(args []string) error {
 			SignalURLs:       urls,
 			CanRelay:         true,
 			RelayOnly:        *relayOnly,
+			HideRelay:        *hideRelay,
+			StealthLink:      *stealthLink,
+			GuardPeers:       config.ParseSignalList(*guardPeers),
 			RelayMaxStreams:  *relayMaxStreams,
 			RelayMaxKBps:     *relayMaxKBps,
 			RelayTotalKBps:   *relayTotalKBps,
@@ -961,9 +967,9 @@ func cmdMesh(args []string) error {
 			DirectListenAddr: strings.TrimSpace(*directListen),
 			DirectAddrs:      config.ParseSignalList(*directAddr),
 		}, p2p.ICEOptions{
-			TURNServer: os.Getenv("WINASSIST_TURN"),
-			TURNUser:   os.Getenv("WINASSIST_TURN_USER"),
-			TURNPass:   os.Getenv("WINASSIST_TURN_PASS"),
+			TURNServer: os.Getenv("AETHERMESH_TURN"),
+			TURNUser:   os.Getenv("AETHERMESH_TURN_USER"),
+			TURNPass:   os.Getenv("AETHERMESH_TURN_PASS"),
 		})
 		if err := node.Start(ctx); err != nil {
 			return err
@@ -1028,7 +1034,7 @@ func cmdMesh(args []string) error {
 		jsonOut := fs.Bool("json", false, "output JSON")
 		_ = fs.Parse(rest)
 		if *target == "" || fs.NArg() == 0 {
-			return fmt.Errorf("usage: winassist mesh exec --target <NODE_ID> <COMMAND>")
+			return fmt.Errorf("usage: aethermesh mesh exec --target <NODE_ID> <COMMAND>")
 		}
 		cli := mesh.NewLocalClient(*sockPath)
 		var resp protocol.ExecResponse
@@ -1445,7 +1451,7 @@ func collectDistArtifacts(distDir string) (map[string][]byte, error) {
 			switch {
 			case strings.HasPrefix(name, "aethermesh-router"):
 				variant = "router"
-			case name == "aethermesh" || name == "aethermesh.exe" || name == "winassist" || name == "winassist.exe":
+			case name == "aethermesh" || name == "aethermesh.exe":
 				variant = "full"
 			default:
 				continue

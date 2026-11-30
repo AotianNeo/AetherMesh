@@ -62,10 +62,11 @@ type FrameConn interface {
 
 // DialOptions configures outbound transport dialing.
 type DialOptions struct {
-	Mode         Mode
-	LocalRouteID string
-	VisionTCPPort  int
-	Timeout      time.Duration
+	Mode          Mode
+	LocalRouteID  string
+	VisionTCPPort int
+	Timeout       time.Duration
+	LinkKey       []byte // Optional shared key for stealth authenticated handshake
 }
 
 func writeLenFrame(w io.Writer, data []byte) error {
@@ -93,25 +94,63 @@ func readLenFrame(r io.Reader) ([]byte, error) {
 	if n > MaxFrameBytes {
 		return nil, fmt.Errorf("frame exceeds max size: %d > %d", n, MaxFrameBytes)
 	}
-	buf := make([]byte, n)
-	if n > 0 {
+	if n == 0 {
+		return []byte{}, nil
+	}
+	const chunkCap = 64 * 1024
+	if n <= chunkCap {
+		buf := make([]byte, n)
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return nil, err
 		}
+		return buf, nil
+	}
+	// Read large frames incrementally so unauthenticated probes claiming up to MaxFrameBytes
+	// cannot force a 16 MiB upfront allocation before sending payload bytes.
+	buf := make([]byte, 0, chunkCap)
+	rem := int(n)
+	tmp := make([]byte, chunkCap)
+	for rem > 0 {
+		step := rem
+		if step > chunkCap {
+			step = chunkCap
+		}
+		if _, err := io.ReadFull(r, tmp[:step]); err != nil {
+			return nil, err
+		}
+		buf = append(buf, tmp[:step]...)
+		rem -= step
 	}
 	return buf, nil
 }
 
-func exchangeRouteID(conn FrameConn, localRouteID string) (string, error) {
+func exchangeRouteID(ctx context.Context, conn FrameConn, localRouteID string) (string, error) {
 	if len(localRouteID) > maxRouteIDLen {
 		return "", fmt.Errorf("local route id too long")
 	}
+	done := make(chan struct{})
+	defer close(done)
+	if ctx != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
 	hello := append([]byte(linkMagic), []byte(localRouteID)...)
 	if err := conn.WriteFrame(hello); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
 	peerHello, err := conn.ReadFrame()
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
 	if len(peerHello) < len(linkMagic) || string(peerHello[:len(linkMagic)]) != linkMagic {
@@ -138,7 +177,7 @@ func DialAuto(ctx context.Context, tcpAddr, visionTCPAddr string, opts DialOptio
 			ftTimeout = defaultVisionTCPDelay
 		}
 		ftCtx, cancel := context.WithTimeout(ctx, ftTimeout)
-		conn, remoteID, err := DialVisionTCP(ftCtx, visionTCPAddr, opts.LocalRouteID)
+		conn, remoteID, err := DialVisionTCPWithKey(ftCtx, visionTCPAddr, opts.LocalRouteID, opts.LinkKey)
 		cancel()
 		if err == nil {
 			return conn, remoteID, nil
@@ -158,17 +197,83 @@ func DialAuto(ctx context.Context, tcpAddr, visionTCPAddr string, opts DialOptio
 	return DialTCP(ctx, tcpAddr, opts)
 }
 
+const (
+	maxInboundHandshakes   = 64
+	maxInboundPerIPPerMin  = 60
+)
+
 // Server accepts inbound VisionTCP and Real TCP links on a Mesh node.
 type Server struct {
-	tcpLn       net.Listener
-	fakeLn      *VisionTCPListener
-	tcpPort     int
+	tcpLn         net.Listener
+	fakeLn        *VisionTCPListener
+	tcpPort       int
 	visionTCPPort int
-	localID     string
-	onLink      func(remoteRouteID string, conn FrameConn)
+	localID       string
+	onLink        func(remoteRouteID string, conn FrameConn)
+
+	linkKeyMu    sync.RWMutex
+	linkKey      []byte
+	replayCache  *nonceReplayCache
+	handshakeSem chan struct{}
+	ipRateMu     sync.Mutex
+	ipHits       map[string][]time.Time
 
 	closeOnce sync.Once
 	doneCh    chan struct{}
+}
+
+// SetLinkKey enables authenticated zero-plaintext stealth handshakes on inbound connections.
+func (s *Server) SetLinkKey(key []byte) {
+	s.linkKeyMu.Lock()
+	if len(key) > 0 {
+		s.linkKey = append([]byte(nil), key...)
+	} else {
+		s.linkKey = nil
+	}
+	s.linkKeyMu.Unlock()
+}
+
+func (s *Server) getLinkKey() []byte {
+	s.linkKeyMu.RLock()
+	defer s.linkKeyMu.RUnlock()
+	return s.linkKey
+}
+
+func (s *Server) allowInboundIP(addr net.Addr) bool {
+	if addr == nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		host = addr.String()
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	now := time.Now()
+	cutoff := now.Add(-1 * time.Minute)
+	s.ipRateMu.Lock()
+	defer s.ipRateMu.Unlock()
+	if len(s.ipHits) > 1024 {
+		for k, times := range s.ipHits {
+			if len(times) == 0 || times[len(times)-1].Before(cutoff) {
+				delete(s.ipHits, k)
+			}
+		}
+	}
+	prev := s.ipHits[host]
+	kept := prev[:0]
+	for _, t := range prev {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= maxInboundPerIPPerMin {
+		s.ipHits[host] = kept
+		return false
+	}
+	s.ipHits[host] = append(kept, now)
+	return true
 }
 
 // Listen starts Real TCP and (when supported and enabled) VisionTCP listeners.
@@ -190,11 +295,14 @@ func Listen(tcpAddr, visionTCPAddr, localRouteID string, mode Mode, onLink func(
 	}
 
 	s := &Server{
-		tcpLn:   ln,
-		tcpPort: tcpPort,
-		localID: localRouteID,
-		onLink:  onLink,
-		doneCh:  make(chan struct{}),
+		tcpLn:        ln,
+		tcpPort:      tcpPort,
+		localID:      localRouteID,
+		onLink:       onLink,
+		replayCache:  newNonceReplayCache(),
+		handshakeSem: make(chan struct{}, maxInboundHandshakes),
+		ipHits:       make(map[string][]time.Time),
+		doneCh:       make(chan struct{}),
 	}
 
 	if (mode == ModeAuto || mode == ModeVisionTCP) && VisionTCPSupported() {
@@ -254,7 +362,29 @@ func (s *Server) acceptFakeLoop() {
 }
 
 func (s *Server) handleInbound(conn FrameConn) {
-	remoteID, err := exchangeRouteID(conn, s.localID)
+	if !s.allowInboundIP(conn.RemoteAddr()) {
+		_ = conn.Close()
+		return
+	}
+	select {
+	case s.handshakeSem <- struct{}{}:
+		defer func() { <-s.handshakeSem }()
+	default:
+		_ = conn.Close()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var (
+		remoteID string
+		err      error
+	)
+	if key := s.getLinkKey(); len(key) > 0 {
+		remoteID, err = exchangeRouteIDStealth(ctx, conn, s.localID, key, true, s.replayCache)
+	} else {
+		remoteID, err = exchangeRouteID(ctx, conn, s.localID)
+	}
+	cancel()
 	if err != nil {
 		_ = conn.Close()
 		return

@@ -44,6 +44,7 @@ type ICEOptions struct {
 	TURNServer  string
 	TURNUser    string
 	TURNPass    string
+	ForceRelay  bool // When true with TURNServer, restricts ICE candidates to TURN relay only
 }
 
 func (o ICEOptions) toWebRTCConfig() webrtc.Configuration {
@@ -72,9 +73,13 @@ func (o ICEOptions) toWebRTCConfig() webrtc.Configuration {
 			CredentialType: webrtc.ICECredentialTypePassword,
 		})
 	}
-	return webrtc.Configuration{
+	cfg := webrtc.Configuration{
 		ICEServers: servers,
 	}
+	if o.ForceRelay && o.TURNServer != "" {
+		cfg.ICETransportPolicy = webrtc.ICETransportPolicyRelay
+	}
+	return cfg
 }
 
 func containsTransport(u string) bool {

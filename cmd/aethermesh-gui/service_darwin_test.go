@@ -17,7 +17,7 @@ func TestBuildLaunchDaemonPlistEscapingAndValidation(t *testing.T) {
 	xmlStr, err := buildLaunchDaemonPlist(
 		"/Applications/Aether&Mesh.app/Contents/MacOS/aethermesh-gui",
 		"127.0.0.1:10809",
-		"/Users/alice/.winassist/gui-config.json",
+		"/Users/alice/.aethermesh/gui-config.json",
 		"/Users/alice",
 	)
 	if err != nil {

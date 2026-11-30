@@ -17,13 +17,13 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"winassist/internal/config"
-	"winassist/internal/executor"
+	"aethermesh/internal/config"
+	"aethermesh/internal/executor"
 )
 
 const (
 	TaskName       = "AetherMeshTray"
-	legacyTaskName = "WinAssistTray"
+	legacyTaskName = "AetherMeshTray"
 
 	mbOK              = 0x00000000
 	mbYesNoCancel     = 0x00000003
@@ -114,28 +114,28 @@ func quoteWindowsArgs(args []string) string {
 	return strings.Join(quoted, " ")
 }
 
-// HandleDoubleClick presents a native Windows installer/manager dialog when winassist.exe
+// HandleDoubleClick presents a native Windows installer/manager dialog when aethermesh.exe
 // is double-clicked directly with no arguments.
 func HandleDoubleClick() error {
 	if !IsInstalled() {
-		msg := "是否安装 WinAssist 远程协助工具？\n\n" +
+		msg := "是否安装 AetherMesh 远程协助工具？\n\n" +
 			"安装将自动完成以下配置：\n" +
 			"• 安装单文件至 " + InstalledExePath() + "\n" +
 			"• 注册开机管理员静默自启（右下角系统托盘常驻，无黑框）\n" +
 			"• 自动添加 Windows 防火墙 P2P 内网打洞放行规则\n" +
 			"• 立即启动并自动复制配对码到剪贴板\n\n" +
 			"点击「是(Y)」开始安装（将请求管理员权限），点击「否(N)」退出。"
-		if MessageBox("WinAssist 安装向导", msg, mbYesNo|mbIconQuestion) != idYes {
+		if MessageBox("AetherMesh 安装向导", msg, mbYesNo|mbIconQuestion) != idYes {
 			return nil
 		}
 		return RunInstallGUI(InstallOptions{})
 	}
 
-	msg := "检测到 WinAssist 已安装（开机管理员自启到托盘）。\n\n" +
+	msg := "检测到 AetherMesh 已安装（开机管理员自启到托盘）。\n\n" +
 		"• 点击「是(Y)」：重新覆盖安装 / 修复并启动托盘\n" +
-		"• 点击「否(N)」：彻底卸载 WinAssist（停止托盘并移除自启任务）\n" +
+		"• 点击「否(N)」：彻底卸载 AetherMesh（停止托盘并移除自启任务）\n" +
 		"• 点击「取消」：退出"
-	switch MessageBox("WinAssist 管理", msg, mbYesNoCancel|mbIconQuestion) {
+	switch MessageBox("AetherMesh 管理", msg, mbYesNoCancel|mbIconQuestion) {
 	case idYes:
 		return RunInstallGUI(InstallOptions{})
 	case idNo:
@@ -149,7 +149,7 @@ func HandleDoubleClick() error {
 func RunInstallGUI(opts InstallOptions) error {
 	elevated, err := EnsureAdminWithArgs([]string{"--install-gui"})
 	if err != nil {
-		MessageBox("WinAssist 安装失败", err.Error(), mbOK|mbIconError)
+		MessageBox("AetherMesh 安装失败", err.Error(), mbOK|mbIconError)
 		return err
 	}
 	if !elevated {
@@ -158,20 +158,20 @@ func RunInstallGUI(opts InstallOptions) error {
 
 	cfg, err := Install(opts)
 	if err != nil {
-		MessageBox("WinAssist 安装失败", err.Error(), mbOK|mbIconError)
+		MessageBox("AetherMesh 安装失败", err.Error(), mbOK|mbIconError)
 		return err
 	}
 
 	pairStr := cfg.PairCode().String()
 	_ = setClipboardText(pairStr)
 
-	doneMsg := "WinAssist 安装成功！\n\n" +
+	doneMsg := "AetherMesh 安装成功！\n\n" +
 		"• 已以完整管理员权限启动到右下角系统托盘\n" +
 		"• 已配置开机登录自动静默提权启动\n" +
 		"• 配对码已自动复制到剪贴板：\n\n" +
 		pairStr + "\n\n" +
 		"现在可以直接到 Mac 上粘贴该配对码连接。"
-	MessageBox("WinAssist 安装完成", doneMsg, mbOK|mbIconInformation)
+	MessageBox("AetherMesh 安装完成", doneMsg, mbOK|mbIconInformation)
 	return nil
 }
 
@@ -183,7 +183,7 @@ func RunUninstallGUI(purgeConfig bool) error {
 	}
 	elevated, err := EnsureAdminWithArgs(args)
 	if err != nil {
-		MessageBox("WinAssist 卸载失败", err.Error(), mbOK|mbIconError)
+		MessageBox("AetherMesh 卸载失败", err.Error(), mbOK|mbIconError)
 		return err
 	}
 	if !elevated {
@@ -191,16 +191,16 @@ func RunUninstallGUI(purgeConfig bool) error {
 	}
 
 	if err := Uninstall(purgeConfig); err != nil {
-		MessageBox("WinAssist 卸载失败", err.Error(), mbOK|mbIconError)
+		MessageBox("AetherMesh 卸载失败", err.Error(), mbOK|mbIconError)
 		return err
 	}
-	MessageBox("WinAssist 卸载完成", "已停止托盘程序、移除开机自启计划任务与防火墙规则。", mbOK|mbIconInformation)
+	MessageBox("AetherMesh 卸载完成", "已停止托盘程序、移除开机自启计划任务与防火墙规则。", mbOK|mbIconInformation)
 	return nil
 }
 
-// Install copies this single winassist.exe to %ProgramFiles%\WinAssist\winassist.exe,
-// persists %ProgramData%\WinAssist\config.json, registers an elevated ONLOGON scheduled task
-// running `winassist.exe --tray`, adds firewall allow rule, and starts the tray immediately.
+// Install copies this single aethermesh.exe to %ProgramFiles%\AetherMesh\aethermesh.exe,
+// persists %ProgramData%\AetherMesh\config.json, registers an elevated ONLOGON scheduled task
+// running `aethermesh.exe --tray`, adds firewall allow rule, and starts the tray immediately.
 func Install(opts InstallOptions) (config.HostConfig, error) {
 	elevated, err := EnsureAdmin()
 	if err != nil {
@@ -210,7 +210,7 @@ func Install(opts InstallOptions) (config.HostConfig, error) {
 		return config.HostConfig{}, nil
 	}
 
-	// Terminate any previously running winassist.exe tray instance (excluding ourselves).
+	// Terminate any previously running aethermesh.exe tray instance (excluding ourselves).
 	terminateOtherInstances()
 	time.Sleep(300 * time.Millisecond)
 
@@ -226,7 +226,7 @@ func Install(opts InstallOptions) (config.HostConfig, error) {
 
 	targetExe := InstalledExePath()
 	if err := copyFile(exePath, targetExe); err != nil {
-		return config.HostConfig{}, fmt.Errorf("copy winassist.exe to %s: %w", targetExe, err)
+		return config.HostConfig{}, fmt.Errorf("copy aethermesh.exe to %s: %w", targetExe, err)
 	}
 
 	cfgPath := opts.ConfigPath
@@ -266,7 +266,7 @@ func Install(opts InstallOptions) (config.HostConfig, error) {
 	}
 
 	_ = ensureFirewallRule("AetherMesh", targetExe)
-	_ = deleteFirewallRule("WinAssist")
+	_ = deleteFirewallRule("AetherMesh")
 
 	legacyDel := exec.Command("schtasks.exe", "/Delete", "/TN", legacyTaskName, "/F")
 	legacyDel.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -300,9 +300,9 @@ func Uninstall(purgeConfig bool) error {
 	_ = delCmd.Run()
 
 	_ = deleteFirewallRule("AetherMesh")
-	_ = deleteFirewallRule("WinAssist")
-	_ = deleteFirewallRule("WinAssist Tray")
-	_ = deleteFirewallRule("WinAssist CLI")
+	_ = deleteFirewallRule("AetherMesh")
+	_ = deleteFirewallRule("AetherMesh Tray")
+	_ = deleteFirewallRule("AetherMesh CLI")
 
 	legacyDel := exec.Command("schtasks.exe", "/Delete", "/TN", legacyTaskName, "/F")
 	legacyDel.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -310,7 +310,7 @@ func Uninstall(purgeConfig bool) error {
 
 	installDir := InstallDir()
 	_ = os.Remove(InstalledExePath())
-	_ = os.Remove(filepath.Join(installDir, "winassist-tray.exe"))
+	_ = os.Remove(filepath.Join(installDir, "aethermesh-tray.exe"))
 	_ = os.Remove(installDir)
 
 	if purgeConfig {
@@ -319,7 +319,7 @@ func Uninstall(purgeConfig bool) error {
 	return nil
 }
 
-// terminateOtherInstances kills all other winassist.exe processes using Win32 Toolhelp32,
+// terminateOtherInstances kills all other aethermesh.exe processes using Win32 Toolhelp32,
 // never terminating the current installer/uninstaller PID.
 func terminateOtherInstances() {
 	selfPID := uint32(os.Getpid())
@@ -336,7 +336,7 @@ func terminateOtherInstances() {
 	}
 	for {
 		name := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
-		if pe.ProcessID != selfPID && (name == "aethermesh.exe" || name == "winassist.exe" || name == "winassist-tray.exe") {
+		if pe.ProcessID != selfPID && (name == "aethermesh.exe" || name == "aethermesh-tray.exe") {
 			if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pe.ProcessID); err == nil {
 				_ = windows.TerminateProcess(h, 0)
 				_ = windows.CloseHandle(h)
@@ -366,7 +366,7 @@ func registerElevatedLogonTask(exePath, args, workDir string) error {
 	var xmlBuf bytes.Buffer
 	xmlBuf.WriteString(`<?xml version="1.0" encoding="UTF-16"?>` + "\r\n")
 	xmlBuf.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\r\n")
-	xmlBuf.WriteString(`  <RegistrationInfo><Description>WinAssist AI Agent Remote CLI (Elevated Tray)</Description></RegistrationInfo>` + "\r\n")
+	xmlBuf.WriteString(`  <RegistrationInfo><Description>AetherMesh AI Agent Remote CLI (Elevated Tray)</Description></RegistrationInfo>` + "\r\n")
 	xmlBuf.WriteString(`  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>` + "\r\n")
 	xmlBuf.WriteString(`  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>` + "\r\n")
 	xmlBuf.WriteString(`  <Settings>` + "\r\n")
@@ -392,7 +392,7 @@ func registerElevatedLogonTask(exePath, args, workDir string) error {
 	xmlBuf.WriteString(`  </Exec></Actions>` + "\r\n")
 	xmlBuf.WriteString(`</Task>` + "\r\n")
 
-	tmpFile, err := os.CreateTemp("", "winassist-task-*.xml")
+	tmpFile, err := os.CreateTemp("", "aethermesh-task-*.xml")
 	if err != nil {
 		return fmt.Errorf("create temp task xml: %w", err)
 	}

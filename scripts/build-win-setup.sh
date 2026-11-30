@@ -7,7 +7,7 @@ EMBED_LOCAL=0
 
 if [ "${1:-}" = "--embed-local-secrets" ]; then
   EMBED_LOCAL=1
-  echo "[WARN] Embedding local keys from ~/.winassist/*.env into installer — DO NOT redistribute this binary!"
+  echo "[WARN] Embedding local keys from ~/.aethermesh/*.env into installer — DO NOT redistribute this binary!"
 fi
 
 cleanup() {
@@ -17,9 +17,9 @@ trap cleanup EXIT
 
 if [ "$EMBED_LOCAL" = "1" ]; then
   set -a
-  source ~/.winassist/mesh.env
-  source ~/.winassist/win-target.env
-  source ~/.winassist/relay.env
+  source ~/.aethermesh/mesh.env
+  source ~/.aethermesh/win-target.env
+  source ~/.aethermesh/relay.env
   set +a
 fi
 
@@ -50,9 +50,9 @@ if embed:
             "wt://tracker.openwebtorrent.com",
             "wt://tracker.webtorrent.dev",
         ],
-        "turn_server": os.environ.get("WINASSIST_TURN", ""),
-        "turn_user": os.environ.get("WINASSIST_TURN_USER", ""),
-        "turn_pass": os.environ.get("WINASSIST_TURN_PASS", ""),
+        "turn_server": os.environ.get("AETHERMESH_TURN", ""),
+        "turn_user": os.environ.get("AETHERMESH_TURN_USER", ""),
+        "turn_pass": os.environ.get("AETHERMESH_TURN_PASS", ""),
         "agent_listen": "127.0.0.1:10808",
         "agent_exit": "",
     }

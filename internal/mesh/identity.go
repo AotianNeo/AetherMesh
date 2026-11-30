@@ -21,7 +21,7 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/hkdf"
-	"winassist/internal/config"
+	"aethermesh/internal/config"
 )
 
 const (
@@ -55,7 +55,7 @@ type TrustEntry struct {
 	Scope        string
 }
 
-// DefaultIdentityKeyPath returns the default per-device Ed25519 identity keypair path (~/.winassist/identity.key).
+// DefaultIdentityKeyPath returns the default per-device Ed25519 identity keypair path (~/.aethermesh/identity.key).
 func DefaultIdentityKeyPath() string {
 	return filepath.Join(config.DefaultConfigDir(), IdentityKeyFileName)
 }
@@ -70,7 +70,7 @@ func GenerateDeviceIdentity() (*DeviceIdentity, error) {
 }
 
 // LoadOrCreateDeviceIdentity loads the per-device Ed25519 identity keypair from path
-// (defaulting to ~/.winassist/identity.key) or creates and persists one with 0600 permissions.
+// (defaulting to ~/.aethermesh/identity.key) or creates and persists one with 0600 permissions.
 func LoadOrCreateDeviceIdentity(path string) (*DeviceIdentity, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultIdentityKeyPath()

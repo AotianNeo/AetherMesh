@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	wcrypto "winassist/internal/crypto"
+	wcrypto "aethermesh/internal/crypto"
 )
 
 // Message is the plaintext signaling message exchanged between peers
@@ -26,9 +26,10 @@ type Message struct {
 	Neighbors  []string `json:"neighbors,omitempty"` // Advertised direct neighbors for Mesh routing
 	OS         string   `json:"os,omitempty"`
 	Arch       string   `json:"arch,omitempty"`
-	IsAdmin     bool     `json:"is_admin,omitempty"`
-	CanRelay    bool     `json:"can_relay,omitempty"`
-	DirectAddrs []string `json:"direct_addrs,omitempty"`
+	IsAdmin       bool     `json:"is_admin,omitempty"`
+	CanRelay      bool     `json:"can_relay,omitempty"`
+	Hidden        bool     `json:"hidden,omitempty"`
+	DirectAddrs   []string `json:"direct_addrs,omitempty"`
 	VisionTCPPort int      `json:"visiontcp_port,omitempty"`
 	EncMeta     string   `json:"enc_meta,omitempty"` // Encrypted LeaseSet metadata for zero-knowledge Mesh discovery
 	Timestamp  int64    `json:"ts"`

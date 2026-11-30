@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 type managedTCPConn struct {

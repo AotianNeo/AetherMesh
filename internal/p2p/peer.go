@@ -13,8 +13,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pion/webrtc/v4"
-	"winassist/internal/protocol"
-	"winassist/internal/signal"
+	"aethermesh/internal/protocol"
+	"aethermesh/internal/signal"
 )
 
 const (
@@ -456,7 +456,7 @@ func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID 
 							log.Printf("[p2p:client] AddICECandidate err: %v", err)
 						}
 					}
-					if extra := os.Getenv("WINASSIST_EXTRA_PEER_IPS"); extra != "" {
+					if extra := os.Getenv("AETHERMESH_EXTRA_PEER_IPS"); extra != "" {
 						for i, ip := range strings.Split(extra, ",") {
 							ip = strings.TrimSpace(ip)
 							if ip == "" {

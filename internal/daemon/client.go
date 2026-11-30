@@ -16,8 +16,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-	"winassist/internal/p2p"
-	"winassist/internal/protocol"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
 )
 
 // Client calls RPC methods either through a running local Unix-socket daemon
@@ -29,7 +29,7 @@ type Client struct {
 	tunnel   *p2p.Tunnel
 }
 
-// NewSocketClient connects to a running `winassist connect` local daemon.
+// NewSocketClient connects to a running `aethermesh connect` local daemon.
 func NewSocketClient(sockPath string) *Client {
 	if sockPath == "" {
 		sockPath = DefaultSocketPath()
@@ -100,7 +100,7 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
-		return fmt.Errorf("connect local daemon (%s): %w (hint: run `winassist connect --code <PAIR_CODE>` first or pass `--code` directly)", c.sockPath, err)
+		return fmt.Errorf("connect local daemon (%s): %w (hint: run `aethermesh connect --code <PAIR_CODE>` first or pass `--code` directly)", c.sockPath, err)
 	}
 	defer resp.Body.Close()
 

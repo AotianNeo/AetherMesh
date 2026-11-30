@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/config"
-	"winassist/internal/mesh"
-	"winassist/internal/p2p"
-	"winassist/internal/signal"
+	"aethermesh/internal/config"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/signal"
 )
 
 func TestVirtualIPDerivationAndMeshIPTunnel(t *testing.T) {

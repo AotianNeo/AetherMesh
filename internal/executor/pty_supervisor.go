@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"winassist/internal/protocol"
+	"aethermesh/internal/protocol"
 )
 
 type supervisedPTY struct {
@@ -113,10 +113,10 @@ func defaultPTYMetaDir() string {
 	if err != nil {
 		return filepath.Join(os.TempDir(), "aethermesh-pty-sessions")
 	}
-	return filepath.Join(home, ".winassist", "pty-sessions")
+	return filepath.Join(home, ".aethermesh", "pty-sessions")
 }
 
-// NewPTYSupervisor creates a crash-proof PTY supervisor using ~/.winassist/pty-sessions.
+// NewPTYSupervisor creates a crash-proof PTY supervisor using ~/.aethermesh/pty-sessions.
 func NewPTYSupervisor(
 	onOutput func(subscribers []string, ptyID, dataB64 string),
 	onExit func(subscribers []string, ptyID string, exitCode int, errMsg string),

@@ -56,7 +56,7 @@ An open-source alternative to UU Remote, TeamViewer, and ZeroTier—written in G
   - `control` (one-way delegated control): configured on the **controller** (`--key <CONTROLLER_KEY> --trust <TARGET_KEY>:control`), never on the target. The controller uses the target's key to discover and administer the target, while the target holds only its own key, cannot decrypt the controller's LeaseSet, and is denied reverse RPCs if it dials the controller.
 - **Local Control Surfaces (Least Privilege by Default)**  
   - **SOCKS5 / HTTP Agent**: binds loopback (`127.0.0.1:10808`) by default; non-loopback listeners require explicit `--auth <user:pass>`.
-  - **MCP Server (`winassist mcp`)**: read-only by default (`win_sysinfo`, `win_read_file`, `win_list_dir`); mutating/execution tools require explicit `--allow-write` and `--allow-exec`.
+  - **MCP Server (`aethermesh mcp`)**: read-only by default (`win_sysinfo`, `win_read_file`, `win_list_dir`); mutating/execution tools require explicit `--allow-write` and `--allow-exec`.
   - **Windows Setup (`AetherMesh-Setup.exe`)**: registers the logon tray task as a standard user (`/rl LIMITED`) by default; elevated (`HIGHEST`) task privileges require explicit `--elevated-task`.
 
 ---

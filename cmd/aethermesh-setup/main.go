@@ -203,7 +203,7 @@ func install(elevatedTask bool) error {
 	if err != nil {
 		return err
 	}
-	hostCfgPath := `C:\ProgramData\WinAssist\config.json`
+	hostCfgPath := `C:\ProgramData\AetherMesh\config.json`
 	if err := os.MkdirAll(filepath.Dir(hostCfgPath), 0o755); err != nil {
 		return err
 	}
@@ -230,7 +230,7 @@ func install(elevatedTask bool) error {
 	if err != nil {
 		return err
 	}
-	guiCfgPath := filepath.Join(home, ".winassist", "gui-config.json")
+	guiCfgPath := filepath.Join(home, ".aethermesh", "gui-config.json")
 	if err := os.MkdirAll(filepath.Dir(guiCfgPath), 0o700); err != nil {
 		return err
 	}

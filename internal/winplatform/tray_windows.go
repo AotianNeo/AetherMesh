@@ -16,10 +16,10 @@ import (
 	"unsafe"
 
 	"fyne.io/systray"
-	"winassist/internal/config"
-	"winassist/internal/executor"
-	"winassist/internal/host"
-	"winassist/internal/protocol"
+	"aethermesh/internal/config"
+	"aethermesh/internal/executor"
+	"aethermesh/internal/host"
+	"aethermesh/internal/protocol"
 )
 
 var (
@@ -68,8 +68,8 @@ func RunTray(cfgPath, healthFile string) error {
 		} else {
 			systray.SetIcon(iconWarn)
 		}
-		systray.SetTitle("WinAssist")
-		systray.SetTooltip("WinAssist - 正在启动...")
+		systray.SetTitle("AetherMesh")
+		systray.SetTooltip("AetherMesh - 正在启动...")
 
 		mStatus := systray.AddMenuItem("状态: 正在连接信令...", "当前运行与打洞状态")
 		mStatus.Disable()
@@ -105,7 +105,7 @@ func RunTray(cfgPath, healthFile string) error {
 				case st.ActivePeers > 0:
 					systray.SetIcon(iconConnected)
 					mStatus.SetTitle(fmt.Sprintf("状态: P2P 已直连 (%d 个会话)", st.ActivePeers))
-					systray.SetTooltip(fmt.Sprintf("WinAssist [%s] - P2P 已连接 (%d)", permTag, st.ActivePeers))
+					systray.SetTooltip(fmt.Sprintf("AetherMesh [%s] - P2P 已连接 (%d)", permTag, st.ActivePeers))
 				case st.SignalingConnected:
 					if st.IsAdmin {
 						systray.SetIcon(iconIdle)
@@ -114,15 +114,15 @@ func RunTray(cfgPath, healthFile string) error {
 					}
 					if st.TotalChannels > 1 {
 						mStatus.SetTitle(fmt.Sprintf("状态: 在线 (%d/%d 通道) 等待连接", st.ConnectedChannels, st.TotalChannels))
-						systray.SetTooltip(fmt.Sprintf("WinAssist [%s] - 在线 (%d/%d 通道)", permTag, st.ConnectedChannels, st.TotalChannels))
+						systray.SetTooltip(fmt.Sprintf("AetherMesh [%s] - 在线 (%d/%d 通道)", permTag, st.ConnectedChannels, st.TotalChannels))
 					} else {
 						mStatus.SetTitle("状态: 在线等待 Mac 连接")
-						systray.SetTooltip(fmt.Sprintf("WinAssist [%s] - 等待连接", permTag))
+						systray.SetTooltip(fmt.Sprintf("AetherMesh [%s] - 等待连接", permTag))
 					}
 				default:
 					systray.SetIcon(iconWarn)
 					mStatus.SetTitle("状态: 信令重连中...")
-					systray.SetTooltip(fmt.Sprintf("WinAssist [%s] - 信令重连中", permTag))
+					systray.SetTooltip(fmt.Sprintf("AetherMesh [%s] - 信令重连中", permTag))
 				}
 			})
 
@@ -166,7 +166,7 @@ func RunTray(cfgPath, healthFile string) error {
 					code := curCfg.PairCode().String()
 					sig := curCfg.SignalURL
 					mu.Unlock()
-					cmd := fmt.Sprintf("winassist connect --code %s", code)
+					cmd := fmt.Sprintf("aethermesh connect --code %s", code)
 					if sig != "" && sig != config.DefaultDHTSignal {
 						cmd += fmt.Sprintf(" --signal %s", sig)
 					}
@@ -214,7 +214,7 @@ func RunTray(cfgPath, healthFile string) error {
 func setupTrayLogging() {
 	logDir := config.DefaultLogDir()
 	_ = os.MkdirAll(logDir, 0o755)
-	logPath := filepath.Join(logDir, "winassist.log")
+	logPath := filepath.Join(logDir, "aethermesh.log")
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err == nil {
 		log.SetOutput(f)

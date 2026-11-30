@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/mesh"
-	"winassist/internal/protocol"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/protocol"
 )
 
 func TestValidateAgentListenAndAuth(t *testing.T) {

@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"winassist/internal/p2p"
-	"winassist/internal/signal"
-	"winassist/internal/transport"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/signal"
+	"aethermesh/internal/transport"
 )
 
 func TestReverseFallbackDirectDial(t *testing.T) {
