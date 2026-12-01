@@ -67,7 +67,8 @@ type Config struct {
 	PrivateOnly bool              // When true with UserKey, isolate signaling room/token and reject foreign announce/dial
 	Room        string
 	Token      string
-	SignalURLs []string
+	SignalURLs      []string
+	EdgeRelayURLs   []string // Optional persistent WSS edge endpoints (e.g. Cloudflare Workers /mesh)
 	CanRelay        bool
 	RelayOnly       bool // If true, forward Mesh packets for peers but refuse local exec/file RPCs
 	HideRelay       bool     // Stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists

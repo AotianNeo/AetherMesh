@@ -1,0 +1,33 @@
+{
+  "$schema": "https://cdn.jsdelivr.net/npm/wrangler/config-schema.json",
+  "name": "aethermesh-edge",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MESH_ROOM",
+        "class_name": "AetherMeshEdgeDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AetherMeshEdgeDO"]
+    }
+  ],
+  "vars": {
+    "EDGE_ROUTE_ID": "cf-edge",
+    "EDGE_HIDE_RELAY": "false",
+    "EDGE_STEALTH_LINK": "false",
+    "EDGE_RELAY_ONLY": "true"
+  }
+}

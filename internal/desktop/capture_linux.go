@@ -1,4 +1,4 @@
-//go:build linux && !router
+//go:build linux && !router && !cloudflare
 
 package desktop
 
