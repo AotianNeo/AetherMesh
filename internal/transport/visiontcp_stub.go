@@ -12,6 +12,11 @@ func VisionTCPSupported() bool {
 	return false
 }
 
+// VisionTCPv6Supported returns false on non-Linux/non-macOS platforms.
+func VisionTCPv6Supported() bool {
+	return false
+}
+
 // VisionTCPPrivilegeHint explains why VisionTCP fell back on this platform.
 func VisionTCPPrivilegeHint() string {
 	return "VisionTCP requires Administrator privileges + WinDivert on this platform (currently using Real TCP fallback)."
