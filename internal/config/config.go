@@ -17,8 +17,6 @@ import (
 const (
 	DefaultLANSignal       = "lan://multicast"
 	DefaultDHTSignal       = "dht://mainline"
-	DefaultWTTracker1      = "wt://tracker.openwebtorrent.com"
-	DefaultWTTracker2      = "wt://tracker.webtorrent.dev"
 	CodePrefix             = "wina"
 	MinNetworkKeyLength    = 16
 	DefaultGlobalMeshRoom  = "aethermesh-global-v1"
@@ -29,13 +27,11 @@ const (
 	signalArgonThreads uint8  = 2
 )
 
-// DefaultSignalURLs provides local LAN multicast + decentralized BitTorrent Mainline DHT +
-// WebTorrent WSS bootstrapping out of the box without relying on central MQTT domains.
+// DefaultSignalURLs provides local LAN multicast + decentralized BitTorrent Mainline DHT
+// bootstrapping out of the box without relying on central WebSocket servers.
 var DefaultSignalURLs = []string{
 	DefaultLANSignal,
 	DefaultDHTSignal,
-	DefaultWTTracker1,
-	DefaultWTTracker2,
 }
 
 // EnvNoLAN returns true if AETHER_NO_LAN is set to 1/true/yes.
@@ -57,10 +53,10 @@ func EnsureLANSignal(urls []string) []string {
 	return append([]string{DefaultLANSignal}, urls...)
 }
 
-// IsBTURL returns true when the signaling URL uses BitTorrent DHT or WebTorrent trackers.
+// IsBTURL returns true when the signaling URL uses BitTorrent DHT.
 func IsBTURL(u string) bool {
 	l := strings.ToLower(strings.TrimSpace(u))
-	return strings.HasPrefix(l, "dht://") || strings.HasPrefix(l, "wt://")
+	return strings.HasPrefix(l, "dht://")
 }
 
 // EnvNoBT returns true if AETHER_NO_BT is set to 1/true/yes.

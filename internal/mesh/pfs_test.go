@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -342,11 +340,8 @@ func TestMeshEndToEndPFSHandshakeAndRekey(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	userKey := "pfs-e2e-test-key-strong-enough"
 	nodeA := NewNode(Config{

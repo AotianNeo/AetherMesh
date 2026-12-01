@@ -55,7 +55,7 @@ type Options struct {
 	Token string
 }
 
-// Connect opens a decentralized, LAN, or WebSocket signaling channel based on the URL.
+// Connect opens a decentralized, LAN, or in-process memory signaling channel based on the URL.
 func Connect(ctx context.Context, opts Options) (Channel, error) {
 	if opts.URL == "" {
 		return nil, errors.New("signal URL is empty")
@@ -70,11 +70,8 @@ func Connect(ctx context.Context, opts Options) (Channel, error) {
 	if strings.HasPrefix(lower, "dht://") {
 		return connectDHT(ctx, opts)
 	}
-	if strings.HasPrefix(lower, "wt://") {
-		return connectWebTorrent(ctx, opts)
-	}
-	if strings.HasPrefix(lower, "ws://") || strings.HasPrefix(lower, "wss://") {
-		return connectWS(ctx, opts)
+	if strings.HasPrefix(lower, "mem://") {
+		return connectMem(ctx, opts)
 	}
 	return nil, fmt.Errorf("unsupported signal URL scheme: %s", opts.URL)
 }

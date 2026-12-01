@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,13 +19,9 @@ import (
 )
 
 func TestEndToEndP2PRPCAndChunking(t *testing.T) {
-	// Start an in-process WebSocket signaling relay (same as `aethermesh signal`).
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	ts := httptest.NewServer(mux)
-	defer ts.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/signal"
+	// Start an in-process encrypted memory signaling bus (zero sockets).
+	memURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 	code, err := config.GeneratePairCode()
 	if err != nil {
 		t.Fatalf("GeneratePairCode: %v", err)
@@ -39,7 +33,7 @@ func TestEndToEndP2PRPCAndChunking(t *testing.T) {
 	hostCfg := config.HostConfig{
 		Room:      code.Room,
 		Token:     code.Token,
-		SignalURL: wsURL,
+		SignalURL: memURL,
 	}
 	svc := host.NewService(hostCfg, nil)
 	go func() {
@@ -50,7 +44,7 @@ func TestEndToEndP2PRPCAndChunking(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 
 	tunnel, err := p2p.DialHost(ctx, p2p.DialOptions{
-		SignalURL: wsURL,
+		SignalURL: memURL,
 		Room:      code.Room,
 		Token:     code.Token,
 		Timeout:   15 * time.Second,
@@ -161,15 +155,11 @@ func TestEndToEndP2PRPCAndChunking(t *testing.T) {
 }
 
 func TestMultiChannelFailover(t *testing.T) {
-	// Channel 1: deliberately dead VPS port (simulates VPS outage).
-	// Channel 2: healthy backup signaling server.
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	ts := httptest.NewServer(mux)
-	defer ts.Close()
-
-	deadVPS := "ws://127.0.0.1:1/signal"
-	healthyBackup := "ws" + strings.TrimPrefix(ts.URL, "http") + "/signal"
+	// Channel 1: deliberately unreachable memory bus (simulates primary outage).
+	// Channel 2: healthy backup memory bus.
+	deadBus := "mem://dead-bus-unreachable"
+	healthyBackup, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	code, err := config.GeneratePairCode()
 	if err != nil {
@@ -182,7 +172,7 @@ func TestMultiChannelFailover(t *testing.T) {
 	svc := host.NewService(config.HostConfig{
 		Room:       code.Room,
 		Token:      code.Token,
-		SignalURLs: []string{deadVPS, healthyBackup},
+		SignalURLs: []string{deadBus, healthyBackup},
 	}, nil)
 	go func() {
 		_ = svc.Run(ctx)
@@ -191,7 +181,7 @@ func TestMultiChannelFailover(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 
 	tunnel, err := p2p.DialHost(ctx, p2p.DialOptions{
-		SignalURLs: []string{deadVPS, healthyBackup},
+		SignalURLs: []string{deadBus, healthyBackup},
 		Room:       code.Room,
 		Token:      code.Token,
 		Timeout:    12 * time.Second,
@@ -210,5 +200,5 @@ func TestMultiChannelFailover(t *testing.T) {
 	if execResp.ExitCode != 0 || !strings.Contains(execResp.Stdout, "failover-ok") {
 		t.Fatalf("unexpected exec output: %+v", execResp)
 	}
-	t.Logf("MULTI-CHANNEL FAILOVER OK (dead=%s, backup=%s)", deadVPS, healthyBackup)
+	t.Logf("MULTI-CHANNEL FAILOVER OK (dead=%s, backup=%s)", deadBus, healthyBackup)
 }

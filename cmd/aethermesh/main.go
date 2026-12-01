@@ -33,7 +33,6 @@ import (
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/relay"
-	wsignal "aethermesh/internal/signal"
 	"aethermesh/internal/tun"
 	"aethermesh/internal/winplatform"
 )
@@ -91,8 +90,6 @@ func main() {
 		err = cmdShell(args)
 	case "mcp":
 		err = cmdMCP(args)
-	case "signal":
-		err = cmdSignal(args)
 	case "relay":
 		err = cmdRelay(args)
 	case "mesh":
@@ -185,9 +182,9 @@ func printUsage() {
     aethermesh ota sign --version <VER> [--dir dist] [--key <PRIV_PATH>] [--out manifest.json]
         为 dist 目录下的跨平台构建产物生成并签名 OTA Manifest
 
-  自建私有信令 / TURN / Mesh Agent:
+  自建 TURN 中继 / Mesh Agent:
     aethermesh relay --public-ip <SERVER_IP> --user <USER> --pass <PASS> [--mesh-code <CODE>]
-        在公网服务器上启动私有加密信令 + TURN 中继 + Mesh Agent
+        在公网服务器上启动 TURN 中继 + Mesh Agent
 `)
 }
 
@@ -198,7 +195,7 @@ func cmdHost(args []string) error {
 	meshCodeFlag := fs.String("mesh-code", os.Getenv("AETHER_MESH_CODE"), "optional separate Mesh pair code for multi-hop networking")
 	meshKeyFlag := fs.String("mesh-key", os.Getenv("AETHER_KEY"), "optional zero-knowledge UserKey for Global Shared Mesh")
 	meshNameFlag := fs.String("mesh-name", os.Getenv("AETHER_MESH_NAME"), "optional Mesh node ID")
-	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT and WebTorrent signaling channels")
+	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT signaling channel")
 	sigURL := fs.String("signal", "", "override signaling URL")
 	turnURL := fs.String("turn", os.Getenv("AETHERMESH_TURN"), "optional TURN server URL")
 	turnUser := fs.String("turn-user", os.Getenv("AETHERMESH_TURN_USER"), "optional TURN username")
@@ -807,21 +804,10 @@ func cmdMCP(args []string) error {
 	return mcpserver.Run(ctx, opts)
 }
 
-func cmdSignal(args []string) error {
-	fs := flag.NewFlagSet("signal", flag.ExitOnError)
-	listen := fs.String("listen", ":9527", "listen address")
-	_ = fs.Parse(args)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return wsignal.RunServer(ctx, *listen)
-}
-
 func cmdRelay(args []string) error {
 	fs := flag.NewFlagSet("relay", flag.ExitOnError)
 	pubIP := fs.String("public-ip", "", "public IPv4 address of this VPS")
 	turnPort := fs.Int("turn-port", 3478, "TURN UDP/TCP listening port")
-	sigListen := fs.String("signal-listen", ":9527", "WebSocket signaling listen address (empty to disable)")
 	user := fs.String("user", "aethermesh", "TURN username")
 	pass := fs.String("pass", "", "TURN password")
 	realm := fs.String("realm", "aethermesh", "TURN realm")
@@ -831,7 +817,7 @@ func cmdRelay(args []string) error {
 	meshName := fs.String("mesh-name", "vps-relay", "Mesh node ID when --mesh-code is set")
 	meshSignals := fs.String("mesh-signals", "", "optional comma-separated signaling URLs for Mesh node")
 	relayOnly := fs.Bool("relay-only", true, "when joined to Mesh, only relay traffic and disallow local command execution")
-	noBT := fs.Bool("no-bt", true, "disable BitTorrent DHT/WebTorrent traffic on VPS relay (default true)")
+	noBT := fs.Bool("no-bt", true, "disable BitTorrent DHT traffic on VPS relay (default true)")
 	_ = fs.Parse(args)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -846,14 +832,7 @@ func cmdRelay(args []string) error {
 		if *meshSignals != "" {
 			sigURLs = config.ParseSignalList(*meshSignals)
 		} else {
-			if *sigListen != "" {
-				localSig := "ws://127.0.0.1" + *sigListen + "/signal"
-				if !strings.HasPrefix(*sigListen, ":") {
-					localSig = "ws://" + *sigListen + "/signal"
-				}
-				sigURLs = append(sigURLs, localSig)
-			}
-			sigURLs = config.MergeSignalURLs(sigURLs, config.DefaultSignalURLs)
+			sigURLs = append(sigURLs, config.DefaultSignalURLs...)
 		}
 		sigURLs = config.FilterSignalURLs(sigURLs, *noBT)
 		go func() {
@@ -877,14 +856,13 @@ func cmdRelay(args []string) error {
 	}
 
 	return relay.Run(ctx, relay.Config{
-		PublicIP:     *pubIP,
-		TurnPort:     *turnPort,
-		SignalListen: *sigListen,
-		Username:     *user,
-		Password:     *pass,
-		Realm:        *realm,
-		MinPort:      uint16(*minPort),
-		MaxPort:      uint16(*maxPort),
+		PublicIP: *pubIP,
+		TurnPort: *turnPort,
+		Username: *user,
+		Password: *pass,
+		Realm:    *realm,
+		MinPort:  uint16(*minPort),
+		MaxPort:  uint16(*maxPort),
 	})
 }
 

@@ -5,8 +5,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -34,11 +32,8 @@ func TestVirtualIPDerivationAndMeshIPTunnel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	sharedRoom := config.DefaultGlobalMeshRoom
 	sharedTok := config.DefaultGlobalMeshToken

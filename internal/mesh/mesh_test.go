@@ -11,8 +11,6 @@ import (
 	"encoding/json"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -32,12 +30,8 @@ import (
 // (e.g. mobile NAT4 <-> CGNAT), traffic is automatically relayed through any intermediate
 // endpoint B (A -> B -> C) for both RPC command execution and chunked file transfers.
 func TestMeshMultiHopRelay(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	ts := httptest.NewServer(mux)
-	defer ts.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/signal"
+	wsURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 	code, err := config.GeneratePairCode()
 	if err != nil {
 		t.Fatalf("GeneratePairCode: %v", err)
@@ -160,11 +154,8 @@ func TestMeshGlobalSharedRelayWithUserIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	sharedRoom := config.DefaultGlobalMeshRoom
 	sharedTok := config.DefaultGlobalMeshToken
@@ -319,11 +310,8 @@ func TestMeshFriendChatAndIntranetIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	sharedRoom := config.DefaultGlobalMeshRoom
 	sharedTok := config.DefaultGlobalMeshToken
@@ -420,11 +408,8 @@ func TestMeshOneWayControlIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	sharedRoom := config.DefaultGlobalMeshRoom
 	sharedTok := config.DefaultGlobalMeshToken
@@ -531,17 +516,11 @@ func TestMeshInBandSignalingBridge(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	mux1 := http.NewServeMux()
-	mux1.Handle("/signal", signal.NewServer())
-	srv1 := httptest.NewServer(mux1)
-	defer srv1.Close()
-	hub1 := "ws" + strings.TrimPrefix(srv1.URL, "http") + "/signal"
+	hub1, closeHub1 := signal.NewMemoryBus()
+	defer closeHub1()
 
-	mux2 := http.NewServeMux()
-	mux2.Handle("/signal", signal.NewServer())
-	srv2 := httptest.NewServer(mux2)
-	defer srv2.Close()
-	hub2 := "ws" + strings.TrimPrefix(srv2.URL, "http") + "/signal"
+	hub2, closeHub2 := signal.NewMemoryBus()
+	defer closeHub2()
 
 	sharedRoom := config.DefaultGlobalMeshRoom
 	sharedTok := config.DefaultGlobalMeshToken
@@ -630,11 +609,8 @@ func TestCodeOnlyModeEncryptionAndExecBlocking(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	code, err := config.GeneratePairCode()
 	if err != nil {
@@ -745,11 +721,8 @@ func TestNodeIDSanitizationExplicitAndRemote(t *testing.T) {
 	// Verify decrypted remote RealNodeID in LeaseSet is also sanitized.
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	userKey := "sanitize-remote-test-key-123"
 	nodeA := mesh.NewNode(mesh.Config{
@@ -910,11 +883,8 @@ func TestTCPFriendSSRFAndDNSRebindingControl(t *testing.T) {
 		},
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	hostNode := mesh.NewNode(mesh.Config{
 		NodeID:     "ssrf-host",
@@ -996,11 +966,8 @@ func TestTUNInboundSourceIPSpoofingRejected(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	userKey := "tun-antispoof-key-12345"
 	nodeA := mesh.NewNode(mesh.Config{
@@ -1103,11 +1070,8 @@ func TestMeshPTYSessionOwnership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	userKey := "pty-ownership-key-12345"
 	host := mesh.NewNode(mesh.Config{NodeID: "pty-host", UserKey: userKey, PrivateOnly: true, SignalURLs: []string{sigURL}}, p2p.ICEOptions{})
@@ -1182,10 +1146,8 @@ func TestMeshDirectTCPFallbackAndPFS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	srv := signal.NewServer()
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	wsURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	userKey := "direct-transport-secret-key-2026"
 	room, tok := config.DerivePrivateSignalRoom(userKey)

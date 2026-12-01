@@ -25,7 +25,7 @@ An open-source alternative to UU Remote, TeamViewer, and ZeroTier—written in G
 - **Zero-Broker Discovery & Private Room Isolation**  
   Peers locate one another without a central control plane:
   - **Local**: RFC 6762 mDNS (`224.0.0.251:5353`) paired with encrypted UDP unicast.
-  - **Global**: BitTorrent Mainline DHT and WebTorrent WSS trackers.
+  - **Global**: BitTorrent Mainline DHT (pure decentralized UDP discovery).
   - **Isolated**: When `PrivateOnly` is active (the default), signaling rooms and tokens are derived via `HMAC-SHA256` from `UserKey`, rejecting unauthenticated announcements and dials.
 
 - **Crash-Proof Multi-Tab PTY (`pty-daemon`)**  
