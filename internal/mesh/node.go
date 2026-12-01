@@ -129,9 +129,6 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		if cfg.RelayMaxStreams <= 0 {
 			cfg.RelayMaxStreams = 64
 		}
-		if ice.TURNServer != "" {
-			ice.ForceRelay = true
-		}
 		if strings.TrimSpace(cfg.NodeID) == "" && strings.TrimSpace(cfg.UserKey) == "" {
 			cfg.NodeID = "r-" + uuid.NewString()[:8]
 		}

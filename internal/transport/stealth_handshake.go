@@ -210,16 +210,11 @@ func exchangeRouteIDStealthMulti(
 	if len(linkKeys) == 0 {
 		return "", errors.New("no stealth link keys configured")
 	}
-	done := make(chan struct{})
-	defer close(done)
 	if ctx != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = conn.Close()
-			case <-done:
-			}
-		}()
+		stop := context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
+		defer stop()
 	}
 
 	peerFrame, err := conn.ReadFrame()
@@ -280,16 +275,11 @@ func exchangeRouteIDStealth(
 	isServer bool,
 	replay *nonceReplayCache,
 ) (string, error) {
-	done := make(chan struct{})
-	defer close(done)
 	if ctx != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = conn.Close()
-			case <-done:
-			}
-		}()
+		stop := context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
+		defer stop()
 	}
 
 	now := time.Now().UTC()

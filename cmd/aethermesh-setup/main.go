@@ -27,9 +27,6 @@ type seedConfig struct {
 	MeshTrustedKeys map[string]string `json:"mesh_trusted_keys,omitempty"`
 	TrustRaw        string            `json:"trust_raw,omitempty"`
 	SignalURLs      []string          `json:"signal_urls"`
-	TURNServer      string            `json:"turn_server,omitempty"`
-	TURNUser        string            `json:"turn_user,omitempty"`
-	TURNPass        string            `json:"turn_pass,omitempty"`
 	AgentListen     string            `json:"agent_listen,omitempty"`
 	AgentExit       string            `json:"agent_exit,omitempty"`
 }
@@ -195,9 +192,6 @@ func install(elevatedTask bool) error {
 		"mesh_name":         hostName,
 		"signal_url":        sigURL,
 		"signal_urls":       seed.SignalURLs,
-		"turn_server":       seed.TURNServer,
-		"turn_user":         seed.TURNUser,
-		"turn_pass":         seed.TURNPass,
 	}
 	hostCfgBytes, err := json.MarshalIndent(hostCfg, "", "  ")
 	if err != nil {
@@ -220,9 +214,6 @@ func install(elevatedTask bool) error {
 		"node_name":    strings.ToLower(hostName) + "-gui",
 		"trust_raw":    seed.TrustRaw,
 		"signal_urls":  strings.Join(seed.SignalURLs, ","),
-		"turn_server":  seed.TURNServer,
-		"turn_user":    seed.TURNUser,
-		"turn_pass":    seed.TURNPass,
 		"agent_listen": seed.AgentListen,
 		"agent_exit":   seed.AgentExit,
 	}

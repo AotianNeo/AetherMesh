@@ -42,9 +42,6 @@ type guiConfig struct {
 	NodeName    string   `json:"node_name"`
 	TrustRaw    string   `json:"trust_raw"`
 	SignalURLs  string   `json:"signal_urls"`
-	TURNServer  string   `json:"turn_server"`
-	TURNUser    string   `json:"turn_user"`
-	TURNPass    string   `json:"turn_pass"`
 	AgentListen string   `json:"agent_listen"`
 	AgentExit   string   `json:"agent_exit"`
 	DisableLAN  bool     `json:"disable_lan,omitempty"`
@@ -85,11 +82,6 @@ func loadGUIConfig() guiConfig {
 	if v := os.Getenv("AETHERMESH_SIGNALS"); v != "" && cfg.SignalURLs == "" {
 		cfg.SignalURLs = v
 	}
-	if v := os.Getenv("AETHERMESH_TURN"); v != "" && cfg.TURNServer == "" {
-		cfg.TURNServer = v
-		cfg.TURNUser = os.Getenv("AETHERMESH_TURN_USER")
-		cfg.TURNPass = os.Getenv("AETHERMESH_TURN_PASS")
-	}
 	if !cfg.DisableLAN {
 		cfg.SignalURLs = strings.Join(config.EnsureLANSignal(config.ParseSignalList(cfg.SignalURLs)), ",")
 	}
@@ -113,10 +105,6 @@ type redactedGUIConfig struct {
 	TrustRaw    string   `json:"trust_raw"`
 	HasTrustRaw bool     `json:"has_trust_raw"`
 	SignalURLs  string   `json:"signal_urls"`
-	TURNServer  string   `json:"turn_server"`
-	TURNUser    string   `json:"turn_user"`
-	TURNPass    string   `json:"turn_pass"`
-	HasTURNPass bool     `json:"has_turn_pass"`
 	AgentListen string   `json:"agent_listen"`
 	AgentExit   string   `json:"agent_exit"`
 	DisableLAN  bool     `json:"disable_lan,omitempty"`
@@ -128,8 +116,6 @@ func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
 	out := redactedGUIConfig{
 		NodeName:    cfg.NodeName,
 		SignalURLs:  cfg.SignalURLs,
-		TURNServer:  cfg.TURNServer,
-		TURNUser:    cfg.TURNUser,
 		AgentListen: cfg.AgentListen,
 		AgentExit:   cfg.AgentExit,
 		DisableLAN:  cfg.DisableLAN,
@@ -143,10 +129,6 @@ func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
 	if cfg.TrustRaw != "" {
 		out.TrustRaw = secretMask
 		out.HasTrustRaw = true
-	}
-	if cfg.TURNPass != "" {
-		out.TURNPass = secretMask
-		out.HasTURNPass = true
 	}
 	return out
 }
@@ -261,11 +243,7 @@ func (s *appState) connectMesh(cfg guiConfig) error {
 		GuardPeers:       append([]string(nil), cfg.GuardPeers...),
 		TransportMode:    "auto",
 		DirectListenAddr: ":0",
-	}, p2p.ICEOptions{
-		TURNServer: strings.TrimSpace(cfg.TURNServer),
-		TURNUser:   strings.TrimSpace(cfg.TURNUser),
-		TURNPass:   strings.TrimSpace(cfg.TURNPass),
-	})
+	}, p2p.ICEOptions{})
 
 	s.mu.Lock()
 	s.cfg = cfg
@@ -791,9 +769,6 @@ func (s *appState) routes() http.Handler {
 		}
 		if cfg.TrustRaw == secretMask {
 			cfg.TrustRaw = prevCfg.TrustRaw
-		}
-		if cfg.TURNPass == secretMask {
-			cfg.TURNPass = prevCfg.TURNPass
 		}
 		if err := s.connectMesh(cfg); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})

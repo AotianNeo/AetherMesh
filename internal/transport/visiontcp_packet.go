@@ -27,8 +27,8 @@ const (
 	arqDataPacket     = 1
 	arqAckPacket      = 2
 
-	visionTCPInitialRTO   = 150 * time.Millisecond
-	visionTCPMaxRTO       = 1200 * time.Millisecond
+	visionTCPInitialRTO   = 450 * time.Millisecond
+	visionTCPMaxRTO       = 2500 * time.Millisecond
 	visionTCPMaxRetries   = 14
 	visionTCPKeepalive    = 15 * time.Second
 	visionTCPWindowSize   = 65535
@@ -182,11 +182,12 @@ type boundPacketIO struct {
 func (b *boundPacketIO) LocalIP() net.IP { return b.localIP }
 
 type visionTCPInflight struct {
-	seq      uint32
-	payload  []byte // ARQ-wrapped segment payload
-	sentAt   time.Time
-	rto      time.Duration
-	retries  int
+	seq     uint32
+	tcpSeq  uint32
+	payload []byte // ARQ-wrapped segment payload
+	sentAt  time.Time
+	rto     time.Duration
+	retries int
 }
 
 // VisionTCPSession implements FrameConn over VisionTCP 3-way handshake + lightweight ARQ.
@@ -279,10 +280,41 @@ func (s *VisionTCPSession) sendTCP(flags uint8, opts, payload []byte) error {
 	return s.io.SendPacket(s.remoteIP, s.remotePort, pkt)
 }
 
+func (s *VisionTCPSession) sendTCPWithSeq(flags uint8, opts, payload []byte, fixedSeq uint32) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	ack := s.tcpAck
+	s.mu.Unlock()
+
+	pkt := BuildTCPPacket(s.io.LocalIP(), s.remoteIP, TCPPacket{
+		SrcPort: s.io.LocalPort(),
+		DstPort: s.remotePort,
+		Seq:     fixedSeq,
+		Ack:     ack,
+		Flags:   flags,
+		Window:  visionTCPWindowSize,
+		Options: opts,
+		Payload: payload,
+	})
+	return s.io.SendPacket(s.remoteIP, s.remotePort, pkt)
+}
+
 // DialHandshake performs client-side VisionTCP 3-way handshake (SYN -> SYN-ACK -> ACK).
 func (s *VisionTCPSession) DialHandshake(ctx context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	synSeq := s.tcpSeq
+	s.tcpSeq++
+	s.mu.Unlock()
+
 	for attempt := 0; attempt < 6; attempt++ {
-		if err := s.sendTCP(FlagSYN, synTCPOptions(), nil); err != nil {
+		if err := s.sendTCPWithSeq(FlagSYN, synTCPOptions(), nil, synSeq); err != nil {
 			_ = s.Close()
 			return err
 		}
@@ -351,7 +383,10 @@ func (s *VisionTCPSession) HandlePacket(p TCPPacket) {
 	}
 
 	if len(p.Payload) > 0 {
-		s.tcpAck = p.Seq + uint32(len(p.Payload))
+		nextAck := p.Seq + uint32(len(p.Payload))
+		if int32(nextAck-s.tcpAck) > 0 {
+			s.tcpAck = nextAck
+		}
 	}
 	s.mu.Unlock()
 
@@ -439,7 +474,11 @@ func (s *VisionTCPSession) maintenanceLoop() {
 		case <-s.doneCh:
 			return
 		case now := <-retransmitTick.C:
-			var toResend [][]byte
+			type resendItem struct {
+				tcpSeq  uint32
+				payload []byte
+			}
+			var toResend []resendItem
 			var fatal bool
 			s.mu.Lock()
 			for _, item := range s.inflight {
@@ -454,7 +493,7 @@ func (s *VisionTCPSession) maintenanceLoop() {
 					if item.rto > visionTCPMaxRTO {
 						item.rto = visionTCPMaxRTO
 					}
-					toResend = append(toResend, item.payload)
+					toResend = append(toResend, resendItem{tcpSeq: item.tcpSeq, payload: item.payload})
 				}
 			}
 			s.mu.Unlock()
@@ -462,8 +501,8 @@ func (s *VisionTCPSession) maintenanceLoop() {
 				_ = s.Close()
 				return
 			}
-			for _, pl := range toResend {
-				_ = s.sendTCP(FlagPSH|FlagACK, nil, pl)
+			for _, item := range toResend {
+				_ = s.sendTCPWithSeq(FlagPSH|FlagACK, nil, item.payload, item.tcpSeq)
 			}
 		case <-keepaliveTimer.C:
 			s.mu.Lock()
@@ -537,15 +576,19 @@ func (s *VisionTCPSession) Write(p []byte) (int, error) {
 				binary.BigEndian.PutUint32(pkt[6:10], ackVal)
 				copy(pkt[arqHeaderLen:], chunk)
 
+				tcpSeq := s.tcpSeq
+				s.tcpSeq += uint32(len(pkt))
+
 				s.inflight[seq] = &visionTCPInflight{
 					seq:     seq,
+					tcpSeq:  tcpSeq,
 					payload: pkt,
 					sentAt:  time.Now(),
 					rto:     visionTCPInitialRTO,
 				}
 				s.mu.Unlock()
 
-				if err := s.sendTCP(FlagPSH|FlagACK, nil, pkt); err != nil {
+				if err := s.sendTCPWithSeq(FlagPSH|FlagACK, nil, pkt, tcpSeq); err != nil {
 					return total, err
 				}
 				total += chunkLen

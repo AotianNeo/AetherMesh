@@ -114,11 +114,7 @@ func cmdMesh(args []string) error {
 		token = pc.Token
 	}
 
-	ice := p2p.ICEOptions{
-		TURNServer: os.Getenv("AETHERMESH_TURN"),
-		TURNUser:   os.Getenv("AETHERMESH_TURN_USER"),
-		TURNPass:   os.Getenv("AETHERMESH_TURN_PASS"),
-	}
+	ice := p2p.ICEOptions{}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

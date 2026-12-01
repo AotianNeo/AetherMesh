@@ -37,14 +37,10 @@ func pickRandomSTUNServers(pool []string, n int) []string {
 	return shuffled[:n]
 }
 
-// ICEOptions configures ICE STUN/TURN servers for NAT traversal.
+// ICEOptions configures ICE STUN servers for NAT traversal.
 type ICEOptions struct {
 	STUNServers []string
 	DisableSTUN bool
-	TURNServer  string
-	TURNUser    string
-	TURNPass    string
-	ForceRelay  bool // When true with TURNServer, restricts ICE candidates to TURN relay only
 }
 
 func (o ICEOptions) toWebRTCConfig() webrtc.Configuration {
@@ -56,37 +52,7 @@ func (o ICEOptions) toWebRTCConfig() webrtc.Configuration {
 		}
 		servers = append(servers, webrtc.ICEServer{URLs: stuns})
 	}
-	if o.TURNServer != "" {
-		urls := []string{o.TURNServer}
-		// If user passed plain turn:host:port without transport, offer both UDP and TCP
-		// so symmetric NAT and UDP-restricted cellular/corporate networks both succeed.
-		if !containsTransport(o.TURNServer) {
-			urls = []string{
-				o.TURNServer + "?transport=udp",
-				o.TURNServer + "?transport=tcp",
-			}
-		}
-		servers = append(servers, webrtc.ICEServer{
-			URLs:           urls,
-			Username:       o.TURNUser,
-			Credential:     o.TURNPass,
-			CredentialType: webrtc.ICECredentialTypePassword,
-		})
-	}
-	cfg := webrtc.Configuration{
+	return webrtc.Configuration{
 		ICEServers: servers,
 	}
-	if o.ForceRelay && o.TURNServer != "" {
-		cfg.ICETransportPolicy = webrtc.ICETransportPolicyRelay
-	}
-	return cfg
-}
-
-func containsTransport(u string) bool {
-	for i := 0; i+10 <= len(u); i++ {
-		if u[i:i+10] == "transport=" {
-			return true
-		}
-	}
-	return false
 }

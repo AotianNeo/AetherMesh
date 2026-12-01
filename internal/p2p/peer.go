@@ -500,7 +500,7 @@ func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID 
 		diag := strings.Join(localCandDiag, ", ")
 		candMu.Unlock()
 		_ = tunnel.Close()
-		return nil, fmt.Errorf("NAT hole-punching failed (ICE state=%s, local_candidates=[%s]); if both sides are behind symmetric NAT, configure a TURN server", st, diag)
+		return nil, fmt.Errorf("NAT hole-punching failed (ICE state=%s, local_candidates=[%s]); deploy a public VPS Mesh relay node for multi-hop forwarding", st, diag)
 	case <-dialCtx.Done():
 		iceState := pc.ICEConnectionState().String()
 		candMu.Lock()

@@ -549,17 +549,6 @@
                 <span>隐藏中继身份（隐身模式 — 零入站监听端口，不向对端列表暴露身份与地址）</span>
               </label>
             </div>
-            <div class="field">
-              <label>TURN 兜底服务器 (可选)</label>
-              <input id="cfgTurn" class="input input-mono" />
-            </div>
-            <div class="field">
-              <label>TURN 账号 / 密码</label>
-              <div style="display:flex;gap:8px;">
-                <input id="cfgTurnUser" class="input input-mono" placeholder="user" />
-                <input id="cfgTurnPass" type="password" class="input input-mono" placeholder="pass" />
-              </div>
-            </div>
           </div>
           <div style="margin-top:16px;display:flex;gap:10px;align-items:center;justify-content:space-between;">
             <button class="btn btn-primary" onclick="saveAndReconnect()">保存并重新连接</button>
@@ -680,9 +669,6 @@ async function saveAndReconnect() {
     node_name: document.getElementById('cfgName').value.trim(),
     trust_raw: document.getElementById('cfgTrust').value.trim(),
     signal_urls: document.getElementById('cfgSignals').value.trim(),
-    turn_server: document.getElementById('cfgTurn').value.trim(),
-    turn_user: document.getElementById('cfgTurnUser').value.trim(),
-    turn_pass: document.getElementById('cfgTurnPass').value.trim(),
     agent_listen: document.getElementById('cfgAgentListen').value.trim() || '127.0.0.1:10808',
     agent_exit: state.agent_exit || (state.config && state.config.agent_exit) || '',
     disable_lan: !!document.getElementById('cfgDisableLAN').checked,
@@ -1419,7 +1405,6 @@ function render() {
     settingsLoaded = true;
     const cfgKeyEl = document.getElementById('cfgKey');
     const cfgTrustEl = document.getElementById('cfgTrust');
-    const cfgTurnPassEl = document.getElementById('cfgTurnPass');
     cfgKeyEl.value = state.config.user_key || '';
     if (state.config.has_user_key) {
       cfgKeyEl.placeholder = '已配置密钥（保持 *** 不变）';
@@ -1430,12 +1415,6 @@ function render() {
       cfgTrustEl.placeholder = '已配置受控密钥（保持 *** 不变）';
     }
     document.getElementById('cfgSignals').value = state.config.signal_urls || '';
-    document.getElementById('cfgTurn').value = state.config.turn_server || '';
-    document.getElementById('cfgTurnUser').value = state.config.turn_user || '';
-    cfgTurnPassEl.value = state.config.turn_pass || '';
-    if (state.config.has_turn_pass) {
-      cfgTurnPassEl.placeholder = '已配置密码（保持 *** 不变）';
-    }
     document.getElementById('cfgAgentListen').value = state.config.agent_listen || '127.0.0.1:10808';
     document.getElementById('cfgDisableLAN').checked = !!state.config.disable_lan;
     document.getElementById('cfgHideRelay').checked = !!state.config.hide_relay;

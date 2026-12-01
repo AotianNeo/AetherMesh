@@ -32,7 +32,6 @@ import (
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
-	"aethermesh/internal/relay"
 	"aethermesh/internal/tun"
 	"aethermesh/internal/winplatform"
 )
@@ -90,8 +89,6 @@ func main() {
 		err = cmdShell(args)
 	case "mcp":
 		err = cmdMCP(args)
-	case "relay":
-		err = cmdRelay(args)
 	case "mesh":
 		err = cmdMesh(args)
 	case "ota":
@@ -182,9 +179,9 @@ func printUsage() {
     aethermesh ota sign --version <VER> [--dir dist] [--key <PRIV_PATH>] [--out manifest.json]
         为 dist 目录下的跨平台构建产物生成并签名 OTA Manifest
 
-  自建 TURN 中继 / Mesh Agent:
-    aethermesh relay --public-ip <SERVER_IP> --user <USER> --pass <PASS> [--mesh-code <CODE>]
-        在公网服务器上启动 TURN 中继 + Mesh Agent
+  公网 VPS 纯 Mesh 中继端:
+    aethermesh mesh join --key <USER_KEY> --relay-only --direct-listen :9528 --direct-addr <SERVER_IP>:9528
+        在公网 VPS 上启动零知识加密中继端，自动为跨 NAT 对等端提供多跳转发
 `)
 }
 
@@ -197,9 +194,6 @@ func cmdHost(args []string) error {
 	meshNameFlag := fs.String("mesh-name", os.Getenv("AETHER_MESH_NAME"), "optional Mesh node ID")
 	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT signaling channel")
 	sigURL := fs.String("signal", "", "override signaling URL")
-	turnURL := fs.String("turn", os.Getenv("AETHERMESH_TURN"), "optional TURN server URL")
-	turnUser := fs.String("turn-user", os.Getenv("AETHERMESH_TURN_USER"), "optional TURN username")
-	turnPass := fs.String("turn-pass", os.Getenv("AETHERMESH_TURN_PASS"), "optional TURN password")
 	_ = fs.Parse(args)
 
 	cfg, err := config.LoadOrCreateHostConfig(*cfgPath)
@@ -243,11 +237,6 @@ func cmdHost(args []string) error {
 	}
 	if *noBT {
 		_ = os.Setenv("AETHER_NO_BT", "1")
-	}
-	if *turnURL != "" {
-		cfg.TURNServer = *turnURL
-		cfg.TURNUser = *turnUser
-		cfg.TURNPass = *turnPass
 	}
 
 	pairStr := cfg.PairCode().String()
@@ -314,7 +303,7 @@ func cmdUpgrade(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -385,7 +374,7 @@ func cmdUninstall(args []string) error {
 	return nil
 }
 
-func parseDialOptions(codeStr, sigURL, turnURL, turnUser, turnPass string, timeoutSec int) (p2p.DialOptions, error) {
+func parseDialOptions(codeStr, sigURL string, timeoutSec int) (p2p.DialOptions, error) {
 	parsed, err := config.ParsePairCode(codeStr)
 	if err != nil {
 		return p2p.DialOptions{}, err
@@ -410,32 +399,19 @@ func parseDialOptions(codeStr, sigURL, turnURL, turnUser, turnPass string, timeo
 		Room:       parsed.Room,
 		Token:      parsed.Token,
 		Timeout:    time.Duration(timeoutSec) * time.Second,
-		ICE: p2p.ICEOptions{
-			TURNServer: turnURL,
-			TURNUser:   turnUser,
-			TURNPass:   turnPass,
-		},
+		ICE:        p2p.ICEOptions{},
 	}, nil
 }
 
-func openClient(ctx context.Context, codeStr, sigURL, sockPath, turnURL, turnUser, turnPass string) (*daemon.Client, error) {
+func openClient(ctx context.Context, codeStr, sigURL, sockPath string) (*daemon.Client, error) {
 	if codeStr == "" {
 		codeStr = os.Getenv("AETHERMESH_CODE")
 	}
 	if sigURL == "" {
 		sigURL = os.Getenv("AETHERMESH_SIGNAL")
 	}
-	if turnURL == "" {
-		turnURL = os.Getenv("AETHERMESH_TURN")
-	}
-	if turnUser == "" {
-		turnUser = os.Getenv("AETHERMESH_TURN_USER")
-	}
-	if turnPass == "" {
-		turnPass = os.Getenv("AETHERMESH_TURN_PASS")
-	}
 	if codeStr != "" && sockPath == "" {
-		opts, err := parseDialOptions(codeStr, sigURL, turnURL, turnUser, turnPass, 30)
+		opts, err := parseDialOptions(codeStr, sigURL, 30)
 		if err != nil {
 			return nil, err
 		}
@@ -449,15 +425,12 @@ func cmdConnect(args []string) error {
 	codeFlag := fs.String("code", os.Getenv("AETHERMESH_CODE"), "pair code from Windows host")
 	sigURL := fs.String("signal", os.Getenv("AETHERMESH_SIGNAL"), "signaling URL")
 	sockPath := fs.String("socket", daemon.DefaultSocketPath(), "local Unix socket path")
-	turnURL := fs.String("turn", os.Getenv("AETHERMESH_TURN"), "optional TURN server URL")
-	turnUser := fs.String("turn-user", os.Getenv("AETHERMESH_TURN_USER"), "optional TURN username")
-	turnPass := fs.String("turn-pass", os.Getenv("AETHERMESH_TURN_PASS"), "optional TURN password")
 	_ = fs.Parse(args)
 
 	if *codeFlag == "" {
 		return fmt.Errorf("--code is required (or set AETHERMESH_CODE)")
 	}
-	opts, err := parseDialOptions(*codeFlag, *sigURL, *turnURL, *turnUser, *turnPass, 30)
+	opts, err := parseDialOptions(*codeFlag, *sigURL, 30)
 	if err != nil {
 		return err
 	}
@@ -488,7 +461,7 @@ func cmdExec(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec+40)*time.Second)
 	defer cancel()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -539,7 +512,7 @@ func cmdSysInfo(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -579,7 +552,7 @@ func cmdUpload(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -613,7 +586,7 @@ func cmdDownload(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -653,7 +626,7 @@ func cmdLS(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -688,7 +661,7 @@ func cmdShell(args []string) error {
 	_ = fs.Parse(args)
 
 	ctx := context.Background()
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -776,9 +749,6 @@ func cmdMCP(args []string) error {
 	codeFlag := fs.String("code", os.Getenv("AETHERMESH_CODE"), "pair code (if omitted, connects via local daemon socket)")
 	sigURL := fs.String("signal", os.Getenv("AETHERMESH_SIGNAL"), "signaling URL")
 	sockPath := fs.String("socket", daemon.DefaultSocketPath(), "local daemon socket path")
-	turnURL := fs.String("turn", os.Getenv("AETHERMESH_TURN"), "optional TURN server URL")
-	turnUser := fs.String("turn-user", os.Getenv("AETHERMESH_TURN_USER"), "optional TURN username")
-	turnPass := fs.String("turn-pass", os.Getenv("AETHERMESH_TURN_PASS"), "optional TURN password")
 	allowWrite := fs.Bool("allow-write", false, "enable mutating win_write_file MCP tool (read-only by default)")
 	allowExec := fs.Bool("allow-exec", false, "enable win_exec and shell session MCP tools (read-only by default)")
 	_ = fs.Parse(args)
@@ -792,7 +762,7 @@ func cmdMCP(args []string) error {
 		AllowExec:  *allowExec,
 	}
 	if *codeFlag != "" {
-		dialOpts, err := parseDialOptions(*codeFlag, *sigURL, *turnURL, *turnUser, *turnPass, 30)
+		dialOpts, err := parseDialOptions(*codeFlag, *sigURL, 30)
 		if err != nil {
 			return err
 		}
@@ -802,68 +772,6 @@ func cmdMCP(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return mcpserver.Run(ctx, opts)
-}
-
-func cmdRelay(args []string) error {
-	fs := flag.NewFlagSet("relay", flag.ExitOnError)
-	pubIP := fs.String("public-ip", "", "public IPv4 address of this VPS")
-	turnPort := fs.Int("turn-port", 3478, "TURN UDP/TCP listening port")
-	user := fs.String("user", "aethermesh", "TURN username")
-	pass := fs.String("pass", "", "TURN password")
-	realm := fs.String("realm", "aethermesh", "TURN realm")
-	minPort := fs.Int("min-port", 49152, "TURN relay min UDP port")
-	maxPort := fs.Int("max-port", 65535, "TURN relay max UDP port")
-	meshCode := fs.String("mesh-code", "", "optional pair code to also join the Mesh network as a public relay node")
-	meshName := fs.String("mesh-name", "vps-relay", "Mesh node ID when --mesh-code is set")
-	meshSignals := fs.String("mesh-signals", "", "optional comma-separated signaling URLs for Mesh node")
-	relayOnly := fs.Bool("relay-only", true, "when joined to Mesh, only relay traffic and disallow local command execution")
-	noBT := fs.Bool("no-bt", true, "disable BitTorrent DHT traffic on VPS relay (default true)")
-	_ = fs.Parse(args)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if *meshCode != "" {
-		parsed, err := config.ParsePairCode(*meshCode)
-		if err != nil {
-			return fmt.Errorf("invalid --mesh-code: %w", err)
-		}
-		var sigURLs []string
-		if *meshSignals != "" {
-			sigURLs = config.ParseSignalList(*meshSignals)
-		} else {
-			sigURLs = append(sigURLs, config.DefaultSignalURLs...)
-		}
-		sigURLs = config.FilterSignalURLs(sigURLs, *noBT)
-		go func() {
-			time.Sleep(800 * time.Millisecond)
-			node := mesh.NewNode(mesh.Config{
-				NodeID:     *meshName,
-				Room:       parsed.Room,
-				Token:      parsed.Token,
-				SignalURLs: sigURLs,
-				CanRelay:   true,
-				RelayOnly:  *relayOnly,
-			}, p2p.ICEOptions{})
-			if err := node.Start(ctx); err != nil {
-				log.Printf("[relay] embedded Mesh node start failed: %v", err)
-				return
-			}
-			log.Printf("[relay] embedded Mesh node %q active (relay_only=%v, signals=%v)", node.NodeID(), *relayOnly, sigURLs)
-			<-ctx.Done()
-			_ = node.Close()
-		}()
-	}
-
-	return relay.Run(ctx, relay.Config{
-		PublicIP: *pubIP,
-		TurnPort: *turnPort,
-		Username: *user,
-		Password: *pass,
-		Realm:    *realm,
-		MinPort:  uint16(*minPort),
-		MaxPort:  uint16(*maxPort),
-	})
 }
 
 func cmdMesh(args []string) error {
@@ -942,11 +850,7 @@ func cmdMesh(args []string) error {
 			TransportMode:    strings.TrimSpace(*transportFlag),
 			DirectListenAddr: strings.TrimSpace(*directListen),
 			DirectAddrs:      config.ParseSignalList(*directAddr),
-		}, p2p.ICEOptions{
-			TURNServer: os.Getenv("AETHERMESH_TURN"),
-			TURNUser:   os.Getenv("AETHERMESH_TURN_USER"),
-			TURNPass:   os.Getenv("AETHERMESH_TURN_PASS"),
-		})
+		}, p2p.ICEOptions{})
 		if err := node.Start(ctx); err != nil {
 			return err
 		}
@@ -1476,7 +1380,7 @@ func cmdForward(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}
@@ -1517,7 +1421,7 @@ func cmdAgent(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath, "", "", "")
+	cli, err := openClient(ctx, *codeFlag, *sigURL, *sockPath)
 	if err != nil {
 		return err
 	}

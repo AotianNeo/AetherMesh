@@ -207,9 +207,6 @@ type HostConfig struct {
 	SignalURL   string   `json:"signal_url,omitempty"`
 	SignalURLs  []string `json:"signal_urls,omitempty"`
 	STUNServers []string `json:"stun_servers,omitempty"`
-	TURNServer  string   `json:"turn_server,omitempty"`
-	TURNUser    string   `json:"turn_user,omitempty"`
-	TURNPass    string   `json:"turn_pass,omitempty"`
 }
 
 // EffectiveSignalURLs returns the deduplicated ordered list of active signaling channels.
