@@ -1167,6 +1167,9 @@ func filterAdvertisedInterfaceIPs(ifAddrs []net.Addr, tcpPort int) []string {
 			continue
 		}
 		if v4 := ip.To4(); v4 != nil {
+			if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+				continue
+			}
 			if isPublicRoutableIP(v4) {
 				push(&pubV4, v4)
 			} else {

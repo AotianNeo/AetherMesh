@@ -86,8 +86,8 @@ type darwinRawSocketIO struct {
 	manageRST bool
 
 	mu        sync.Mutex
-	sessions  map[string]*VisionTCPSession
-	acceptCh  chan *VisionTCPSession
+	sessions  map[string]*VisionTCPConn
+	acceptCh  chan *VisionTCPConn
 	closeOnce sync.Once
 	doneCh    chan struct{}
 }
@@ -100,31 +100,155 @@ func bpfIoctl(fd int, req uintptr, ptr unsafe.Pointer) error {
 	return nil
 }
 
-func selectDarwinBPFInterfaces(targetIP net.IP) []string {
+func isVirtualTunnelInterfaceName(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "tun") ||
+		strings.HasPrefix(lower, "ppp") ||
+		strings.HasPrefix(lower, "wg") ||
+		strings.HasPrefix(lower, "tailscale") ||
+		strings.HasPrefix(lower, "gif") ||
+		strings.HasPrefix(lower, "stf")
+}
+
+func isBenchmarkTUNIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+}
+
+func findInterfaceByIP(target net.IP) (string, bool) {
+	if target == nil || target.IsUnspecified() {
+		return "", false
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", false
+	}
+	for _, ifc := range ifaces {
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip != nil && ip.Equal(target) {
+				return ifc.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
+func pickUsableAddrOnInterface(ifName string, isV6 bool) net.IP {
+	ifc, err := net.InterfaceByName(ifName)
+	if err != nil || ifc.Flags&net.FlagUp == 0 {
+		return nil
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			continue
+		}
+		if isBenchmarkTUNIP(ip) {
+			continue
+		}
+		if isV6 {
+			if ip.To4() == nil && ip.IsGlobalUnicast() {
+				return ip.To16()
+			}
+		} else {
+			if v4 := ip.To4(); v4 != nil {
+				return v4
+			}
+		}
+	}
+	return nil
+}
+
+func darwinDefaultRouteInterface(isV6 bool) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	args := []string{"-n", "get", "default"}
+	if isV6 {
+		args = []string{"-n", "get", "-inet6", "default"}
+	}
+	out, err := exec.CommandContext(ctx, "/sbin/route", args...).Output()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "interface:") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "interface:"))
+		}
+	}
+	return ""
+}
+
+func selectDarwinPhysicalEgress(dst net.IP, isV6 bool) (net.IP, string, error) {
+	if dst != nil && dst.IsLoopback() {
+		if isV6 {
+			return net.IPv6loopback, "lo0", nil
+		}
+		return net.IPv4(127, 0, 0, 1).To4(), "lo0", nil
+	}
+
+	candIP := outboundLocalIP(dst)
+	if candIP != nil && !candIP.IsLoopback() && !isBenchmarkTUNIP(candIP) {
+		if ifName, ok := findInterfaceByIP(candIP); ok && !isVirtualTunnelInterfaceName(ifName) {
+			return candIP, ifName, nil
+		}
+	}
+
+	if defIf := darwinDefaultRouteInterface(isV6); defIf != "" && !isVirtualTunnelInterfaceName(defIf) {
+		if physIP := pickUsableAddrOnInterface(defIf, isV6); physIP != nil {
+			return physIP, defIf, nil
+		}
+	}
+
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, ifc := range ifaces {
+			if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagRunning == 0 {
+				continue
+			}
+			if !strings.HasPrefix(ifc.Name, "en") || isVirtualTunnelInterfaceName(ifc.Name) {
+				continue
+			}
+			if physIP := pickUsableAddrOnInterface(ifc.Name, isV6); physIP != nil {
+				return physIP, ifc.Name, nil
+			}
+		}
+	}
+	return nil, "", ErrVisionTCPNotSupported
+}
+
+func selectDarwinBPFInterfaces(targetIP net.IP, boundIf string) []string {
+	if boundIf != "" && !isVirtualTunnelInterfaceName(boundIf) {
+		return []string{boundIf}
+	}
 	if targetIP != nil && !targetIP.IsUnspecified() {
 		if targetIP.IsLoopback() {
 			return []string{"lo0"}
 		}
-		ifaces, err := net.Interfaces()
-		if err == nil {
-			for _, ifc := range ifaces {
-				addrs, aerr := ifc.Addrs()
-				if aerr != nil {
-					continue
-				}
-				for _, a := range addrs {
-					var ip net.IP
-					switch v := a.(type) {
-					case *net.IPNet:
-						ip = v.IP
-					case *net.IPAddr:
-						ip = v.IP
-					}
-					if ip != nil && ip.Equal(targetIP) {
-						return []string{ifc.Name}
-					}
-				}
-			}
+		if ifName, ok := findInterfaceByIP(targetIP); ok && !isVirtualTunnelInterfaceName(ifName) {
+			return []string{ifName}
 		}
 	}
 
@@ -145,12 +269,10 @@ func selectDarwinBPFInterfaces(targetIP net.IP) []string {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagRunning == 0 {
 			continue
 		}
-		if strings.HasPrefix(ifc.Name, "utun") ||
+		if isVirtualTunnelInterfaceName(ifc.Name) ||
 			strings.HasPrefix(ifc.Name, "awdl") ||
 			strings.HasPrefix(ifc.Name, "llw") ||
 			strings.HasPrefix(ifc.Name, "anpi") ||
-			strings.HasPrefix(ifc.Name, "gif") ||
-			strings.HasPrefix(ifc.Name, "stf") ||
 			strings.HasPrefix(ifc.Name, "ap") {
 			continue
 		}
@@ -167,7 +289,7 @@ func selectDarwinBPFInterfaces(targetIP net.IP) []string {
 			case *net.IPAddr:
 				ip = v.IP
 			}
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || isBenchmarkTUNIP(ip) {
 				continue
 			}
 			if v4 := ip.To4(); v4 != nil || (ip.To16() != nil && ip.IsGlobalUnicast()) {
@@ -294,7 +416,7 @@ func openDarwinBPF(ifName string, dstPort uint16) (darwinBPFReader, error) {
 	return darwinBPFReader{fd: fd, bufLen: int(bufLen), dlt: dlt}, nil
 }
 
-func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.IP, wantV4, wantV6, manageRST bool) (*darwinRawSocketIO, error) {
+func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.IP, boundIf string, wantV4, wantV6, manageRST bool) (*darwinRawSocketIO, error) {
 	fd4, fd6 := -1, -1
 	if wantV4 {
 		f, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
@@ -309,7 +431,6 @@ func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.I
 			if fd4 < 0 {
 				return nil, fmt.Errorf("open darwin raw ipv6 tcp socket: %w", err)
 			}
-			// Gracefully continue with IPv4 only when IPv6 raw socket is unavailable.
 		} else {
 			fd6 = f
 		}
@@ -321,6 +442,27 @@ func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.I
 		}
 		if fd6 >= 0 {
 			_ = syscall.Close(fd6)
+		}
+	}
+
+	if boundIf != "" && boundIf != "lo0" {
+		ifc, err := net.InterfaceByName(boundIf)
+		if err != nil {
+			cleanupFds()
+			return nil, fmt.Errorf("lookup physical interface %s: %w", boundIf, err)
+		}
+		if fd4 >= 0 {
+			if err := syscall.SetsockoptInt(fd4, syscall.IPPROTO_IP, syscall.IP_BOUND_IF, ifc.Index); err != nil {
+				cleanupFds()
+				return nil, fmt.Errorf("bind raw ipv4 socket to %s: %w", boundIf, err)
+			}
+		}
+		if fd6 >= 0 {
+			const ipv6BoundIf = 125 // IPV6_BOUND_IF on Darwin XNU
+			if err := syscall.SetsockoptInt(fd6, syscall.IPPROTO_IPV6, ipv6BoundIf, ifc.Index); err != nil {
+				cleanupFds()
+				return nil, fmt.Errorf("bind raw ipv6 socket to %s: %w", boundIf, err)
+			}
 		}
 	}
 
@@ -338,7 +480,7 @@ func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.I
 		_ = pc.Close()
 	}
 
-	ifaces := selectDarwinBPFInterfaces(targetIP)
+	ifaces := selectDarwinBPFInterfaces(targetIP, boundIf)
 	var bpfs []darwinBPFReader
 	for _, ifName := range ifaces {
 		r, berr := openDarwinBPF(ifName, port)
@@ -368,8 +510,8 @@ func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.I
 		localPort: port,
 		pfAnchor:  fmt.Sprintf("com.apple/aethermesh_vtcp_%d", port),
 		manageRST: manageRST,
-		sessions:  make(map[string]*VisionTCPSession),
-		acceptCh:  make(chan *VisionTCPSession, 64),
+		sessions:  make(map[string]*VisionTCPConn),
+		acceptCh:  make(chan *VisionTCPConn, 64),
 		doneCh:    make(chan struct{}),
 	}
 	if manageRST {
@@ -379,6 +521,14 @@ func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.I
 		go ioObj.readBPFLoop(b)
 	}
 	return ioObj, nil
+}
+
+func (d *darwinRawSocketIO) removeSession(key string, conn *VisionTCPConn) {
+	d.mu.Lock()
+	if d.sessions != nil && d.sessions[key] == conn {
+		delete(d.sessions, key)
+	}
+	d.mu.Unlock()
 }
 
 func (d *darwinRawSocketIO) LocalIP() net.IP {
@@ -565,7 +715,10 @@ func (d *darwinRawSocketIO) handleBPFFrame(frame []byte, dlt uint32) {
 
 	if pkt.Flags&FlagSYN != 0 && pkt.Flags&FlagACK == 0 {
 		pio := &boundPacketIO{PacketIO: d, localIP: dstIP}
-		ns := NewVisionTCPSession(pio, srcIP, pkt.SrcPort, false)
+		var ns *VisionTCPConn
+		ns = NewVisionTCPConn(pio, srcIP, pkt.SrcPort, false, func() {
+			d.removeSession(key, ns)
+		})
 		d.mu.Lock()
 		if d.sessions != nil && d.sessions[key] == nil && len(d.sessions) < 256 {
 			d.sessions[key] = ns
@@ -604,7 +757,7 @@ func (d *darwinRawSocketIO) removeRSTSuppression() {
 }
 
 func (d *darwinRawSocketIO) Close() error {
-	var sessions []*VisionTCPSession
+	var sessions []*VisionTCPConn
 	d.closeOnce.Do(func() {
 		close(d.doneCh)
 		if d.manageRST {
@@ -620,7 +773,7 @@ func (d *darwinRawSocketIO) Close() error {
 			_ = syscall.Close(b.fd)
 		}
 		d.mu.Lock()
-		sessions = make([]*VisionTCPSession, 0, len(d.sessions))
+		sessions = make([]*VisionTCPConn, 0, len(d.sessions))
 		for _, s := range d.sessions {
 			sessions = append(sessions, s)
 		}
@@ -640,13 +793,30 @@ type VisionTCPListener struct {
 
 func (f *VisionTCPListener) Port() uint16 { return f.raw.LocalPort() }
 
-func (f *VisionTCPListener) Accept() (FrameConn, error) {
+// AcceptConn returns the next raw stateless VisionTCPConn datagram connection.
+func (f *VisionTCPListener) AcceptConn() (*VisionTCPConn, error) {
 	select {
 	case s := <-f.raw.acceptCh:
 		return s, nil
 	case <-f.raw.doneCh:
 		return nil, net.ErrClosed
 	}
+}
+
+// Accept returns the next VisionTCP connection upgraded with an SCTP FrameConn.
+func (f *VisionTCPListener) Accept() (FrameConn, error) {
+	rawConn, err := f.AcceptConn()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fc, err := acceptSCTPFrameConn(ctx, rawConn, rawConn.LocalAddr(), rawConn.RemoteAddr())
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	return fc, nil
 }
 
 func (f *VisionTCPListener) Close() error { return f.raw.Close() }
@@ -684,23 +854,36 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 		}
 	} else {
 		if wantV4 {
-			local4 = outboundLocalIP(net.IPv4(8, 8, 8, 8))
+			if ip4, _, perr := selectDarwinPhysicalEgress(net.IPv4(8, 8, 8, 8), false); perr == nil {
+				local4 = ip4
+			} else {
+				local4 = outboundLocalIP(net.IPv4(8, 8, 8, 8))
+			}
 		}
 		if wantV6 {
-			local6 = outboundLocalIP(net.ParseIP("2001:4860:4860::8888"))
+			if ip6, _, perr := selectDarwinPhysicalEgress(net.ParseIP("2001:4860:4860::8888"), true); perr == nil {
+				local6 = ip6
+			} else {
+				local6 = outboundLocalIP(net.ParseIP("2001:4860:4860::8888"))
+			}
 		}
 	}
 
-	raw, err := newDarwinRawSocketIO(local4, local6, uint16(p), targetIP, wantV4, wantV6, true)
+	raw, err := newDarwinRawSocketIO(local4, local6, uint16(p), targetIP, "", wantV4, wantV6, true)
 	if err != nil {
 		return nil, err
 	}
 	return &VisionTCPListener{raw: raw}, nil
 }
 
-// DialVisionTCP opens an outbound VisionTCP connection on macOS and exchanges RouteIDs.
-func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
-	return DialVisionTCPWithKey(ctx, addr, localRouteID, nil)
+// ListenVisionTCPPacketConn exposes a standard net.PacketConn over macOS VisionTCP.
+func ListenVisionTCPPacketConn(addr string) (*VisionTCPPacketConn, error) {
+	ln, err := ListenVisionTCP(addr)
+	if err != nil {
+		return nil, err
+	}
+	laddr := &net.TCPAddr{IP: ln.raw.LocalIP(), Port: int(ln.Port())}
+	return NewVisionTCPPacketConn(laddr, ln.AcceptConn, DialVisionTCPConn, ln.Close), nil
 }
 
 func resolveVisionTargetIP(ctx context.Context, host string) (net.IP, bool, error) {
@@ -725,31 +908,32 @@ func resolveVisionTargetIP(ctx context.Context, host string) (net.IP, bool, erro
 	return v6, true, nil
 }
 
-// DialVisionTCPWithKey opens an outbound IPv4 or IPv6 VisionTCP connection on macOS with optional stealth LinkKey.
-func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKey []byte) (FrameConn, string, error) {
+// DialVisionTCPConn opens an outbound stateless VisionTCPConn datagram connection on macOS,
+// binding the raw socket directly to the physical egress interface when default routes point to a TUN.
+func DialVisionTCPConn(ctx context.Context, addr string) (*VisionTCPConn, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
-		return nil, "", fmt.Errorf("invalid visiontcp port: %s", portStr)
+		return nil, fmt.Errorf("invalid visiontcp port: %s", portStr)
 	}
 	dstIP, isV6, err := resolveVisionTargetIP(ctx, host)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if isV6 {
 		if !VisionTCPv6Supported() {
-			return nil, "", ErrVisionTCPNotSupported
+			return nil, ErrVisionTCPNotSupported
 		}
 	} else if !VisionTCPSupported() {
-		return nil, "", ErrVisionTCPNotSupported
+		return nil, ErrVisionTCPNotSupported
 	}
 
-	localIP := outboundLocalIP(dstIP)
-	if isDarwinTUNInterfaceIP(localIP) {
-		return nil, "", ErrVisionTCPNotSupported
+	localIP, boundIf, err := selectDarwinPhysicalEgress(dstIP, isV6)
+	if err != nil {
+		return nil, err
 	}
 	var local4, local6 net.IP
 	if isV6 {
@@ -757,32 +941,66 @@ func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKe
 	} else {
 		local4 = localIP
 	}
-	raw, err := newDarwinRawSocketIO(local4, local6, 0, localIP, !isV6, isV6, true)
+	raw, err := newDarwinRawSocketIO(local4, local6, 0, localIP, boundIf, !isV6, isV6, true)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	sess := NewVisionTCPSession(raw, dstIP, uint16(port), true)
+
 	key := net.JoinHostPort(dstIP.String(), strconv.Itoa(port))
+	var conn *VisionTCPConn
+	conn = NewVisionTCPConn(raw, dstIP, uint16(port), true, func() {
+		raw.removeSession(key, conn)
+	})
 	raw.mu.Lock()
-	raw.sessions[key] = sess
+	raw.sessions[key] = conn
 	raw.mu.Unlock()
 
-	if err := sess.DialHandshake(ctx); err != nil {
+	if err := conn.DialHandshake(ctx); err != nil {
 		_ = raw.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// DialVisionTCP opens an outbound VisionTCP connection on macOS and exchanges RouteIDs.
+func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
+	return DialVisionTCPWithKey(ctx, addr, localRouteID, nil)
+}
+
+// DialVisionTCPWithKey opens an outbound IPv4 or IPv6 VisionTCP connection on macOS with optional stealth LinkKey.
+func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKey []byte) (FrameConn, string, error) {
+	rawConn, err := DialVisionTCPConn(ctx, addr)
+	if err != nil {
 		return nil, "", err
 	}
+
+	var dgramConn net.Conn = rawConn
+	if len(linkKey) > 0 {
+		sc, serr := newClientStealthDatagramConn(rawConn, linkKey)
+		if serr != nil {
+			_ = rawConn.Close()
+			return nil, "", serr
+		}
+		dgramConn = sc
+	}
+
+	fc, err := dialSCTPFrameConn(ctx, dgramConn, rawConn.LocalAddr(), rawConn.RemoteAddr())
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, "", err
+	}
+
 	var remoteID string
 	if len(linkKey) > 0 {
-		remoteID, err = exchangeRouteIDStealth(ctx, sess, localRouteID, linkKey, false, nil)
+		remoteID, err = exchangeRouteIDStealth(ctx, fc, localRouteID, linkKey, false, nil)
 	} else {
-		remoteID, err = exchangeRouteID(ctx, sess, localRouteID)
+		remoteID, err = exchangeRouteID(ctx, fc, localRouteID)
 	}
 	if err != nil {
-		_ = sess.Close()
-		_ = raw.Close()
+		_ = fc.Close()
 		return nil, "", err
 	}
-	return sess, remoteID, nil
+	return fc, remoteID, nil
 }
 
 func outboundLocalIP(dst net.IP) net.IP {
@@ -809,44 +1027,4 @@ func outboundLocalIP(dst net.IP) net.IP {
 		return ua.IP.To4()
 	}
 	return net.IPv4(127, 0, 0, 1).To4()
-}
-
-func isDarwinTUNInterfaceIP(localIP net.IP) bool {
-	if localIP == nil {
-		return false
-	}
-	if v4 := localIP.To4(); v4 != nil {
-		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
-			return true
-		}
-	}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return false
-	}
-	for _, ifc := range ifaces {
-		name := strings.ToLower(ifc.Name)
-		if !(strings.HasPrefix(name, "utun") || strings.HasPrefix(name, "tun") ||
-			strings.HasPrefix(name, "ppp") || strings.HasPrefix(name, "wg") ||
-			strings.HasPrefix(name, "tailscale")) {
-			continue
-		}
-		addrs, aerr := ifc.Addrs()
-		if aerr != nil {
-			continue
-		}
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip != nil && ip.Equal(localIP) {
-				return true
-			}
-		}
-	}
-	return false
 }
