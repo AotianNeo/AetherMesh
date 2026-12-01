@@ -604,6 +604,7 @@ func (d *darwinRawSocketIO) removeRSTSuppression() {
 }
 
 func (d *darwinRawSocketIO) Close() error {
+	var sessions []*VisionTCPSession
 	d.closeOnce.Do(func() {
 		close(d.doneCh)
 		if d.manageRST {
@@ -619,16 +620,16 @@ func (d *darwinRawSocketIO) Close() error {
 			_ = syscall.Close(b.fd)
 		}
 		d.mu.Lock()
-		sessions := make([]*VisionTCPSession, 0, len(d.sessions))
+		sessions = make([]*VisionTCPSession, 0, len(d.sessions))
 		for _, s := range d.sessions {
 			sessions = append(sessions, s)
 		}
 		d.sessions = nil
 		d.mu.Unlock()
-		for _, s := range sessions {
-			_ = s.Close()
-		}
 	})
+	for _, s := range sessions {
+		_ = s.Close()
+	}
 	return nil
 }
 

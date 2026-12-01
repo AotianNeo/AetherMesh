@@ -288,6 +288,7 @@ func (l *linuxRawSocketIO) removeRSTSuppression() {
 }
 
 func (l *linuxRawSocketIO) Close() error {
+	var sessions []*VisionTCPSession
 	l.closeOnce.Do(func() {
 		close(l.doneCh)
 		if l.manageRST {
@@ -295,16 +296,16 @@ func (l *linuxRawSocketIO) Close() error {
 		}
 		_ = syscall.Close(l.fd)
 		l.mu.Lock()
-		sessions := make([]*VisionTCPSession, 0, len(l.sessions))
+		sessions = make([]*VisionTCPSession, 0, len(l.sessions))
 		for _, s := range l.sessions {
 			sessions = append(sessions, s)
 		}
 		l.sessions = nil
 		l.mu.Unlock()
-		for _, s := range sessions {
-			_ = s.Close()
-		}
 	})
+	for _, s := range sessions {
+		_ = s.Close()
+	}
 	return nil
 }
 

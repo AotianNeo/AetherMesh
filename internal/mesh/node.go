@@ -1299,26 +1299,28 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 		}(tcpAddr)
 	}
 
-	var winner transport.FrameConn
-	var winnerAddr string
 	var lastErr error
 	for i := 0; i < len(candidates); i++ {
 		res := <-resCh
 		if res.err == nil && res.fc != nil {
-			if winner == nil {
-				winner = res.fc
-				winnerAddr = res.tcpAddr
-				raceCancel()
-			} else {
-				_ = res.fc.Close()
+			raceCancel()
+			rem := len(candidates) - 1 - i
+			if rem > 0 {
+				go func(count int) {
+					for j := 0; j < count; j++ {
+						late := <-resCh
+						if late.fc != nil {
+							_ = late.fc.Close()
+						}
+					}
+				}(rem)
 			}
-		} else if res.err != nil {
+			log.Printf("[mesh:%s] outbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, res.fc.TransportName(), targetNodeID, res.tcpAddr)
+			return n.wrapFrameConnAsTunnel(targetNodeID, res.fc), nil
+		}
+		if res.err != nil {
 			lastErr = res.err
 		}
-	}
-	if winner != nil {
-		log.Printf("[mesh:%s] outbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, winner.TransportName(), targetNodeID, winnerAddr)
-		return n.wrapFrameConnAsTunnel(targetNodeID, winner), nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("all direct candidates failed")
