@@ -1236,15 +1236,6 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 	log.Printf("[mesh:%s] inbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), remoteID, fc.RemoteAddr())
 }
 
-func isIPv6AddressPort(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && ip.To4() == nil
-}
-
 func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2p.Tunnel, error) {
 	n.mu.RLock()
 	rec := n.peers[targetNodeID]
@@ -1280,8 +1271,7 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 	for _, tcpAddr := range candidates {
 		go func(targetAddr string) {
 			fakeAddr := ""
-			isV6 := isIPv6AddressPort(targetAddr)
-			if fakePort > 0 && !isV6 {
+			if fakePort > 0 {
 				if host, _, err := net.SplitHostPort(targetAddr); err == nil {
 					fakeAddr = net.JoinHostPort(host, fmt.Sprintf("%d", fakePort))
 				}
@@ -1289,15 +1279,11 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 			candTimeout := 4 * time.Second
 			dCtx, cancel := context.WithTimeout(raceCtx, candTimeout)
 			defer cancel()
-			candPort := fakePort
-			if isV6 {
-				candPort = 0
-			}
 			fc, remoteID, err := transport.DialAuto(dCtx, targetAddr, fakeAddr, transport.DialOptions{
 				Mode:          mode,
 				LocalRouteID:  localID,
 				LinkKey:       linkKey,
-				VisionTCPPort: candPort,
+				VisionTCPPort: fakePort,
 				Timeout:       2 * time.Second,
 			})
 			if err != nil {

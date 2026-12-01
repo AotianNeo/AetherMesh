@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -35,7 +36,7 @@ const (
 	visionTCPMaxReorder   = 256
 )
 
-// TCPPacket represents a parsed IPv4 TCP segment without IPv4 header.
+// TCPPacket represents a parsed IPv4/IPv6 TCP segment without IP header.
 type TCPPacket struct {
 	SrcPort uint16
 	DstPort uint16
@@ -49,20 +50,45 @@ type TCPPacket struct {
 	Payload []byte
 }
 
-// ComputeTCPChecksum computes the RFC 793 TCP checksum with IPv4 pseudo-header.
+func normalizeVisionIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4
+	}
+	return ip.To16()
+}
+
+// ComputeTCPChecksum computes the TCP checksum using RFC 793 (IPv4) or RFC 8200 (IPv6) pseudo-header.
 func ComputeTCPChecksum(srcIP, dstIP net.IP, tcpSegment []byte) uint16 {
+	var sum uint32
 	s4 := srcIP.To4()
 	d4 := dstIP.To4()
-	if s4 == nil || d4 == nil {
+	if s4 != nil && d4 != nil {
+		sum += uint32(s4[0])<<8 | uint32(s4[1])
+		sum += uint32(s4[2])<<8 | uint32(s4[3])
+		sum += uint32(d4[0])<<8 | uint32(d4[1])
+		sum += uint32(d4[2])<<8 | uint32(d4[3])
+		sum += uint32(6) // IPPROTO_TCP
+		sum += uint32(len(tcpSegment))
+	} else if s4 == nil && d4 == nil {
+		s16 := srcIP.To16()
+		d16 := dstIP.To16()
+		if s16 == nil || d16 == nil {
+			return 0
+		}
+		for i := 0; i < 16; i += 2 {
+			sum += uint32(s16[i])<<8 | uint32(s16[i+1])
+			sum += uint32(d16[i])<<8 | uint32(d16[i+1])
+		}
+		tcpLen := uint32(len(tcpSegment))
+		sum += tcpLen >> 16
+		sum += tcpLen & 0xffff
+		sum += uint32(6) // Next Header = IPPROTO_TCP
+	} else {
 		return 0
 	}
-	var sum uint32
-	sum += uint32(s4[0])<<8 | uint32(s4[1])
-	sum += uint32(s4[2])<<8 | uint32(s4[3])
-	sum += uint32(d4[0])<<8 | uint32(d4[1])
-	sum += uint32(d4[2])<<8 | uint32(d4[3])
-	sum += uint32(6) // IPPROTO_TCP
-	sum += uint32(len(tcpSegment))
 
 	for i := 0; i+1 < len(tcpSegment); i += 2 {
 		sum += uint32(tcpSegment[i])<<8 | uint32(tcpSegment[i+1])
@@ -76,7 +102,7 @@ func ComputeTCPChecksum(srcIP, dstIP net.IP, tcpSegment []byte) uint16 {
 	return ^uint16(sum)
 }
 
-// BuildTCPPacket encodes a TCP segment with valid options padding and IPv4 checksum.
+// BuildTCPPacket encodes a TCP segment with valid options padding and IPv4/IPv6 checksum.
 func BuildTCPPacket(srcIP, dstIP net.IP, p TCPPacket) []byte {
 	opts := p.Options
 	if pad := len(opts) % 4; pad != 0 {
@@ -148,6 +174,13 @@ type PacketIO interface {
 	Close() error
 }
 
+type boundPacketIO struct {
+	PacketIO
+	localIP net.IP
+}
+
+func (b *boundPacketIO) LocalIP() net.IP { return b.localIP }
+
 type visionTCPInflight struct {
 	seq      uint32
 	payload  []byte // ARQ-wrapped segment payload
@@ -193,7 +226,7 @@ type VisionTCPSession struct {
 func NewVisionTCPSession(pio PacketIO, remoteIP net.IP, remotePort uint16, isClient bool) *VisionTCPSession {
 	return &VisionTCPSession{
 		io:          pio,
-		remoteIP:    remoteIP.To4(),
+		remoteIP:    normalizeVisionIP(remoteIP),
 		remotePort:  remotePort,
 		isClient:    isClient,
 		tcpSeq:      randomUint32(),
@@ -265,7 +298,7 @@ func (s *VisionTCPSession) DialHandshake(ctx context.Context) error {
 		}
 	}
 	_ = s.Close()
-	return fmt.Errorf("visiontcp handshake timeout with %s:%d", s.remoteIP, s.remotePort)
+	return fmt.Errorf("visiontcp handshake timeout with %s", net.JoinHostPort(s.remoteIP.String(), strconv.Itoa(int(s.remotePort))))
 }
 
 // AcceptSYN handles an incoming SYN on the server side and replies with SYN-ACK.

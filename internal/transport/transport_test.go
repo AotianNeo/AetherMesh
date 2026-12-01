@@ -418,3 +418,167 @@ func TestStealthHandshakeZeroByteActiveProbesAndTimingJitter(t *testing.T) {
 		})
 	}
 }
+
+func TestTCPPacketIPv6EncodeDecodeAndChecksum(t *testing.T) {
+	src := net.ParseIP("2001:db8:228:c660::1")
+	dst := net.ParseIP("2001:db8:228:c660::2")
+	raw := BuildTCPPacket(src, dst, TCPPacket{
+		SrcPort: 40001,
+		DstPort: 9528,
+		Seq:     987654,
+		Ack:     456789,
+		Flags:   FlagSYN | FlagACK,
+		Window:  65535,
+		Options: synTCPOptions(),
+		Payload: []byte("hello-visiontcp-ipv6"),
+	})
+	if got := ComputeTCPChecksum(src, dst, raw); got != 0 {
+		t.Fatalf("expected valid RFC 8200 IPv6 checksum sum to 0, got %#x", got)
+	}
+	// Corrupt one payload bit and confirm checksum detects it.
+	corrupted := append([]byte(nil), raw...)
+	corrupted[len(corrupted)-1] ^= 0x01
+	if got := ComputeTCPChecksum(src, dst, corrupted); got == 0 {
+		t.Fatalf("expected corrupted IPv6 TCP packet to have non-zero checksum")
+	}
+
+	parsed, err := ParseTCPPacket(raw)
+	if err != nil {
+		t.Fatalf("ParseTCPPacket: %v", err)
+	}
+	if parsed.SrcPort != 40001 || parsed.DstPort != 9528 || parsed.Seq != 987654 || parsed.Ack != 456789 {
+		t.Fatalf("header mismatch: %+v", parsed)
+	}
+	if string(parsed.Payload) != "hello-visiontcp-ipv6" {
+		t.Fatalf("payload mismatch: %q", parsed.Payload)
+	}
+}
+
+func TestVisionTCPSessionIPv6HandshakeAndLossyTransfer(t *testing.T) {
+	cIP := net.ParseIP("2001:db8:228:c660::1")
+	sIP := net.ParseIP("2001:db8:228:c660::2")
+	cIO := &memPacketIO{ip: cIP, port: 51002, lossAt: 10}
+	sIO := &memPacketIO{ip: sIP, port: 9529, lossAt: 10}
+	cIO.peer = sIO
+	sIO.peer = cIO
+
+	client := NewVisionTCPSession(cIO, sIP, 9529, true)
+	server := NewVisionTCPSession(sIO, cIP, 51002, false)
+	cIO.peerS = server
+	sIO.peerS = client
+	defer client.Close()
+	defer server.Close()
+
+	if err := server.AcceptSYN(TCPPacket{SrcPort: 51002, DstPort: 9529, Seq: client.tcpSeq, Flags: FlagSYN}); err != nil {
+		t.Fatalf("AcceptSYN: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := client.DialHandshake(ctx); err != nil {
+		t.Fatalf("DialHandshake: %v", err)
+	}
+
+	payload := make([]byte, 64*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		for off := 0; off < len(payload); off += 4096 {
+			end := off + 4096
+			if end > len(payload) {
+				end = len(payload)
+			}
+			if err := client.WriteFrame(payload[off:end]); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- nil
+	}()
+
+	var got bytes.Buffer
+	for got.Len() < len(payload) {
+		fr, err := server.ReadFrame()
+		if err != nil {
+			t.Fatalf("ReadFrame: %v", err)
+		}
+		got.Write(fr)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	if !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("lossy IPv6 VisionTCP transfer corrupted bytes")
+	}
+}
+
+func TestVisionTCPLoopbackIPv6(t *testing.T) {
+	if !VisionTCPv6Supported() {
+		t.Skip("VisionTCPv6Supported() is false (requires root privileges)")
+	}
+	ln, err := ListenVisionTCP("[::1]:0")
+	if err != nil {
+		t.Fatalf("ListenVisionTCP([::1]:0): %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srvConnCh := make(chan FrameConn, 1)
+	srvIDCh := make(chan string, 1)
+	srvErrCh := make(chan error, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			srvErrCh <- aerr
+			return
+		}
+		rid, herr := exchangeRouteID(ctx, c, "srv-v6-raw")
+		if herr != nil {
+			_ = c.Close()
+			srvErrCh <- herr
+			return
+		}
+		srvIDCh <- rid
+		srvConnCh <- c
+	}()
+
+	target := net.JoinHostPort("::1", fmt.Sprintf("%d", ln.Port()))
+	cliConn, cliRemoteID, err := DialVisionTCP(ctx, target, "cli-v6-raw")
+	if err != nil {
+		t.Fatalf("DialVisionTCP(%s): %v", target, err)
+	}
+	defer cliConn.Close()
+	if cliRemoteID != "srv-v6-raw" {
+		t.Fatalf("client saw remote route id %q, want srv-v6-raw", cliRemoteID)
+	}
+
+	var srvConn FrameConn
+	select {
+	case srvConn = <-srvConnCh:
+		defer srvConn.Close()
+	case aerr := <-srvErrCh:
+		t.Fatalf("server accept/handshake failed: %v", aerr)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for server on IPv6 raw socket")
+	}
+	if srvID := <-srvIDCh; srvID != "cli-v6-raw" {
+		t.Fatalf("unexpected server-seen route id: %q", srvID)
+	}
+
+	msg := []byte("kernel-af-inet6-visiontcp-loopback-ok")
+	if err := cliConn.WriteFrame(msg); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	got, err := srvConn.ReadFrame()
+	if err != nil {
+		t.Fatalf("ReadFrame: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("got %q, want %q", got, msg)
+	}
+}

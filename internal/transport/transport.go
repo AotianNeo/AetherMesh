@@ -176,15 +176,19 @@ func isIPv6HostAddr(addr string) bool {
 	return ip != nil && ip.To4() == nil
 }
 
-// DialAuto dials VisionTCP first (when supported and visionTCPAddr is an IPv4 address),
-// automatically falling back to Real TCP on IPv6 targets, unsupported platforms, or dial failure.
+// DialAuto dials VisionTCP first (when supported for IPv4 or IPv6),
+// automatically falling back to Real TCP on unsupported platforms or dial failure.
 func DialAuto(ctx context.Context, tcpAddr, visionTCPAddr string, opts DialOptions) (FrameConn, string, error) {
 	mode := NormalizeMode(string(opts.Mode))
 	if opts.Timeout <= 0 {
 		opts.Timeout = defaultDialTimeout
 	}
 
-	if (mode == ModeAuto || mode == ModeVisionTCP) && visionTCPAddr != "" && !isIPv6HostAddr(visionTCPAddr) && VisionTCPSupported() {
+	vtcpSupported := VisionTCPSupported()
+	if isIPv6HostAddr(visionTCPAddr) {
+		vtcpSupported = VisionTCPv6Supported()
+	}
+	if (mode == ModeAuto || mode == ModeVisionTCP) && visionTCPAddr != "" && vtcpSupported {
 		ftTimeout := opts.Timeout
 		if ftTimeout > defaultVisionTCPDelay {
 			ftTimeout = defaultVisionTCPDelay
@@ -318,7 +322,7 @@ func Listen(tcpAddr, visionTCPAddr, localRouteID string, mode Mode, onLink func(
 		doneCh:       make(chan struct{}),
 	}
 
-	if (mode == ModeAuto || mode == ModeVisionTCP) && VisionTCPSupported() {
+	if (mode == ModeAuto || mode == ModeVisionTCP) && (VisionTCPSupported() || VisionTCPv6Supported()) {
 		if visionTCPAddr == "" {
 			// Default to an ephemeral port or tcpPort+1 if explicit port was used.
 			if tcpPort > 0 && !strings.HasSuffix(tcpAddr, ":0") && tcpPort < 65535 {
