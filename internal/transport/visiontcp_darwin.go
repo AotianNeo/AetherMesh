@@ -748,6 +748,9 @@ func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKe
 	}
 
 	localIP := outboundLocalIP(dstIP)
+	if isDarwinTUNInterfaceIP(localIP) {
+		return nil, "", ErrVisionTCPNotSupported
+	}
 	var local4, local6 net.IP
 	if isV6 {
 		local6 = localIP
@@ -806,4 +809,44 @@ func outboundLocalIP(dst net.IP) net.IP {
 		return ua.IP.To4()
 	}
 	return net.IPv4(127, 0, 0, 1).To4()
+}
+
+func isDarwinTUNInterfaceIP(localIP net.IP) bool {
+	if localIP == nil {
+		return false
+	}
+	if v4 := localIP.To4(); v4 != nil {
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return true
+		}
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, ifc := range ifaces {
+		name := strings.ToLower(ifc.Name)
+		if !(strings.HasPrefix(name, "utun") || strings.HasPrefix(name, "tun") ||
+			strings.HasPrefix(name, "ppp") || strings.HasPrefix(name, "wg") ||
+			strings.HasPrefix(name, "tailscale")) {
+			continue
+		}
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip != nil && ip.Equal(localIP) {
+				return true
+			}
+		}
+	}
+	return false
 }

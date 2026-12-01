@@ -33,6 +33,8 @@ const (
 	pfsInitFinSigDomain = "aethermesh-pfs-init-fin"
 )
 
+var errUnknownPFSKey = errors.New("unknown pfs key")
+
 type rekeyPayload struct {
 	Phase        string `json:"phase"`
 	KeyID        string `json:"kid"`
@@ -698,7 +700,7 @@ func (m *pfsManager) open(peerID, keyID, aad, encoded string) ([]byte, error) {
 	st := m.peers[peerID]
 	if st == nil {
 		m.mu.Unlock()
-		return nil, errors.New("unknown pfs peer")
+		return nil, fmt.Errorf("%w: unknown pfs peer", errUnknownPFSKey)
 	}
 	if st.prev != nil && !st.prev.retiredAt.IsZero() && time.Since(st.prev.retiredAt) > pfsPrevGracePeriod {
 		st.prev.wipe()
@@ -712,7 +714,7 @@ func (m *pfsManager) open(peerID, keyID, aad, encoded string) ([]byte, error) {
 	}
 	if slot == nil || len(slot.rxKey) == 0 {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("unknown pfs key_id %q", keyID)
+		return nil, fmt.Errorf("%w: %q", errUnknownPFSKey, keyID)
 	}
 	if !slot.checkReplayWindow(seq) {
 		m.mu.Unlock()
@@ -753,6 +755,21 @@ func (m *pfsManager) open(peerID, keyID, aad, encoded string) ([]byte, error) {
 	}
 	m.mu.Unlock()
 	return plain, nil
+}
+
+// resetPeer zeroes and removes PFS session state for a single peer.
+func (m *pfsManager) resetPeer(peerID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st, ok := m.peers[peerID]; ok {
+		st.current.wipe()
+		st.prev.wipe()
+		st.clearHalfOpensLocked()
+		st.clearPendingInitsLocked()
+		st.current = nil
+		st.prev = nil
+		delete(m.peers, peerID)
+	}
 }
 
 // WipeAll zeroes and removes all PFS session keys, half-open slots, and pending ephemeral keys.

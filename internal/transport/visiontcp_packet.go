@@ -23,9 +23,10 @@ const (
 
 	visionTCPHeaderLen  = 20
 	visionTCPSegmentMax = 1140 // Keep total IPv4+TCP+ARQ well under 1200B PPPoE/tunnel MTU
-	arqHeaderLen      = 10   // type(1) + flags(1) + seq(4) + ack(4)
-	arqDataPacket     = 1
-	arqAckPacket      = 2
+	arqHeaderLen        = 12   // type(1) + flags(1) + seq(4) + ack(4) + dataLen(2)
+	arqMagicFlag        = 0xA0
+	arqDataPacket       = 1
+	arqAckPacket        = 2
 
 	visionTCPInitialRTO   = 450 * time.Millisecond
 	visionTCPMaxRTO       = 2500 * time.Millisecond
@@ -214,6 +215,7 @@ type VisionTCPSession struct {
 	// ARQ receive state
 	nextRecvSeq uint32
 	reorderBuf  map[uint32][]byte
+	rxRawBuf    []byte
 	streamBuf   bytes.Buffer
 	recvNotify  chan struct{}
 	readMu      sync.Mutex
@@ -396,14 +398,89 @@ func (s *VisionTCPSession) HandlePacket(p TCPPacket) {
 		return
 	}
 
-	if len(p.Payload) < arqHeaderLen {
+	if len(p.Payload) < 1 {
 		return
 	}
-	pktType := p.Payload[0]
-	seq := binary.BigEndian.Uint32(p.Payload[2:6])
-	ack := binary.BigEndian.Uint32(p.Payload[6:10])
-	data := p.Payload[arqHeaderLen:]
 
+	// Fast path: aligned single-frame segment on unbuffered connection (common on raw/direct links).
+	s.mu.Lock()
+	unbuffered := len(s.rxRawBuf) == 0
+	s.mu.Unlock()
+	if unbuffered && len(p.Payload) >= arqHeaderLen && p.Payload[1] == arqMagicFlag {
+		dataLen := int(binary.BigEndian.Uint16(p.Payload[10:12]))
+		if arqHeaderLen+dataLen == len(p.Payload) {
+			pktType := p.Payload[0]
+			seq := binary.BigEndian.Uint32(p.Payload[2:6])
+			ack := binary.BigEndian.Uint32(p.Payload[6:10])
+			s.processARQFrame(pktType, seq, ack, p.Payload[arqHeaderLen:])
+			return
+		}
+	}
+
+	// Coalesced/split stream reassembly path (handles GRO/LRO or user-space TUN TCP stacks).
+	type parsedARQ struct {
+		pktType byte
+		seq     uint32
+		ack     uint32
+		data    []byte
+	}
+	var frames []parsedARQ
+
+	s.mu.Lock()
+	if len(s.rxRawBuf)+len(p.Payload) > 64*1024 {
+		s.rxRawBuf = s.rxRawBuf[:0]
+	}
+	s.rxRawBuf = append(s.rxRawBuf, p.Payload...)
+	for len(s.rxRawBuf) >= arqHeaderLen {
+		if s.rxRawBuf[1] != arqMagicFlag || (s.rxRawBuf[0] != arqDataPacket && s.rxRawBuf[0] != arqAckPacket) {
+			// Re-sync forward to next candidate magic byte at offset 1.
+			nextSync := -1
+			for i := 1; i+1 < len(s.rxRawBuf); i++ {
+				if s.rxRawBuf[i+1] == arqMagicFlag && (s.rxRawBuf[i] == arqDataPacket || s.rxRawBuf[i] == arqAckPacket) {
+					nextSync = i
+					break
+				}
+			}
+			if nextSync < 0 {
+				if len(s.rxRawBuf) > 1 {
+					s.rxRawBuf = s.rxRawBuf[len(s.rxRawBuf)-1:]
+				}
+				break
+			}
+			s.rxRawBuf = s.rxRawBuf[nextSync:]
+			if len(s.rxRawBuf) < arqHeaderLen {
+				break
+			}
+		}
+		dataLen := int(binary.BigEndian.Uint16(s.rxRawBuf[10:12]))
+		totalLen := arqHeaderLen + dataLen
+		if dataLen > visionTCPSegmentMax+64 {
+			s.rxRawBuf = s.rxRawBuf[1:]
+			continue
+		}
+		if len(s.rxRawBuf) < totalLen {
+			break
+		}
+		pktType := s.rxRawBuf[0]
+		seq := binary.BigEndian.Uint32(s.rxRawBuf[2:6])
+		ack := binary.BigEndian.Uint32(s.rxRawBuf[6:10])
+		data := make([]byte, dataLen)
+		copy(data, s.rxRawBuf[arqHeaderLen:totalLen])
+		frames = append(frames, parsedARQ{pktType: pktType, seq: seq, ack: ack, data: data})
+		rem := len(s.rxRawBuf) - totalLen
+		if rem > 0 {
+			copy(s.rxRawBuf, s.rxRawBuf[totalLen:])
+		}
+		s.rxRawBuf = s.rxRawBuf[:rem]
+	}
+	s.mu.Unlock()
+
+	for _, f := range frames {
+		s.processARQFrame(f.pktType, f.seq, f.ack, f.data)
+	}
+}
+
+func (s *VisionTCPSession) processARQFrame(pktType byte, seq, ack uint32, data []byte) {
 	s.applyRemoteAck(ack)
 
 	if pktType == arqDataPacket {
@@ -436,6 +513,7 @@ func (s *VisionTCPSession) HandlePacket(p TCPPacket) {
 
 		var ackPayload [arqHeaderLen]byte
 		ackPayload[0] = arqAckPacket
+		ackPayload[1] = arqMagicFlag
 		binary.BigEndian.PutUint32(ackPayload[6:10], ackToSend)
 		_ = s.sendTCP(FlagACK, nil, ackPayload[:])
 	}
@@ -512,6 +590,7 @@ func (s *VisionTCPSession) maintenanceLoop() {
 			if est {
 				var ackPayload [arqHeaderLen]byte
 				ackPayload[0] = arqAckPacket
+				ackPayload[1] = arqMagicFlag
 				binary.BigEndian.PutUint32(ackPayload[6:10], ackVal)
 				_ = s.sendTCP(FlagACK, nil, ackPayload[:])
 			}
@@ -572,8 +651,10 @@ func (s *VisionTCPSession) Write(p []byte) (int, error) {
 
 				pkt := make([]byte, arqHeaderLen+len(chunk))
 				pkt[0] = arqDataPacket
+				pkt[1] = arqMagicFlag
 				binary.BigEndian.PutUint32(pkt[2:6], seq)
 				binary.BigEndian.PutUint32(pkt[6:10], ackVal)
+				binary.BigEndian.PutUint16(pkt[10:12], uint16(len(chunk)))
 				copy(pkt[arqHeaderLen:], chunk)
 
 				tcpSeq := s.tcpSeq
