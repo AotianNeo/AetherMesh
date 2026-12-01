@@ -375,7 +375,7 @@ func (s *Server) acceptTCPLoop() {
 
 func (s *Server) acceptFakeLoop() {
 	for {
-		c, err := s.fakeLn.Accept()
+		c, err := s.fakeLn.AcceptConn()
 		if err != nil {
 			select {
 			case <-s.doneCh:
@@ -384,7 +384,63 @@ func (s *Server) acceptFakeLoop() {
 				continue
 			}
 		}
-		go s.handleInbound(c)
+		go s.handleInboundVisionConn(c)
+	}
+}
+
+func (s *Server) handleInboundVisionConn(rawConn *VisionTCPConn) {
+	if !s.allowInboundIP(rawConn.RemoteAddr()) {
+		_ = rawConn.Close()
+		return
+	}
+	select {
+	case s.handshakeSem <- struct{}{}:
+		defer func() { <-s.handshakeSem }()
+	default:
+		_ = rawConn.Close()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	keys := s.getLinkKeys()
+	var (
+		fc       FrameConn
+		remoteID string
+		err      error
+	)
+	if len(keys) > 0 {
+		sc, serr := newServerStealthDatagramConn(rawConn, keys, s.replayCache)
+		if serr != nil {
+			_ = rawConn.Close()
+			return
+		}
+		fc, err = acceptSCTPFrameConn(ctx, sc, rawConn.LocalAddr(), rawConn.RemoteAddr())
+		if err != nil {
+			if sc.sawInvalid.Load() || ctx.Err() == nil {
+				stealthRejectJitter(ctx)
+			}
+			_ = rawConn.Close()
+			return
+		}
+		remoteID, err = exchangeRouteIDStealthMulti(ctx, fc, s.localID, keys, s.replayCache)
+	} else {
+		fc, err = acceptSCTPFrameConn(ctx, rawConn, rawConn.LocalAddr(), rawConn.RemoteAddr())
+		if err != nil {
+			_ = rawConn.Close()
+			return
+		}
+		remoteID, err = exchangeRouteID(ctx, fc, s.localID)
+	}
+	if err != nil {
+		_ = fc.Close()
+		return
+	}
+	if s.onLink != nil {
+		s.onLink(remoteID, fc)
+	} else {
+		_ = fc.Close()
 	}
 }
 

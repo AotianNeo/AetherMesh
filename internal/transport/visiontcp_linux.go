@@ -3,6 +3,7 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // VisionTCPSupported returns true when running as root on Linux with raw TCP socket capability.
@@ -59,13 +61,143 @@ type linuxRawSocketIO struct {
 	nftTable  string
 
 	mu        sync.Mutex
-	sessions  map[string]*VisionTCPSession
-	acceptCh  chan *VisionTCPSession
+	sessions  map[string]*VisionTCPConn
+	acceptCh  chan *VisionTCPConn
 	closeOnce sync.Once
 	doneCh    chan struct{}
 }
 
-func newLinuxRawSocketIO(localIP net.IP, port uint16, isV6 bool, manageRST bool, sharedAcceptCh chan *VisionTCPSession) (*linuxRawSocketIO, error) {
+func isLinuxVirtualTunnelInterface(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "tun") ||
+		strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "meta") ||
+		strings.HasPrefix(lower, "wg") ||
+		strings.HasPrefix(lower, "tailscale") ||
+		strings.HasPrefix(lower, "ppp") ||
+		strings.HasPrefix(lower, "docker")
+}
+
+func isLinuxBenchmarkTUNIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+}
+
+func findLinuxInterfaceByIP(target net.IP) (string, bool) {
+	if target == nil || target.IsUnspecified() {
+		return "", false
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", false
+	}
+	for _, ifc := range ifaces {
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip != nil && ip.Equal(target) {
+				return ifc.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
+func pickLinuxUsableAddrOnInterface(ifName string, isV6 bool) net.IP {
+	ifc, err := net.InterfaceByName(ifName)
+	if err != nil || ifc.Flags&net.FlagUp == 0 {
+		return nil
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || isLinuxBenchmarkTUNIP(ip) {
+			continue
+		}
+		if isV6 {
+			if ip.To4() == nil && ip.IsGlobalUnicast() {
+				return ip.To16()
+			}
+		} else if v4 := ip.To4(); v4 != nil {
+			return v4
+		}
+	}
+	return nil
+}
+
+func linuxDefaultPhysicalIPv4Interface() string {
+	f, err := os.Open("/proc/net/route")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	first := true
+	for sc.Scan() {
+		if first {
+			first = false
+			continue
+		}
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 4 {
+			continue
+		}
+		ifName := fields[0]
+		dest := fields[1]
+		flagsHex := fields[3]
+		if dest != "00000000" || isLinuxVirtualTunnelInterface(ifName) {
+			continue
+		}
+		if flags, err := strconv.ParseUint(flagsHex, 16, 32); err == nil && flags&0x1 == 0 {
+			continue
+		}
+		return ifName
+	}
+	return ""
+}
+
+func selectLinuxPhysicalEgress(dst net.IP, isV6 bool) (net.IP, string) {
+	if dst != nil && dst.IsLoopback() {
+		if isV6 {
+			return net.IPv6loopback, ""
+		}
+		return net.IPv4(127, 0, 0, 1).To4(), ""
+	}
+	candIP := outboundLocalIP(dst)
+	if candIP != nil && !candIP.IsLoopback() && !isLinuxBenchmarkTUNIP(candIP) {
+		if ifName, ok := findLinuxInterfaceByIP(candIP); ok && !isLinuxVirtualTunnelInterface(ifName) {
+			return candIP, ""
+		}
+	}
+	if !isV6 {
+		if defIf := linuxDefaultPhysicalIPv4Interface(); defIf != "" {
+			if physIP := pickLinuxUsableAddrOnInterface(defIf, false); physIP != nil {
+				return physIP, defIf
+			}
+		}
+	}
+	return candIP, ""
+}
+
+func newLinuxRawSocketIO(localIP net.IP, port uint16, boundIf string, isV6 bool, manageRST bool, sharedAcceptCh chan *VisionTCPConn) (*linuxRawSocketIO, error) {
 	family := syscall.AF_INET
 	if isV6 {
 		family = syscall.AF_INET6
@@ -73,6 +205,12 @@ func newLinuxRawSocketIO(localIP net.IP, port uint16, isV6 bool, manageRST bool,
 	fd, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
 	if err != nil {
 		return nil, fmt.Errorf("open raw tcp socket: %w", err)
+	}
+	if boundIf != "" {
+		if berr := syscall.SetsockoptString(fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, boundIf); berr != nil {
+			_ = syscall.Close(fd)
+			return nil, fmt.Errorf("bind raw tcp socket to %s: %w", boundIf, berr)
+		}
 	}
 	if port == 0 {
 		// Pick an ephemeral high port via UDP bind probe so the kernel does not use it.
@@ -104,7 +242,7 @@ func newLinuxRawSocketIO(localIP net.IP, port uint16, isV6 bool, manageRST bool,
 
 	acceptCh := sharedAcceptCh
 	if acceptCh == nil {
-		acceptCh = make(chan *VisionTCPSession, 64)
+		acceptCh = make(chan *VisionTCPConn, 64)
 	}
 
 	ioObj := &linuxRawSocketIO{
@@ -115,7 +253,7 @@ func newLinuxRawSocketIO(localIP net.IP, port uint16, isV6 bool, manageRST bool,
 		localPort: port,
 		rstTag:    fmt.Sprintf("aethermesh-visiontcp-%d", port),
 		nftTable:  fmt.Sprintf("aethermesh_vtcp_%d", port),
-		sessions:  make(map[string]*VisionTCPSession),
+		sessions:  make(map[string]*VisionTCPConn),
 		acceptCh:  acceptCh,
 		doneCh:    make(chan struct{}),
 	}
@@ -124,6 +262,14 @@ func newLinuxRawSocketIO(localIP net.IP, port uint16, isV6 bool, manageRST bool,
 	}
 	go ioObj.readLoop()
 	return ioObj, nil
+}
+
+func (l *linuxRawSocketIO) removeSession(key string, conn *VisionTCPConn) {
+	l.mu.Lock()
+	if l.sessions != nil && l.sessions[key] == conn {
+		delete(l.sessions, key)
+	}
+	l.mu.Unlock()
 }
 
 func (l *linuxRawSocketIO) LocalIP() net.IP     { return l.localIP }
@@ -168,10 +314,10 @@ func (l *linuxRawSocketIO) readLoop() {
 		}
 
 		var (
-			srcIP    net.IP
+			srcIP     net.IP
 			sessLocal net.IP
-			pkt      TCPPacket
-			perr     error
+			pkt       TCPPacket
+			perr      error
 		)
 		if l.isV6 {
 			// On AF_INET6 SOCK_RAW IPPROTO_TCP, Linux delivers the TCP segment starting at byte 0.
@@ -228,9 +374,12 @@ func (l *linuxRawSocketIO) readLoop() {
 		}
 		if pkt.Flags&FlagSYN != 0 && pkt.Flags&FlagACK == 0 {
 			pio := &boundPacketIO{PacketIO: l, localIP: sessLocal}
-			ns := NewVisionTCPSession(pio, srcIP, pkt.SrcPort, false)
+			var ns *VisionTCPConn
+			ns = NewVisionTCPConn(pio, srcIP, pkt.SrcPort, false, func() {
+				l.removeSession(key, ns)
+			})
 			l.mu.Lock()
-			if l.sessions != nil && len(l.sessions) < 256 {
+			if l.sessions != nil && l.sessions[key] == nil && len(l.sessions) < 256 {
 				l.sessions[key] = ns
 			} else {
 				ns = nil
@@ -288,7 +437,7 @@ func (l *linuxRawSocketIO) removeRSTSuppression() {
 }
 
 func (l *linuxRawSocketIO) Close() error {
-	var sessions []*VisionTCPSession
+	var sessions []*VisionTCPConn
 	l.closeOnce.Do(func() {
 		close(l.doneCh)
 		if l.manageRST {
@@ -296,7 +445,7 @@ func (l *linuxRawSocketIO) Close() error {
 		}
 		_ = syscall.Close(l.fd)
 		l.mu.Lock()
-		sessions = make([]*VisionTCPSession, 0, len(l.sessions))
+		sessions = make([]*VisionTCPConn, 0, len(l.sessions))
 		for _, s := range l.sessions {
 			sessions = append(sessions, s)
 		}
@@ -314,20 +463,37 @@ type VisionTCPListener struct {
 	raw4      *linuxRawSocketIO
 	raw6      *linuxRawSocketIO
 	port      uint16
-	acceptCh  chan *VisionTCPSession
+	acceptCh  chan *VisionTCPConn
 	doneCh    chan struct{}
 	closeOnce sync.Once
 }
 
 func (f *VisionTCPListener) Port() uint16 { return f.port }
 
-func (f *VisionTCPListener) Accept() (FrameConn, error) {
+// AcceptConn returns the next raw stateless VisionTCPConn datagram connection.
+func (f *VisionTCPListener) AcceptConn() (*VisionTCPConn, error) {
 	select {
 	case s := <-f.acceptCh:
 		return s, nil
 	case <-f.doneCh:
 		return nil, net.ErrClosed
 	}
+}
+
+// Accept returns the next VisionTCP connection upgraded with an SCTP FrameConn.
+func (f *VisionTCPListener) Accept() (FrameConn, error) {
+	rawConn, err := f.AcceptConn()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fc, err := acceptSCTPFrameConn(ctx, rawConn, rawConn.LocalAddr(), rawConn.RemoteAddr())
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	return fc, nil
 }
 
 func (f *VisionTCPListener) Close() error {
@@ -355,14 +521,14 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 	p, _ := strconv.Atoi(portStr)
 	host = strings.Trim(host, "[]")
 	parsedIP := net.ParseIP(host)
-	acceptCh := make(chan *VisionTCPSession, 64)
+	acceptCh := make(chan *VisionTCPConn, 64)
 
 	// Explicit IPv6-only bind address (not unspecified "::")
 	if parsedIP != nil && parsedIP.To4() == nil && !parsedIP.IsUnspecified() {
 		if !VisionTCPv6Supported() {
 			return nil, ErrVisionTCPNotSupported
 		}
-		raw6, err := newLinuxRawSocketIO(parsedIP, uint16(p), true, true, acceptCh)
+		raw6, err := newLinuxRawSocketIO(parsedIP, uint16(p), "", true, true, acceptCh)
 		if err != nil {
 			return nil, err
 		}
@@ -382,9 +548,9 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 	if VisionTCPSupported() {
 		v4IP := parsedIP
 		if v4IP == nil || v4IP.To4() == nil {
-			v4IP = outboundLocalIP(net.IPv4(8, 8, 8, 8))
+			v4IP, _ = selectLinuxPhysicalEgress(net.IPv4(8, 8, 8, 8), false)
 		}
-		raw4, err = newLinuxRawSocketIO(v4IP, port, false, true, acceptCh)
+		raw4, err = newLinuxRawSocketIO(v4IP, port, "", false, true, acceptCh)
 		if err != nil {
 			return nil, err
 		}
@@ -398,7 +564,7 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 		if raw4 == nil {
 			v6IP = outboundLocalIP(net.ParseIP("2001:4860:4860::8888"))
 		}
-		if r6, err6 := newLinuxRawSocketIO(v6IP, port, true, raw4 == nil, acceptCh); err6 == nil {
+		if r6, err6 := newLinuxRawSocketIO(v6IP, port, "", true, raw4 == nil, acceptCh); err6 == nil {
 			raw6 = r6
 			port = r6.LocalPort()
 		} else if raw4 == nil {
@@ -419,9 +585,20 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 	}, nil
 }
 
-// DialVisionTCP opens an outbound VisionTCP connection on Linux and exchanges RouteIDs.
-func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
-	return DialVisionTCPWithKey(ctx, addr, localRouteID, nil)
+// ListenVisionTCPPacketConn exposes a standard net.PacketConn over Linux VisionTCP.
+func ListenVisionTCPPacketConn(addr string) (*VisionTCPPacketConn, error) {
+	ln, err := ListenVisionTCP(addr)
+	if err != nil {
+		return nil, err
+	}
+	var ip net.IP = net.IPv4zero.To4()
+	if ln.raw4 != nil {
+		ip = ln.raw4.LocalIP()
+	} else if ln.raw6 != nil {
+		ip = ln.raw6.LocalIP()
+	}
+	laddr := &net.TCPAddr{IP: ip, Port: int(ln.Port())}
+	return NewVisionTCPPacketConn(laddr, ln.AcceptConn, DialVisionTCPConn, ln.Close), nil
 }
 
 func resolveVisionTargetIP(ctx context.Context, host string) (net.IP, bool, error) {
@@ -446,55 +623,89 @@ func resolveVisionTargetIP(ctx context.Context, host string) (net.IP, bool, erro
 	return v6, true, nil
 }
 
-// DialVisionTCPWithKey opens an outbound IPv4 or IPv6 VisionTCP connection on Linux with optional stealth LinkKey.
-func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKey []byte) (FrameConn, string, error) {
+// DialVisionTCPConn opens an outbound stateless VisionTCPConn datagram connection on Linux.
+func DialVisionTCPConn(ctx context.Context, addr string) (*VisionTCPConn, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
-		return nil, "", fmt.Errorf("invalid visiontcp port: %s", portStr)
+		return nil, fmt.Errorf("invalid visiontcp port: %s", portStr)
 	}
 	dstIP, isV6, err := resolveVisionTargetIP(ctx, host)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if isV6 {
 		if !VisionTCPv6Supported() {
-			return nil, "", ErrVisionTCPNotSupported
+			return nil, ErrVisionTCPNotSupported
 		}
 	} else if !VisionTCPSupported() {
-		return nil, "", ErrVisionTCPNotSupported
+		return nil, ErrVisionTCPNotSupported
 	}
 
-	localIP := outboundLocalIP(dstIP)
-	raw, err := newLinuxRawSocketIO(localIP, 0, isV6, true, nil)
+	localIP, boundIf := selectLinuxPhysicalEgress(dstIP, isV6)
+	raw, err := newLinuxRawSocketIO(localIP, 0, boundIf, isV6, true, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	sess := NewVisionTCPSession(raw, dstIP, uint16(port), true)
+
 	key := net.JoinHostPort(dstIP.String(), strconv.Itoa(port))
+	var conn *VisionTCPConn
+	conn = NewVisionTCPConn(raw, dstIP, uint16(port), true, func() {
+		raw.removeSession(key, conn)
+	})
 	raw.mu.Lock()
-	raw.sessions[key] = sess
+	raw.sessions[key] = conn
 	raw.mu.Unlock()
 
-	if err := sess.DialHandshake(ctx); err != nil {
+	if err := conn.DialHandshake(ctx); err != nil {
 		_ = raw.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// DialVisionTCP opens an outbound VisionTCP connection on Linux and exchanges RouteIDs.
+func DialVisionTCP(ctx context.Context, addr, localRouteID string) (FrameConn, string, error) {
+	return DialVisionTCPWithKey(ctx, addr, localRouteID, nil)
+}
+
+// DialVisionTCPWithKey opens an outbound IPv4 or IPv6 VisionTCP connection on Linux with optional stealth LinkKey.
+func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKey []byte) (FrameConn, string, error) {
+	rawConn, err := DialVisionTCPConn(ctx, addr)
+	if err != nil {
 		return nil, "", err
 	}
+
+	var dgramConn net.Conn = rawConn
+	if len(linkKey) > 0 {
+		sc, serr := newClientStealthDatagramConn(rawConn, linkKey)
+		if serr != nil {
+			_ = rawConn.Close()
+			return nil, "", serr
+		}
+		dgramConn = sc
+	}
+
+	fc, err := dialSCTPFrameConn(ctx, dgramConn, rawConn.LocalAddr(), rawConn.RemoteAddr())
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, "", err
+	}
+
 	var remoteID string
 	if len(linkKey) > 0 {
-		remoteID, err = exchangeRouteIDStealth(ctx, sess, localRouteID, linkKey, false, nil)
+		remoteID, err = exchangeRouteIDStealth(ctx, fc, localRouteID, linkKey, false, nil)
 	} else {
-		remoteID, err = exchangeRouteID(ctx, sess, localRouteID)
+		remoteID, err = exchangeRouteID(ctx, fc, localRouteID)
 	}
 	if err != nil {
-		_ = sess.Close()
-		_ = raw.Close()
+		_ = fc.Close()
 		return nil, "", err
 	}
-	return sess, remoteID, nil
+	return fc, remoteID, nil
 }
 
 func outboundLocalIP(dst net.IP) net.IP {

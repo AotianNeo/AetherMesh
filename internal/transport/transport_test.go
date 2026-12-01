@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -47,7 +48,7 @@ type memPacketIO struct {
 	ip     net.IP
 	port   uint16
 	peer   *memPacketIO
-	peerS  *VisionTCPSession
+	peerS  *VisionTCPConn
 	dropN  atomic.Int64
 	lossAt uint64
 }
@@ -61,7 +62,7 @@ func (m *memPacketIO) SendPacket(_ net.IP, _ uint16, tcpSegment []byte) error {
 		return err
 	}
 	n := uint64(m.dropN.Add(1))
-	// Deterministically drop 10% of data/ack packets (never drop initial SYN/SYN-ACK)
+	// Deterministically drop 10% of data packets (never drop initial SYN/SYN-ACK/FIN)
 	if m.lossAt > 0 && pkt.Flags&FlagSYN == 0 && pkt.Flags&FlagFIN == 0 && n%m.lossAt == 0 {
 		return nil
 	}
@@ -77,29 +78,57 @@ func TestVisionTCPSessionHandshakeAndLossyTransfer(t *testing.T) {
 	cIO.peer = sIO
 	sIO.peer = cIO
 
-	client := NewVisionTCPSession(cIO, sIP, 9528, true)
-	server := NewVisionTCPSession(sIO, cIP, 51001, false)
-	cIO.peerS = server
-	sIO.peerS = client
-	defer client.Close()
-	defer server.Close()
+	clientRaw := NewVisionTCPConn(cIO, sIP, 9528, true, nil)
+	serverRaw := NewVisionTCPConn(sIO, cIP, 51001, false, nil)
+	cIO.peerS = serverRaw
+	sIO.peerS = clientRaw
+	defer clientRaw.Close()
+	defer serverRaw.Close()
 
-	// Wrap server HandlePacket so first SYN triggers AcceptSYN
-	orig := cIO.peerS
-	_ = orig
-	if err := server.AcceptSYN(TCPPacket{SrcPort: 51001, DstPort: 9528, Seq: client.tcpSeq, Flags: FlagSYN}); err != nil {
+	if err := serverRaw.AcceptSYN(TCPPacket{SrcPort: 51001, DstPort: 9528, Seq: clientRaw.tcpSeq, Flags: FlagSYN}); err != nil {
 		t.Fatalf("AcceptSYN: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := client.DialHandshake(ctx); err != nil {
+	if err := clientRaw.DialHandshake(ctx); err != nil {
 		t.Fatalf("DialHandshake: %v", err)
 	}
 
-	// Send 64 KB across 10% packet loss in multiple frames
+	srvFCCh := make(chan *sctpFrameConn, 1)
+	srvErrCh := make(chan error, 1)
+	go func() {
+		fc, err := acceptSCTPFrameConn(ctx, serverRaw, serverRaw.LocalAddr(), serverRaw.RemoteAddr())
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		srvFCCh <- fc
+	}()
+
+	client, err := dialSCTPFrameConn(ctx, clientRaw, clientRaw.LocalAddr(), clientRaw.RemoteAddr())
+	if err != nil {
+		t.Fatalf("dialSCTPFrameConn: %v", err)
+	}
+	defer client.Close()
+
+	var server *sctpFrameConn
+	select {
+	case server = <-srvFCCh:
+		defer server.Close()
+	case serr := <-srvErrCh:
+		t.Fatalf("acceptSCTPFrameConn: %v", serr)
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for server SCTP association")
+	}
+
+	// Send 64 KB across 10% packet loss in 4 KB frames plus one 150 KB multi-chunk frame.
 	payload := make([]byte, 64*1024)
 	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	bigFrame := make([]byte, 150*1024)
+	if _, err := rand.Read(bigFrame); err != nil {
 		t.Fatal(err)
 	}
 
@@ -115,6 +144,10 @@ func TestVisionTCPSessionHandshakeAndLossyTransfer(t *testing.T) {
 				return
 			}
 		}
+		if err := client.WriteFrame(bigFrame); err != nil {
+			errCh <- err
+			return
+		}
 		errCh <- nil
 	}()
 
@@ -126,11 +159,18 @@ func TestVisionTCPSessionHandshakeAndLossyTransfer(t *testing.T) {
 		}
 		got.Write(fr)
 	}
+	gotBig, err := server.ReadFrame()
+	if err != nil {
+		t.Fatalf("ReadFrame big: %v", err)
+	}
 	if err := <-errCh; err != nil {
 		t.Fatalf("WriteFrame: %v", err)
 	}
 	if !bytes.Equal(got.Bytes(), payload) {
 		t.Fatalf("lossy VisionTCP transfer corrupted bytes")
+	}
+	if !bytes.Equal(gotBig, bigFrame) {
+		t.Fatalf("lossy multi-chunk VisionTCP transfer corrupted bytes")
 	}
 }
 
@@ -195,7 +235,7 @@ func TestVisionTCPPrivilegeHintNonEmptyWhenUnsupported(t *testing.T) {
 }
 
 type reentrantCloseIO struct {
-	sess *VisionTCPSession
+	sess *VisionTCPConn
 }
 
 func (r *reentrantCloseIO) SendPacket(net.IP, uint16, []byte) error { return nil }
@@ -210,7 +250,7 @@ func (r *reentrantCloseIO) Close() error {
 
 func TestVisionTCPClientCloseNoDeadlock(t *testing.T) {
 	ioObj := &reentrantCloseIO{}
-	sess := NewVisionTCPSession(ioObj, net.IPv4(127, 0, 0, 1), 40002, true)
+	sess := NewVisionTCPConn(ioObj, net.IPv4(127, 0, 0, 1), 40002, true, nil)
 	ioObj.sess = sess
 
 	done := make(chan struct{})
@@ -222,7 +262,7 @@ func TestVisionTCPClientCloseNoDeadlock(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(1 * time.Second):
-		t.Fatalf("VisionTCPSession.Close deadlocked on reentrant io.Close")
+		t.Fatalf("VisionTCPConn.Close deadlocked on reentrant io.Close")
 	}
 }
 
@@ -463,21 +503,58 @@ func TestVisionTCPSessionIPv6HandshakeAndLossyTransfer(t *testing.T) {
 	cIO.peer = sIO
 	sIO.peer = cIO
 
-	client := NewVisionTCPSession(cIO, sIP, 9529, true)
-	server := NewVisionTCPSession(sIO, cIP, 51002, false)
-	cIO.peerS = server
-	sIO.peerS = client
-	defer client.Close()
-	defer server.Close()
+	clientRaw := NewVisionTCPConn(cIO, sIP, 9529, true, nil)
+	serverRaw := NewVisionTCPConn(sIO, cIP, 51002, false, nil)
+	cIO.peerS = serverRaw
+	sIO.peerS = clientRaw
+	defer clientRaw.Close()
+	defer serverRaw.Close()
 
-	if err := server.AcceptSYN(TCPPacket{SrcPort: 51002, DstPort: 9529, Seq: client.tcpSeq, Flags: FlagSYN}); err != nil {
+	if err := serverRaw.AcceptSYN(TCPPacket{SrcPort: 51002, DstPort: 9529, Seq: clientRaw.tcpSeq, Flags: FlagSYN}); err != nil {
 		t.Fatalf("AcceptSYN: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := client.DialHandshake(ctx); err != nil {
+	if err := clientRaw.DialHandshake(ctx); err != nil {
 		t.Fatalf("DialHandshake: %v", err)
+	}
+
+	linkKey := []byte("ipv6-stealth-datagram-link-key-32")
+	cliStealth, err := newClientStealthDatagramConn(clientRaw, linkKey)
+	if err != nil {
+		t.Fatalf("newClientStealthDatagramConn: %v", err)
+	}
+	srvStealth, err := newServerStealthDatagramConn(serverRaw, [][]byte{linkKey}, newNonceReplayCache())
+	if err != nil {
+		t.Fatalf("newServerStealthDatagramConn: %v", err)
+	}
+
+	srvFCCh := make(chan *sctpFrameConn, 1)
+	srvErrCh := make(chan error, 1)
+	go func() {
+		fc, err := acceptSCTPFrameConn(ctx, srvStealth, serverRaw.LocalAddr(), serverRaw.RemoteAddr())
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		srvFCCh <- fc
+	}()
+
+	client, err := dialSCTPFrameConn(ctx, cliStealth, clientRaw.LocalAddr(), clientRaw.RemoteAddr())
+	if err != nil {
+		t.Fatalf("dialSCTPFrameConn: %v", err)
+	}
+	defer client.Close()
+
+	var server *sctpFrameConn
+	select {
+	case server = <-srvFCCh:
+		defer server.Close()
+	case serr := <-srvErrCh:
+		t.Fatalf("acceptSCTPFrameConn: %v", serr)
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for IPv6 server SCTP association")
 	}
 
 	payload := make([]byte, 64*1024)
@@ -655,7 +732,7 @@ func TestVisionTCPLoopbackIPv4(t *testing.T) {
 type failingSendRawIO struct {
 	closeOnce sync.Once
 	mu        sync.Mutex
-	sessions  []*VisionTCPSession
+	sessions  []*VisionTCPConn
 	sendErr   error
 }
 
@@ -665,7 +742,7 @@ func (f *failingSendRawIO) SendPacket(net.IP, uint16, []byte) error {
 	return f.sendErr
 }
 func (f *failingSendRawIO) Close() error {
-	var list []*VisionTCPSession
+	var list []*VisionTCPConn
 	f.closeOnce.Do(func() {
 		f.mu.Lock()
 		list = f.sessions
@@ -680,7 +757,7 @@ func (f *failingSendRawIO) Close() error {
 
 func TestVisionTCPRawIOCloseOrderNoDeadlock(t *testing.T) {
 	ioObj := &failingSendRawIO{sendErr: syscall.EHOSTUNREACH}
-	sess := NewVisionTCPSession(ioObj, net.ParseIP("2408:8340::1"), 41894, true)
+	sess := NewVisionTCPConn(ioObj, net.ParseIP("2408:8340::1"), 41894, true, nil)
 	ioObj.mu.Lock()
 	ioObj.sessions = append(ioObj.sessions, sess)
 	ioObj.mu.Unlock()
@@ -718,67 +795,203 @@ func (n *noopPacketIO) SendPacket(_ net.IP, _ uint16, seg []byte) error {
 	return nil
 }
 
-func TestVisionTCPCoalescedAndSplitSegments(t *testing.T) {
+func TestVisionTCPConnStatelessDatagramZeroOverhead(t *testing.T) {
 	cliIO := &noopPacketIO{ip: net.IPv4(127, 0, 0, 1).To4(), port: 41001}
 	srvIO := &noopPacketIO{ip: net.IPv4(127, 0, 0, 1).To4(), port: 41002}
 
-	cli := NewVisionTCPSession(cliIO, srvIO.ip, srvIO.port, true)
-	srv := NewVisionTCPSession(srvIO, cliIO.ip, cliIO.port, false)
+	cli := NewVisionTCPConn(cliIO, srvIO.ip, srvIO.port, true, nil)
+	srv := NewVisionTCPConn(srvIO, cliIO.ip, cliIO.port, false, nil)
 	defer cli.Close()
 	defer srv.Close()
 
-	// Complete in-memory 3-way handshake state so HandlePacket processes ARQ payloads.
-	cli.mu.Lock()
-	cli.established = true
-	cli.mu.Unlock()
-	srv.mu.Lock()
-	srv.established = true
-	srv.mu.Unlock()
-
-	msg1 := []byte("first-frame-coalesced")
-	msg2 := []byte("second-frame-split-across-tcp-segments-with-more-bytes")
-	msg3 := []byte("third-frame-tail")
-
-	if err := cli.WriteFrame(msg1); err != nil {
-		t.Fatalf("WriteFrame msg1: %v", err)
+	dgram := []byte("pure-stateless-datagram-zero-header-overhead")
+	n, err := cli.Write(dgram)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
 	}
-	if err := cli.WriteFrame(msg2); err != nil {
-		t.Fatalf("WriteFrame msg2: %v", err)
-	}
-	if err := cli.WriteFrame(msg3); err != nil {
-		t.Fatalf("WriteFrame msg3: %v", err)
+	if n != len(dgram) {
+		t.Fatalf("wrote %d bytes, want %d", n, len(dgram))
 	}
 
-	var combined bytes.Buffer
 	cliIO.mu.Lock()
-	for _, rawSeg := range cliIO.pkts {
-		p, err := ParseTCPPacket(rawSeg)
-		if err != nil {
-			t.Fatalf("ParseTCPPacket: %v", err)
-		}
-		combined.Write(p.Payload)
+	if len(cliIO.pkts) != 1 {
+		cliIO.mu.Unlock()
+		t.Fatalf("expected exactly 1 raw TCP segment, got %d", len(cliIO.pkts))
 	}
+	rawSeg := cliIO.pkts[0]
 	cliIO.mu.Unlock()
 
-	allBytes := combined.Bytes()
-	if len(allBytes) < 30 {
-		t.Fatalf("unexpected short combined ARQ payload: %d", len(allBytes))
+	pkt, err := ParseTCPPacket(rawSeg)
+	if err != nil {
+		t.Fatalf("ParseTCPPacket: %v", err)
 	}
-	// Feed an aligned chunk coalescing frame 1 + partial frame 2, then the rest containing rest of frame 2 + frame 3.
-	splitAt := len(msg1) + 4 + arqHeaderLen + 11
-	if splitAt >= len(allBytes) {
-		splitAt = len(allBytes) / 2
+	if !bytes.Equal(pkt.Payload, dgram) {
+		t.Fatalf("TCP payload modified: got %x, want %x", pkt.Payload, dgram)
 	}
-	srv.HandlePacket(TCPPacket{SrcPort: cliIO.port, DstPort: srvIO.port, Flags: FlagPSH | FlagACK, Payload: allBytes[:splitAt]})
-	srv.HandlePacket(TCPPacket{SrcPort: cliIO.port, DstPort: srvIO.port, Flags: FlagPSH | FlagACK, Payload: allBytes[splitAt:]})
 
-	for idx, want := range [][]byte{msg1, msg2, msg3} {
-		got, err := srv.ReadFrame()
-		if err != nil {
-			t.Fatalf("ReadFrame %d: %v", idx+1, err)
+	srv.HandlePacket(pkt)
+
+	buf := make([]byte, 256)
+	gotN, err := srv.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if !bytes.Equal(buf[:gotN], dgram) {
+		t.Fatalf("received datagram %q, want %q", buf[:gotN], dgram)
+	}
+
+	srvIO.mu.Lock()
+	ackCount := len(srvIO.pkts)
+	srvIO.mu.Unlock()
+	if ackCount != 0 {
+		t.Fatalf("stateless VisionTCPConn must emit 0 standalone ACK packets on datagram receive, got %d", ackCount)
+	}
+}
+
+func TestVisionTCPPacketConnInterface(t *testing.T) {
+	var _ net.PacketConn = (*VisionTCPPacketConn)(nil)
+
+	cIP := net.IPv4(10, 1, 0, 1).To4()
+	sIP := net.IPv4(10, 1, 0, 2).To4()
+	cIO := &memPacketIO{ip: cIP, port: 42001}
+	sIO := &memPacketIO{ip: sIP, port: 42002}
+	cIO.peer = sIO
+	sIO.peer = cIO
+
+	srvAcceptCh := make(chan *VisionTCPConn, 2)
+	srvPC := NewVisionTCPPacketConn(
+		&net.TCPAddr{IP: sIP, Port: 42002},
+		func() (*VisionTCPConn, error) {
+			c, ok := <-srvAcceptCh
+			if !ok {
+				return nil, net.ErrClosed
+			}
+			return c, nil
+		},
+		nil,
+		func() error {
+			close(srvAcceptCh)
+			return nil
+		},
+	)
+	defer srvPC.Close()
+
+	cliPC := NewVisionTCPPacketConn(
+		&net.TCPAddr{IP: cIP, Port: 42001},
+		nil,
+		func(ctx context.Context, _ string) (*VisionTCPConn, error) {
+			cli := NewVisionTCPConn(cIO, sIP, 42002, true, nil)
+			srv := NewVisionTCPConn(sIO, cIP, 42001, false, nil)
+			cIO.peerS = srv
+			sIO.peerS = cli
+			if err := srv.AcceptSYN(TCPPacket{SrcPort: 42001, DstPort: 42002, Seq: cli.tcpSeq, Flags: FlagSYN}); err != nil {
+				return nil, err
+			}
+			srvAcceptCh <- srv
+			if err := cli.DialHandshake(ctx); err != nil {
+				return nil, err
+			}
+			return cli, nil
+		},
+		nil,
+	)
+	defer cliPC.Close()
+
+	dstAddr := &net.TCPAddr{IP: sIP, Port: 42002}
+	msg := []byte("packetconn-hello")
+	if _, err := cliPC.WriteTo(msg, dstAddr); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+
+	buf := make([]byte, 256)
+	_ = srvPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, from, err := srvPC.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if !bytes.Equal(buf[:n], msg) {
+		t.Fatalf("got %q, want %q", buf[:n], msg)
+	}
+
+	reply := []byte("packetconn-reply")
+	if _, err := srvPC.WriteTo(reply, from); err != nil {
+		t.Fatalf("reply WriteTo: %v", err)
+	}
+	_ = cliPC.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = cliPC.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("client ReadFrom: %v", err)
+	}
+	if !bytes.Equal(buf[:n], reply) {
+		t.Fatalf("got %q, want %q", buf[:n], reply)
+	}
+
+	_ = cliPC.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+	if _, _, err := cliPC.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
+
+func TestVisionTCPStealthZeroByteActiveProbes(t *testing.T) {
+	srvIO := &noopPacketIO{ip: net.IPv4(127, 0, 0, 1).To4(), port: 43001}
+	cliIP := net.IPv4(127, 0, 0, 1).To4()
+	srvRaw := NewVisionTCPConn(srvIO, cliIP, 43002, false, nil)
+	defer srvRaw.Close()
+
+	srvRaw.mu.Lock()
+	srvRaw.established = true
+	srvRaw.mu.Unlock()
+
+	linkKey := []byte("0123456789abcdef0123456789abcdef")
+	sc, err := newServerStealthDatagramConn(srvRaw, [][]byte{linkKey}, newNonceReplayCache())
+	if err != nil {
+		t.Fatalf("newServerStealthDatagramConn: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, aerr := acceptSCTPFrameConn(ctx, sc, srvRaw.LocalAddr(), srvRaw.RemoteAddr())
+		done <- aerr
+	}()
+
+	// Send unauthenticated HTTP, TLS, and raw SCTP-INIT-shaped active probes.
+	probes := [][]byte{
+		[]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+		{0x16, 0x03, 0x01, 0x00, 0x20, 0x01, 0x00, 0x00},
+		// Minimal SCTP common header + INIT chunk type (0x01)
+		{0x13, 0x88, 0x13, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x14, 0x11, 0x22, 0x33, 0x44, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x01},
+	}
+	var seq uint32 = 100
+	for _, p := range probes {
+		srvRaw.HandlePacket(TCPPacket{
+			SrcPort: 43002,
+			DstPort: 43001,
+			Seq:     seq,
+			Flags:   FlagPSH | FlagACK,
+			Payload: p,
+		})
+		seq += uint32(len(p))
+	}
+
+	if err := <-done; err == nil {
+		t.Fatalf("expected unauthenticated active probes to fail SCTP handshake")
+	}
+	if !sc.sawInvalid.Load() {
+		t.Fatalf("expected serverStealthDatagramConn to mark sawInvalid on unauthenticated probes")
+	}
+
+	srvIO.mu.Lock()
+	defer srvIO.mu.Unlock()
+	for idx, rawSeg := range srvIO.pkts {
+		pkt, perr := ParseTCPPacket(rawSeg)
+		if perr != nil {
+			t.Fatalf("ParseTCPPacket %d: %v", idx, perr)
 		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("frame %d mismatch: got %q, want %q", idx+1, got, want)
+		if len(pkt.Payload) > 0 {
+			t.Fatalf("server emitted %d payload bytes to unauthenticated active probe", len(pkt.Payload))
 		}
 	}
 }
