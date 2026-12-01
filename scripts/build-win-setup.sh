@@ -48,9 +48,6 @@ if embed:
             "lan://multicast",
             "dht://mainline",
         ],
-        "turn_server": os.environ.get("AETHERMESH_TURN", ""),
-        "turn_user": os.environ.get("AETHERMESH_TURN_USER", ""),
-        "turn_pass": os.environ.get("AETHERMESH_TURN_PASS", ""),
         "agent_listen": "127.0.0.1:10808",
         "agent_exit": "",
     }

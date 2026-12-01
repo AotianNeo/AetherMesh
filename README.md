@@ -105,6 +105,6 @@ aethermesh mesh join --key <TARGET_KEY> --name target-host --shared-backbone
 # On the controller:
 aethermesh mesh join --key <CONTROLLER_KEY> --trust <TARGET_KEY>:control --shared-backbone
 
-# Optional self-hosted WebSocket signaling + TURN relay
-aethermesh relay --public-ip <SERVER_IP> --user <USER> --pass <PASS>
+# Optional VPS relay node (automatically relays encrypted traffic for peers behind strict NATs)
+aethermesh mesh join --relay-only --direct-listen :9528 --direct-addr <SERVER_IP>:9528 --user-key <AETHER_KEY>
 ```

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +29,7 @@ var defaultDHTRouters = []string{
 	"dht.transmissionbt.com:6881",
 	"router.utorrent.com:6881",
 	"dht.aelitis.com:6881",
+	"dht.libtorrent.org:25401",
 }
 
 const dhtClientVersion = "LT\x01\x02"
@@ -80,8 +82,8 @@ func activeDHTInfoHashes(room, token string) [][20]byte {
 
 func dhtCachePath() string {
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
+	if err != nil || strings.TrimSpace(home) == "" {
+		return filepath.Join(os.TempDir(), "aethermesh-dht-cache.json")
 	}
 	return filepath.Join(home, ".aethermesh", "dht-cache.json")
 }
@@ -116,14 +118,77 @@ func saveDHTCache(addrs []string) {
 	}
 }
 
+func resolveBootstrapAddrs(hostPort string) []*net.UDPAddr {
+	hostPort = strings.TrimSpace(hostPort)
+	if hostPort == "" {
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		if ua, rErr := net.ResolveUDPAddr("udp", hostPort); rErr == nil {
+			return []*net.UDPAddr{ua}
+		}
+		return nil
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return []*net.UDPAddr{{IP: ip, Port: port}}
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil || len(ips) == 0 {
+		if ua, rErr := net.ResolveUDPAddr("udp", hostPort); rErr == nil {
+			return []*net.UDPAddr{ua}
+		}
+		return nil
+	}
+	var v4, v6 []*net.UDPAddr
+	seen := make(map[string]bool, len(ips))
+	for _, ip := range ips {
+		ua := &net.UDPAddr{IP: ip, Port: port}
+		k := ua.String()
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		if ip.To4() != nil {
+			v4 = append(v4, ua)
+		} else {
+			v6 = append(v6, ua)
+		}
+	}
+	return append(v4, v6...)
+}
+
+func parseDHTListenPort(rawURL string) int {
+	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
+		if q, err := url.ParseQuery(rawURL[idx+1:]); err == nil {
+			if pStr := strings.TrimSpace(q.Get("port")); pStr != "" {
+				if p, err := strconv.Atoi(pStr); err == nil && p > 0 && p <= 65535 {
+					return p
+				}
+			}
+		}
+	}
+	if pStr := strings.TrimSpace(os.Getenv("AETHER_DHT_PORT")); pStr != "" {
+		if p, err := strconv.Atoi(pStr); err == nil && p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return 0
+}
+
 func connectDHT(ctx context.Context, opts Options) (Channel, error) {
 	c, err := newCodec(opts.Room, opts.Token)
 	if err != nil {
 		return nil, err
 	}
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	listenPort := parseDHTListenPort(opts.URL)
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: listenPort})
 	if err != nil {
-		udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: listenPort})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("dht udp listen: %w", err)
@@ -149,28 +214,32 @@ func connectDHT(ctx context.Context, opts Options) (Channel, error) {
 
 	target := strings.TrimPrefix(strings.TrimSpace(opts.URL), "dht://")
 	target = strings.TrimPrefix(target, "DHT://")
+	if idx := strings.IndexByte(target, '?'); idx >= 0 {
+		target = target[:idx]
+	}
 	target = strings.TrimSuffix(target, "/")
 
 	if target == "" || strings.EqualFold(target, "mainline") {
 		for _, hostPort := range defaultDHTRouters {
-			if ua, err := net.ResolveUDPAddr("udp", hostPort); err == nil {
+			for _, ua := range resolveBootstrapAddrs(hostPort) {
 				d.routingNodes[ua.String()] = dhtNode{addr: ua}
 			}
 		}
 		for _, cached := range loadDHTCache() {
-			if ua, err := net.ResolveUDPAddr("udp", cached); err == nil {
+			for _, ua := range resolveBootstrapAddrs(cached) {
 				d.routingNodes[ua.String()] = dhtNode{addr: ua}
 			}
 		}
 	} else {
 		d.explicitBootstrap = target
-		ua, err := net.ResolveUDPAddr("udp", target)
-		if err != nil {
+		for _, ua := range resolveBootstrapAddrs(target) {
+			d.routingNodes[ua.String()] = dhtNode{addr: ua}
+		}
+		if len(d.routingNodes) == 0 {
 			_ = udpConn.Close()
 			cancel()
-			return nil, fmt.Errorf("resolve dht bootstrap %q: %w", target, err)
+			return nil, fmt.Errorf("resolve dht bootstrap %q: no addresses resolved", target)
 		}
-		d.routingNodes[ua.String()] = dhtNode{addr: ua}
 	}
 
 	if len(d.routingNodes) == 0 {
@@ -244,14 +313,25 @@ func (d *dhtChannel) Close() error {
 
 func (d *dhtChannel) crawlLoop() {
 	d.queryAllHashes()
-	ticker := time.NewTicker(15 * time.Second)
-	defer ticker.Stop()
+	fastTicker := time.NewTicker(5 * time.Second)
+	defer fastTicker.Stop()
+	lastQuery := time.Now()
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
-		case <-ticker.C:
-			d.queryAllHashes()
+		case <-fastTicker.C:
+			d.mu.RLock()
+			discCount := len(d.discovered)
+			d.mu.RUnlock()
+			interval := 15 * time.Second
+			if discCount == 0 && time.Since(d.startedAt) < 60*time.Second {
+				interval = 5 * time.Second
+			}
+			if time.Since(lastQuery) >= interval-100*time.Millisecond {
+				lastQuery = time.Now()
+				d.queryAllHashes()
+			}
 		}
 	}
 }
@@ -441,6 +521,7 @@ func (d *dhtChannel) ingestCompactNodes(raw []byte, stride, ipLen int) {
 	var shouldSave bool
 	var newlyAdded []*net.UDPAddr
 
+	var discCount int
 	d.mu.Lock()
 	for i := 0; i+stride <= len(raw); i += stride {
 		var nid [20]byte
@@ -460,7 +541,8 @@ func (d *dhtChannel) ingestCompactNodes(raw []byte, stride, ipLen int) {
 			}
 		}
 	}
-	if d.explicitBootstrap == "" && time.Since(d.lastCacheSave) > 60*time.Second && len(d.routingNodes) > 4 {
+	discCount = len(d.discovered)
+	if d.explicitBootstrap == "" && (d.lastCacheSave.IsZero() || time.Since(d.lastCacheSave) > 60*time.Second) && len(d.routingNodes) > 4 {
 		d.lastCacheSave = time.Now()
 		shouldSave = true
 		for k := range d.routingNodes {
@@ -469,7 +551,7 @@ func (d *dhtChannel) ingestCompactNodes(raw []byte, stride, ipLen int) {
 	}
 	d.mu.Unlock()
 
-	if len(newlyAdded) > 0 && time.Since(d.startedAt) < 12*time.Second {
+	if len(newlyAdded) > 0 && time.Since(d.startedAt) < 35*time.Second && (discCount == 0 || time.Since(d.startedAt) < 12*time.Second) {
 		hashes := activeDHTInfoHashes(d.opts.Room, d.opts.Token)
 		for _, ih := range hashes {
 			pkt := bencodeEncode(map[string]any{

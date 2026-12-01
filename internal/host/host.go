@@ -121,9 +121,6 @@ func (s *Service) Run(ctx context.Context) error {
 
 	iceOpts := p2p.ICEOptions{
 		STUNServers: s.cfg.STUNServers,
-		TURNServer:  s.cfg.TURNServer,
-		TURNUser:    s.cfg.TURNUser,
-		TURNPass:    s.cfg.TURNPass,
 	}
 
 	seenOffers := make(map[string]time.Time)

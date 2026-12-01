@@ -253,8 +253,8 @@ func (l *linuxRawSocketIO) installRSTSuppression() {
 	portStr := strconv.Itoa(int(l.localPort))
 	if path, err := exec.LookPath("nft"); err == nil && l.nftTable != "" {
 		script := fmt.Sprintf(
-			"table inet %s {\n\tchain output {\n\t\ttype filter hook output priority 0; policy accept;\n\t\ttcp sport %s tcp flags & rst == rst drop\n\t}\n}\n",
-			l.nftTable, portStr,
+			"table inet %s {\n\tchain prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n\t\ttcp dport %s notrack\n\t}\n\tchain output_raw {\n\t\ttype filter hook output priority raw; policy accept;\n\t\ttcp sport %s notrack\n\t}\n\tchain output {\n\t\ttype filter hook output priority 0; policy accept;\n\t\ttcp sport %s tcp flags & rst == rst drop\n\t}\n}\n",
+			l.nftTable, portStr, portStr, portStr,
 		)
 		cmd := exec.Command(path, "-f", "-")
 		cmd.Stdin = strings.NewReader(script)

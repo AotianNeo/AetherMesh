@@ -128,16 +128,11 @@ func exchangeRouteID(ctx context.Context, conn FrameConn, localRouteID string) (
 	if len(localRouteID) > maxRouteIDLen {
 		return "", fmt.Errorf("local route id too long")
 	}
-	done := make(chan struct{})
-	defer close(done)
 	if ctx != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = conn.Close()
-			case <-done:
-			}
-		}()
+		stop := context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+		})
+		defer stop()
 	}
 	hello := append([]byte(linkMagic), []byte(localRouteID)...)
 	if err := conn.WriteFrame(hello); err != nil {
