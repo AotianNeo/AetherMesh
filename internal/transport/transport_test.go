@@ -582,3 +582,71 @@ func TestVisionTCPLoopbackIPv6(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, msg)
 	}
 }
+
+func TestVisionTCPLoopbackIPv4(t *testing.T) {
+	if !VisionTCPSupported() {
+		t.Skip("VisionTCPSupported() is false (requires root privileges)")
+	}
+	ln, err := ListenVisionTCP("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenVisionTCP(127.0.0.1:0): %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srvConnCh := make(chan FrameConn, 1)
+	srvIDCh := make(chan string, 1)
+	srvErrCh := make(chan error, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			srvErrCh <- aerr
+			return
+		}
+		rid, herr := exchangeRouteID(ctx, c, "srv-v4-raw")
+		if herr != nil {
+			_ = c.Close()
+			srvErrCh <- herr
+			return
+		}
+		srvIDCh <- rid
+		srvConnCh <- c
+	}()
+
+	target := fmt.Sprintf("127.0.0.1:%d", ln.Port())
+	cliConn, cliRemoteID, err := DialVisionTCP(ctx, target, "cli-v4-raw")
+	if err != nil {
+		t.Fatalf("DialVisionTCP(%s): %v", target, err)
+	}
+	defer cliConn.Close()
+	if cliRemoteID != "srv-v4-raw" {
+		t.Fatalf("client saw remote route id %q, want srv-v4-raw", cliRemoteID)
+	}
+
+	var srvConn FrameConn
+	select {
+	case srvConn = <-srvConnCh:
+		defer srvConn.Close()
+	case aerr := <-srvErrCh:
+		t.Fatalf("server accept/handshake failed: %v", aerr)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for server on IPv4 raw socket")
+	}
+	if srvID := <-srvIDCh; srvID != "cli-v4-raw" {
+		t.Fatalf("unexpected server-seen route id: %q", srvID)
+	}
+
+	msg := []byte("kernel-af-inet-visiontcp-loopback-ok")
+	if err := cliConn.WriteFrame(msg); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	got, err := srvConn.ReadFrame()
+	if err != nil {
+		t.Fatalf("ReadFrame: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("got %q, want %q", got, msg)
+	}
+}
