@@ -26,10 +26,20 @@ const (
 	SessionAccountIDLen = 66
 	// SessionSeedBytes is the 128-bit cryptographic master entropy size (encoded as 12 BIP-39 words).
 	SessionSeedBytes = 16
-	// SessionMnemonicWords is the number of English words in a Session recovery phrase.
+	// SessionSeed256Bytes is the 256-bit entropy size used for 24-word custom UserKey backup phrases.
+	SessionSeed256Bytes = 32
+	// SessionMnemonicWords is the number of English words in a standard Session recovery phrase.
 	SessionMnemonicWords = 12
+	// SessionMnemonicWords24 is the number of English words in a 256-bit recovery phrase.
+	SessionMnemonicWords24 = 24
 	// SessionAccountFileName is the default persisted account file name under the app config directory.
 	SessionAccountFileName = "session_account.json"
+
+	legacyKeyMagic0 byte = 'A'
+	legacyKeyMagic1 byte = 'M'
+	legacyKeyMagic2 byte = 'K'
+	legacyHexLower  byte = 0x0c
+	legacyHexUpper  byte = 0x8c
 )
 
 var (
@@ -185,6 +195,78 @@ func DecodeSessionMnemonic(mnemonic string) ([SessionSeedBytes]byte, error) {
 	return seed, nil
 }
 
+// EncodeSessionMnemonic256 encodes a 32-byte (256-bit) payload into a standard 24-word BIP-39 phrase with 8-bit SHA-256 checksum.
+func EncodeSessionMnemonic256(seed32 [SessionSeed256Bytes]byte) string {
+	hash := sha256.Sum256(seed32[:])
+	checksum := hash[0] // 8 bits
+
+	var bits [264]byte
+	for i := 0; i < SessionSeed256Bytes; i++ {
+		for b := 0; b < 8; b++ {
+			bits[i*8+b] = (seed32[i] >> uint(7-b)) & 1
+		}
+	}
+	for b := 0; b < 8; b++ {
+		bits[256+b] = (checksum >> uint(7-b)) & 1
+	}
+
+	words := make([]string, SessionMnemonicWords24)
+	for w := 0; w < SessionMnemonicWords24; w++ {
+		idx := 0
+		for b := 0; b < 11; b++ {
+			idx = (idx << 1) | int(bits[w*11+b])
+		}
+		words[w] = sessionWordlist[idx]
+	}
+	return strings.Join(words, " ")
+}
+
+func splitMnemonicWords(mnemonic string) []string {
+	normalized := strings.NewReplacer(",", " ", "，", " ", ";", " ", "\t", " ", "\n", " ", "\r", " ").Replace(mnemonic)
+	return strings.Fields(strings.ToLower(normalized))
+}
+
+// DecodeSessionMnemonic256 parses and checksum-verifies a 24-word BIP-39 recovery phrase into its 32-byte payload.
+func DecodeSessionMnemonic256(mnemonic string) ([SessionSeed256Bytes]byte, error) {
+	initSessionWordIndex()
+
+	words := splitMnemonicWords(mnemonic)
+	if len(words) != SessionMnemonicWords24 {
+		return [SessionSeed256Bytes]byte{}, fmt.Errorf("recovery phrase must contain %d words, got %d", SessionMnemonicWords24, len(words))
+	}
+
+	var bits [264]byte
+	for w, word := range words {
+		idx, ok := sessionWordIndex[word]
+		if !ok {
+			return [SessionSeed256Bytes]byte{}, fmt.Errorf("unknown recovery phrase word #%d: %q", w+1, word)
+		}
+		for b := 0; b < 11; b++ {
+			bits[w*11+b] = byte((idx >> uint(10-b)) & 1)
+		}
+	}
+
+	var seed [SessionSeed256Bytes]byte
+	for i := 0; i < SessionSeed256Bytes; i++ {
+		var val byte
+		for b := 0; b < 8; b++ {
+			val = (val << 1) | bits[i*8+b]
+		}
+		seed[i] = val
+	}
+
+	var gotChecksum byte
+	for b := 0; b < 8; b++ {
+		gotChecksum = (gotChecksum << 1) | bits[256+b]
+	}
+	wantChecksum := sha256.Sum256(seed[:])[0]
+	if gotChecksum != wantChecksum {
+		clear(seed[:])
+		return [SessionSeed256Bytes]byte{}, errors.New("invalid recovery phrase checksum (please verify word order and spelling)")
+	}
+	return seed, nil
+}
+
 // SessionAccountFromSeed deterministically derives a SessionAccount from a 16-byte master seed.
 func SessionAccountFromSeed(seed [SessionSeedBytes]byte, displayName string) (*SessionAccount, error) {
 	var edInput [len("aethermesh-session-ed25519-v1:") + SessionSeedBytes]byte
@@ -197,9 +279,19 @@ func SessionAccountFromSeed(seed [SessionSeedBytes]byte, displayName string) (*S
 	clear(edSeed[:])
 	pub := priv.Public().(ed25519.PublicKey)
 
-	mac := hmac.New(sha256.New, seed[:])
-	mac.Write([]byte("aethermesh-session-mesh-key-v1"))
-	meshKey := "ams1-" + hex.EncodeToString(mac.Sum(nil))
+	var meshKey string
+	if seed[0] == legacyKeyMagic0 && seed[1] == legacyKeyMagic1 && seed[2] == legacyKeyMagic2 &&
+		(seed[3] == legacyHexLower || seed[3] == legacyHexUpper) {
+		hexPart := hex.EncodeToString(seed[4:16])
+		if seed[3] == legacyHexUpper {
+			hexPart = strings.ToUpper(hexPart)
+		}
+		meshKey = "aether-" + hexPart
+	} else {
+		mac := hmac.New(sha256.New, seed[:])
+		mac.Write([]byte("aethermesh-session-mesh-key-v1"))
+		meshKey = "ams1-" + hex.EncodeToString(mac.Sum(nil))
+	}
 
 	return &SessionAccount{
 		Seed:        seed,
@@ -212,17 +304,92 @@ func SessionAccountFromSeed(seed [SessionSeedBytes]byte, displayName string) (*S
 	}, nil
 }
 
+func sessionAccountFromCustomSeed32(seed32 [SessionSeed256Bytes]byte, displayName string) (*SessionAccount, error) {
+	keyLen := int(seed32[0])
+	if keyLen < 16 || keyLen > 31 {
+		return nil, errors.New("invalid 24-word custom key payload")
+	}
+	userKey := string(seed32[1 : 1+keyLen])
+
+	var edInput [len("aethermesh-session-ed25519-v2:") + SessionSeed256Bytes]byte
+	n := copy(edInput[:], "aethermesh-session-ed25519-v2:")
+	copy(edInput[n:], seed32[:])
+	edSeed := sha256.Sum256(edInput[:])
+	clear(edInput[:])
+
+	priv := ed25519.NewKeyFromSeed(edSeed[:])
+	clear(edSeed[:])
+	pub := priv.Public().(ed25519.PublicKey)
+
+	var shortSeed [SessionSeedBytes]byte
+	copy(shortSeed[:], sha256.New().Sum(seed32[:])[:SessionSeedBytes])
+
+	return &SessionAccount{
+		Seed:        shortSeed,
+		Mnemonic:    EncodeSessionMnemonic256(seed32),
+		AccountID:   EncodeSessionAccountID(pub),
+		Identity:    &DeviceIdentity{Priv: priv, Pub: pub},
+		MeshUserKey: userKey,
+		DisplayName: strings.TrimSpace(displayName),
+		CreatedAt:   time.Now().UTC(),
+	}, nil
+}
+
+// SessionAccountFromUserKey losslessly maps an existing Mesh UserKey into a deterministic
+// BIP-39 mnemonic (12 words for standard "aether-<24 hex>" keys, or 24 words for custom
+// 16..31-byte keys) so desktop devices can export a mnemonic that restores the exact same MeshUserKey.
+func SessionAccountFromUserKey(userKey, displayName string) (*SessionAccount, error) {
+	key := strings.TrimSpace(userKey)
+	if len(key) < 16 {
+		return nil, errors.New("user key must be at least 16 characters")
+	}
+	if strings.HasPrefix(key, "aether-") && len(key) == len("aether-")+24 {
+		rest := key[len("aether-"):]
+		if raw, err := hex.DecodeString(rest); err == nil && len(raw) == 12 {
+			var seed [SessionSeedBytes]byte
+			seed[0] = legacyKeyMagic0
+			seed[1] = legacyKeyMagic1
+			seed[2] = legacyKeyMagic2
+			if rest == strings.ToUpper(rest) && rest != strings.ToLower(rest) {
+				seed[3] = legacyHexUpper
+			} else {
+				seed[3] = legacyHexLower
+			}
+			copy(seed[4:], raw)
+			return SessionAccountFromSeed(seed, displayName)
+		}
+	}
+	if len(key) <= 31 {
+		var seed32 [SessionSeed256Bytes]byte
+		seed32[0] = byte(len(key))
+		copy(seed32[1:], []byte(key))
+		return sessionAccountFromCustomSeed32(seed32, displayName)
+	}
+	return nil, errors.New("当前密钥长度超过 31 字节且非助记词派生，请点击「新建账号 ID」生成 12 词助记词账号")
+}
+
 // GenerateSessionAccount generates a brand-new 128-bit cryptographic SessionAccount and 12-word recovery phrase.
 func GenerateSessionAccount(displayName string) (*SessionAccount, error) {
 	var seed [SessionSeedBytes]byte
 	if _, err := rand.Read(seed[:]); err != nil {
 		return nil, fmt.Errorf("generate session entropy: %w", err)
 	}
+	if seed[0] == legacyKeyMagic0 && seed[1] == legacyKeyMagic1 && seed[2] == legacyKeyMagic2 {
+		seed[0] ^= 0x01
+	}
 	return SessionAccountFromSeed(seed, displayName)
 }
 
-// SessionAccountFromMnemonic restores an existing SessionAccount from a 12-word recovery phrase.
+// SessionAccountFromMnemonic restores an existing SessionAccount from a 12-word (or 24-word custom key) recovery phrase.
 func SessionAccountFromMnemonic(mnemonic, displayName string) (*SessionAccount, error) {
+	words := splitMnemonicWords(mnemonic)
+	if len(words) == SessionMnemonicWords24 {
+		seed32, err := DecodeSessionMnemonic256(mnemonic)
+		if err != nil {
+			return nil, err
+		}
+		return sessionAccountFromCustomSeed32(seed32, displayName)
+	}
 	seed, err := DecodeSessionMnemonic(mnemonic)
 	if err != nil {
 		return nil, err

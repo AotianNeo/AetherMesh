@@ -273,6 +273,17 @@
   .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 500; }
   .field-full { grid-column: 1 / -1; }
 
+  .mnemonic-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px;
+  }
+  .mnemonic-pill {
+    background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px;
+    padding: 7px 10px; font-family: var(--mono); font-size: 12.5px;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .mnemonic-idx { color: var(--muted); font-size: 11px; min-width: 18px; user-select: none; }
+  .mnemonic-word { color: var(--text); font-weight: 600; }
+
   .toast {
     position: fixed; right: 20px; bottom: 20px; z-index: 99;
     background: #ffffff; border: 1px solid #cbd5e1;
@@ -432,8 +443,21 @@
             <button class="btn btn-primary" onclick="switchTabByName('console')">打开当前Agent终端</button>
             <button class="btn" onclick="runSysInfo()">查询Agent系统详情</button>
             <button class="btn" onclick="switchTabByName('chat')">发送端到端消息</button>
+            <button id="overviewMnemonicBtn" class="btn" onclick="toggleOverviewMnemonic()">查看本机助记词</button>
             <button class="btn" onclick="copyText('http://192.168.1.1')">复制路由器地址 192.168.1.1</button>
             <button class="btn" onclick="copyMeshHost()">复制 .mesh 魔法域名</button>
+          </div>
+          <div id="overviewMnemonicPanel" style="display:none;margin-top:12px;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+              <div style="font-size:12.5px;font-weight:600;color:var(--green);">本机恢复助记词（Android / iOS 手机端导入即可同步加入当前加密 Mesh）</div>
+              <button class="btn btn-sm" onclick="hideMnemonicPanels()">隐藏</button>
+            </div>
+            <div id="overviewMnemonicGrid" class="mnemonic-grid"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+              <button class="btn btn-primary btn-sm" onclick="copyCachedMnemonic()">复制全部助记词</button>
+              <button class="btn btn-sm" onclick="copySessionID()">复制 05... 账号 ID</button>
+              <span style="font-size:11.5px;color:var(--muted);">切勿截图外泄，导入手机端后即可互通电脑、路由与云主机</span>
+            </div>
           </div>
           <pre id="sysinfoBox" style="display:none;margin-top:12px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:12px;font-family:var(--mono);font-size:12px;color:#0f172a;overflow-x:auto;"></pre>
         </div>
@@ -513,8 +537,8 @@
       <!-- Settings -->
       <section id="view-settings" class="view">
         <div class="card">
-          <div class="card-title" style="font-size:14px;color:var(--text);margin-bottom:6px;">仿 Session 匿名账号 ID 与 12 词助记词</div>
-          <div style="font-size:12px;color:var(--muted);margin-bottom:12px;">66 位十六进制公开账号 ID（<code>05...</code>）可直接发给好友添加端到端信任；同一组 12 词助记词在桌面端与 Android 手机端导入后自动还原相同 ID 并互通设备。</div>
+          <div class="card-title" style="font-size:14px;color:var(--text);margin-bottom:6px;">仿 Session 匿名账号 ID 与恢复助记词</div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:12px;">66 位十六进制公开账号 ID（<code>05...</code>）可直接发给好友添加端到端信任；同一组助记词在桌面端、Android 与 iOS 手机端导入后自动还原一致身份并互通设备。</div>
           <div class="field field-full" style="margin-bottom:10px;">
             <label>本机公开账号 ID (Account ID)</label>
             <div style="display:flex;gap:8px;">
@@ -523,14 +547,18 @@
             </div>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-            <button class="btn btn-primary" onclick="createSessionID()">新建账号 ID</button>
+            <button id="revealMnemonicBtn" class="btn btn-primary" onclick="revealSessionMnemonic()">查看本机助记词</button>
             <button class="btn" onclick="toggleImportMnemonic()">导入现有助记词</button>
-            <button id="revealMnemonicBtn" class="btn" onclick="revealSessionMnemonic()" style="display:none;">查看助记词备份</button>
+            <button class="btn" onclick="createSessionID()">新建账号 ID</button>
           </div>
           <div id="mnemonicBackupBox" style="display:none;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;">
-            <div style="font-size:12px;font-weight:600;color:var(--green);margin-bottom:6px;">12 词恢复助记词（请离线妥善保存，切勿泄露）</div>
-            <div id="mnemonicWordsText" style="font-family:var(--mono);font-size:13px;line-height:1.6;word-break:break-word;margin-bottom:8px;"></div>
-            <button class="btn btn-sm" onclick="copyText(document.getElementById('mnemonicWordsText').textContent)">复制助记词</button>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+              <div style="font-size:12px;font-weight:600;color:var(--green);">本机恢复助记词（请离线妥善保存，切勿泄露）</div>
+              <button class="btn btn-sm" onclick="hideMnemonicPanels()">隐藏</button>
+            </div>
+            <div id="mnemonicWordGrid" class="mnemonic-grid"></div>
+            <div id="mnemonicWordsText" style="font-family:var(--mono);font-size:12.5px;line-height:1.6;word-break:break-word;color:var(--muted);margin-bottom:8px;user-select:all;"></div>
+            <button class="btn btn-primary btn-sm" onclick="copyCachedMnemonic()">复制全部助记词</button>
           </div>
           <div id="mnemonicImportBox" style="display:none;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;">
             <label style="font-size:12px;font-weight:600;color:var(--text);display:block;margin-bottom:6px;">输入 12 词助记词（空格分隔）</label>
@@ -647,8 +675,43 @@ function switchTabByName(name) {
   switchTab(name, btn);
 }
 
+let cachedMnemonic = '';
+
+function renderDesktopMnemonicGrid(containerId, phrase) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const words = (phrase || '').trim().split(/\s+/).filter(Boolean);
+  el.innerHTML = words.map((w, i) =>
+    `<div class="mnemonic-pill"><span class="mnemonic-idx">${i + 1}.</span><span class="mnemonic-word">${escHTML(w)}</span></div>`
+  ).join('');
+}
+
+function showDesktopMnemonic(phrase) {
+  cachedMnemonic = (phrase || '').trim();
+  renderDesktopMnemonicGrid('mnemonicWordGrid', cachedMnemonic);
+  renderDesktopMnemonicGrid('overviewMnemonicGrid', cachedMnemonic);
+  const txtEl = document.getElementById('mnemonicWordsText');
+  if (txtEl) txtEl.textContent = cachedMnemonic;
+}
+
+function hideMnemonicPanels() {
+  const b1 = document.getElementById('mnemonicBackupBox');
+  const b2 = document.getElementById('overviewMnemonicPanel');
+  if (b1) b1.style.display = 'none';
+  if (b2) b2.style.display = 'none';
+  const btn1 = document.getElementById('revealMnemonicBtn');
+  const btn2 = document.getElementById('overviewMnemonicBtn');
+  if (btn1) btn1.textContent = '查看本机助记词';
+  if (btn2) btn2.textContent = '查看本机助记词';
+}
+
+function copyCachedMnemonic() {
+  if (!cachedMnemonic) return toast('请先点击查看本机助记词');
+  copyText(cachedMnemonic);
+}
+
 function copySessionID() {
-  const v = (document.getElementById('sessionIdBox') || {}).value || '';
+  const v = (document.getElementById('sessionIdBox') || {}).value || state.session_id || '';
   if (!v) return toast('当前暂无账号 ID');
   copyText(v);
 }
@@ -665,7 +728,7 @@ async function createSessionID() {
   const r = await api('/api/session/create', { display_name: name.trim() });
   if (r.error) return toast('新建 ID 失败：' + r.error);
   document.getElementById('sessionIdBox').value = r.account_id || '';
-  document.getElementById('mnemonicWordsText').textContent = r.mnemonic || '';
+  showDesktopMnemonic(r.mnemonic || '');
   document.getElementById('mnemonicBackupBox').style.display = 'block';
   settingsLoaded = false;
   toast('已生成新账号 ID，请务必备份 12 词助记词');
@@ -680,16 +743,44 @@ async function submitImportMnemonic() {
   document.getElementById('sessionIdBox').value = r.account_id || '';
   document.getElementById('mnemonicImportBox').style.display = 'none';
   document.getElementById('importMnemonicInput').value = '';
+  hideMnemonicPanels();
+  cachedMnemonic = '';
   settingsLoaded = false;
   toast('助记词导入成功，已恢复账号 ID');
   refresh();
 }
 
 async function revealSessionMnemonic() {
+  const box = document.getElementById('mnemonicBackupBox');
+  const btn = document.getElementById('revealMnemonicBtn');
+  if (box && box.style.display === 'block') {
+    box.style.display = 'none';
+    if (btn) btn.textContent = '查看本机助记词';
+    return;
+  }
   const r = await api('/api/session/mnemonic');
   if (r.error) return toast(r.error);
-  document.getElementById('mnemonicWordsText').textContent = r.mnemonic || '';
-  document.getElementById('mnemonicBackupBox').style.display = 'block';
+  if (r.account_id && document.getElementById('sessionIdBox') && !document.getElementById('sessionIdBox').value) {
+    document.getElementById('sessionIdBox').value = r.account_id;
+  }
+  showDesktopMnemonic(r.mnemonic || '');
+  if (box) box.style.display = 'block';
+  if (btn) btn.textContent = '隐藏本机助记词';
+}
+
+async function toggleOverviewMnemonic() {
+  const panel = document.getElementById('overviewMnemonicPanel');
+  const btn = document.getElementById('overviewMnemonicBtn');
+  if (panel && panel.style.display === 'block') {
+    panel.style.display = 'none';
+    if (btn) btn.textContent = '查看本机助记词';
+    return;
+  }
+  const r = await api('/api/session/mnemonic');
+  if (r.error) return toast(r.error);
+  showDesktopMnemonic(r.mnemonic || '');
+  if (panel) panel.style.display = 'block';
+  if (btn) btn.textContent = '隐藏本机助记词';
 }
 
 function toggleKeyVis() {
@@ -1536,10 +1627,6 @@ function render() {
   const sidEl = document.getElementById('sessionIdBox');
   if (sidEl && state.session_id) {
     sidEl.value = state.session_id;
-  }
-  const revBtn = document.getElementById('revealMnemonicBtn');
-  if (revBtn) {
-    revBtn.style.display = state.has_session_mnemonic ? 'inline-flex' : 'none';
   }
   if (!settingsLoaded && state.config) {
     settingsLoaded = true;

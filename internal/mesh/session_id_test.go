@@ -118,3 +118,46 @@ func TestSessionAccountIDTrustEntryAndPersistence(t *testing.T) {
 		t.Fatalf("loaded SessionAccount mismatch: got id=%q name=%q", loaded.AccountID, loaded.DisplayName)
 	}
 }
+
+func TestSessionAccountFromLegacyUserKeyRoundTrip(t *testing.T) {
+	// 1. Standard aether-<24 hex> key encodes losslessly into a 12-word BIP-39 mnemonic.
+	legacyHexKey := "aether-0123456789abcdef01234567"
+	acc1, err := SessionAccountFromUserKey(legacyHexKey, "mac-neo")
+	if err != nil {
+		t.Fatalf("SessionAccountFromUserKey(legacy hex): %v", err)
+	}
+	defer acc1.Wipe()
+	if got := len(strings.Fields(acc1.Mnemonic)); got != SessionMnemonicWords {
+		t.Fatalf("expected %d words for aether-<24 hex> key, got %d", SessionMnemonicWords, got)
+	}
+	if acc1.MeshUserKey != legacyHexKey {
+		t.Fatalf("MeshUserKey mismatch: got %q want %q", acc1.MeshUserKey, legacyHexKey)
+	}
+	restored1, err := SessionAccountFromMnemonic(acc1.Mnemonic, "iphone-neo")
+	if err != nil {
+		t.Fatalf("SessionAccountFromMnemonic(12w legacy): %v", err)
+	}
+	defer restored1.Wipe()
+	if restored1.MeshUserKey != legacyHexKey || restored1.AccountID != acc1.AccountID {
+		t.Fatalf("12-word legacy restore mismatch: key=%q id=%q", restored1.MeshUserKey, restored1.AccountID)
+	}
+
+	// 2. Arbitrary 16..31-byte custom key encodes losslessly into a 24-word BIP-39 mnemonic.
+	customKey := "my-custom-mesh-key-2026"
+	acc2, err := SessionAccountFromUserKey(customKey, "mac-neo")
+	if err != nil {
+		t.Fatalf("SessionAccountFromUserKey(custom): %v", err)
+	}
+	defer acc2.Wipe()
+	if got := len(strings.Fields(acc2.Mnemonic)); got != SessionMnemonicWords24 {
+		t.Fatalf("expected %d words for custom key, got %d", SessionMnemonicWords24, got)
+	}
+	restored2, err := SessionAccountFromMnemonic(acc2.Mnemonic, "android-neo")
+	if err != nil {
+		t.Fatalf("SessionAccountFromMnemonic(24w custom): %v", err)
+	}
+	defer restored2.Wipe()
+	if restored2.MeshUserKey != customKey || restored2.AccountID != acc2.AccountID {
+		t.Fatalf("24-word custom restore mismatch: key=%q id=%q", restored2.MeshUserKey, restored2.AccountID)
+	}
+}
