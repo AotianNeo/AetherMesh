@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -27,6 +28,7 @@ const (
 	visionTCPWindowSize       = 65535
 	visionTCPDatagramQueueCap = 256
 	visionTCPHalfOpenTTL      = 10 * time.Second
+	visionTCPIdleTimeout      = 45 * time.Second
 )
 
 // TCPPacket represents a parsed IPv4/IPv6 TCP segment without IP header.
@@ -162,7 +164,7 @@ func randomUint32() uint32 {
 func randomKeepaliveDuration() time.Duration {
 	var b [2]byte
 	_, _ = rand.Read(b[:])
-	ms := 15000 + int(binary.BigEndian.Uint16(b[:]))%10001 // 15s..25s
+	ms := 12000 + int(binary.BigEndian.Uint16(b[:]))%6001 // 12s..18s
 	return time.Duration(ms) * time.Millisecond
 }
 
@@ -203,7 +205,8 @@ type VisionTCPConn struct {
 	handshakeCh   chan struct{}
 	handshakeOnce sync.Once
 
-	rxCh chan []byte
+	rxCh         chan []byte
+	lastRecvNano atomic.Int64
 
 	deadlineMu         sync.Mutex
 	readDeadline       time.Time
@@ -217,7 +220,7 @@ type VisionTCPConn struct {
 // NewVisionTCPConn initializes a stateless VisionTCP datagram connection.
 // Call DialHandshake (client) or AcceptSYN (server) next.
 func NewVisionTCPConn(pio PacketIO, remoteIP net.IP, remotePort uint16, isClient bool, onClose func()) *VisionTCPConn {
-	return &VisionTCPConn{
+	c := &VisionTCPConn{
 		io:                 pio,
 		remoteIP:           normalizeVisionIP(remoteIP),
 		remotePort:         remotePort,
@@ -229,6 +232,8 @@ func NewVisionTCPConn(pio PacketIO, remoteIP net.IP, remotePort uint16, isClient
 		readDeadlineNotify: make(chan struct{}),
 		doneCh:             make(chan struct{}),
 	}
+	c.lastRecvNano.Store(time.Now().UnixNano())
+	return c
 }
 
 func (c *VisionTCPConn) LocalAddr() net.Addr {
@@ -349,6 +354,7 @@ func (c *VisionTCPConn) HandlePacket(p TCPPacket) {
 		// VisionTCP never emits RST; ignore stray OS-kernel RSTs.
 		return
 	}
+	c.lastRecvNano.Store(time.Now().UnixNano())
 
 	c.mu.Lock()
 	if c.closed {
@@ -395,6 +401,7 @@ func (c *VisionTCPConn) HandlePacket(p TCPPacket) {
 	}
 	seq := c.tcpSeq
 	ack := c.tcpAck
+	est := c.established
 	c.mu.Unlock()
 
 	if p.Flags&FlagFIN != 0 {
@@ -404,6 +411,11 @@ func (c *VisionTCPConn) HandlePacket(p TCPPacket) {
 	}
 
 	if len(p.Payload) == 0 {
+		// Reply once to a standard RFC 1122 0-byte keepalive probe (Seq == rcv_nxt - 1)
+		// without advancing tcpSeq. Our reply uses Seq == tcpSeq so it never loops.
+		if est && p.Flags == FlagACK && p.Seq == ack-1 {
+			_ = c.sendTCPWithSeqAck(FlagACK, nil, nil, seq, ack)
+		}
 		return
 	}
 
@@ -430,6 +442,11 @@ func (c *VisionTCPConn) keepaliveLoop() {
 			ack := c.tcpAck
 			c.mu.Unlock()
 			if sendProbe {
+				lastRecv := time.Unix(0, c.lastRecvNano.Load())
+				if time.Since(lastRecv) > visionTCPIdleTimeout {
+					_ = c.Close()
+					return
+				}
 				// Standard RFC 1122 0-byte keepalive probe: does not advance tcpSeq.
 				_ = c.sendTCPWithSeqAck(FlagACK, nil, nil, seq, ack)
 			}

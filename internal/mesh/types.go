@@ -50,9 +50,11 @@ type PeerInfo struct {
 	Hidden    bool      `json:"hidden,omitempty"`
 	Friend    bool      `json:"friend,omitempty"`
 	Scope     string    `json:"scope,omitempty"` // "chat", "tcp", or "all"
-	Direct    bool      `json:"direct"`
-	LAN       bool      `json:"lan,omitempty"`
-	NextHop   string    `json:"next_hop,omitempty"`
+	Direct     bool      `json:"direct"`
+	LAN        bool      `json:"lan,omitempty"`
+	Transport  string    `json:"transport,omitempty"`
+	RemoteAddr string    `json:"remote_addr,omitempty"`
+	NextHop    string    `json:"next_hop,omitempty"`
 	Route     []string  `json:"route,omitempty"`
 	Hops      int       `json:"hops"`
 	Neighbors []string  `json:"neighbors,omitempty"`

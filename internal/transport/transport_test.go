@@ -995,3 +995,57 @@ func TestVisionTCPStealthZeroByteActiveProbes(t *testing.T) {
 		}
 	}
 }
+
+func TestVisionTCPKeepaliveProbeZeroByteReplyNoLoop(t *testing.T) {
+	cliIO := &noopPacketIO{ip: net.IPv4(127, 0, 0, 1).To4(), port: 44001}
+	srvIO := &noopPacketIO{ip: net.IPv4(127, 0, 0, 1).To4(), port: 44002}
+
+	cli := NewVisionTCPConn(cliIO, srvIO.ip, srvIO.port, true, nil)
+	srv := NewVisionTCPConn(srvIO, cliIO.ip, cliIO.port, false, nil)
+	defer cli.Close()
+	defer srv.Close()
+
+	cli.mu.Lock()
+	cli.established = true
+	cli.tcpSeq = 1000
+	cli.tcpAck = 2000
+	cli.mu.Unlock()
+
+	srv.mu.Lock()
+	srv.established = true
+	srv.tcpSeq = 2000
+	srv.tcpAck = 1000
+	srv.mu.Unlock()
+
+	// Client sends standard RFC 1122 0-byte keepalive probe (Seq == tcpSeq - 1).
+	srv.HandlePacket(TCPPacket{
+		SrcPort: cliIO.port,
+		DstPort: srvIO.port,
+		Seq:     999,
+		Ack:     2000,
+		Flags:   FlagACK,
+	})
+
+	srvIO.mu.Lock()
+	if len(srvIO.pkts) != 1 {
+		srvIO.mu.Unlock()
+		t.Fatalf("expected exactly 1 keepalive ACK reply, got %d", len(srvIO.pkts))
+	}
+	replyPkt, err := ParseTCPPacket(srvIO.pkts[0])
+	srvIO.mu.Unlock()
+	if err != nil {
+		t.Fatalf("ParseTCPPacket: %v", err)
+	}
+	if len(replyPkt.Payload) != 0 || replyPkt.Flags != FlagACK || replyPkt.Seq != 2000 || replyPkt.Ack != 1000 {
+		t.Fatalf("unexpected keepalive ACK reply: %+v", replyPkt)
+	}
+
+	// Feeding server's reply back to client must NOT trigger another ACK (zero echo loop).
+	cli.HandlePacket(replyPkt)
+	cliIO.mu.Lock()
+	echoCount := len(cliIO.pkts)
+	cliIO.mu.Unlock()
+	if echoCount != 0 {
+		t.Fatalf("keepalive reply triggered echo loop (%d packets)", echoCount)
+	}
+}

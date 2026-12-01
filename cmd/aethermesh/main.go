@@ -888,9 +888,17 @@ func cmdMesh(args []string) error {
 		for _, p := range peers {
 			mode := "unreachable"
 			if p.Direct {
-				mode = "direct (1 hop)"
+				if p.Transport != "" {
+					mode = fmt.Sprintf("direct (1 hop, %s)", p.Transport)
+				} else {
+					mode = "direct (1 hop)"
+				}
 			} else if len(p.Route) > 0 {
-				mode = fmt.Sprintf("relayed (%d hops: %s)", p.Hops, strings.Join(p.Route, " -> "))
+				if p.Transport != "" {
+					mode = fmt.Sprintf("relayed (%d hops, %s: %s)", p.Hops, p.Transport, strings.Join(p.Route, " -> "))
+				} else {
+					mode = fmt.Sprintf("relayed (%d hops: %s)", p.Hops, strings.Join(p.Route, " -> "))
+				}
 			}
 			role := "OWN"
 			if p.Friend {
