@@ -226,6 +226,7 @@ func (f *frontendShell) routes() http.Handler {
 	})
 
 	mux.HandleFunc("/api/state", f.forwardState)
+	mux.HandleFunc("/api/session/mnemonic", f.handleSessionMnemonic)
 	mux.HandleFunc("/api/service/upgrade", f.handleServiceUpgrade)
 	mux.HandleFunc("/api/service/install", f.handleServiceInstall)
 	mux.HandleFunc("/api/service/uninstall", f.handleServiceUninstall)
@@ -352,9 +353,67 @@ func (f *frontendShell) forwardState(w http.ResponseWriter, r *http.Request) {
 		backendHash, _ := payload["backend_build_hash"].(string)
 		payload["frontend_build_hash"] = f.buildHash
 		payload["backend_upgrade_needed"] = (f.buildHash != "" && backendHash != f.buildHash)
+		if hasMnem, _ := payload["has_session_mnemonic"].(bool); !hasMnem {
+			if acc, err := resolveDesktopSessionAccount(loadGUIConfig()); err == nil {
+				payload["has_session_mnemonic"] = true
+				if sid, _ := payload["session_id"].(string); strings.TrimSpace(sid) == "" {
+					payload["session_id"] = acc.AccountID
+				}
+				acc.Wipe()
+			}
+		}
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}
+}
+
+func (f *frontendShell) handleSessionMnemonic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+		return
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		tok, err := f.fetchBackendToken(r.Context(), attempt > 0)
+		if err != nil {
+			break
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://"+f.backendAddr+"/api/session/mnemonic", nil)
+		if err != nil {
+			break
+		}
+		req.Header.Set("X-Aether-Token", tok)
+		req.Header.Set("Origin", "http://"+f.backendAddr)
+		req.AddCookie(&http.Cookie{Name: "aether_token", Value: tok})
+		resp, err := f.httpClient.Do(req)
+		if err != nil {
+			break
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			continue
+		}
+		body, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rerr == nil && resp.StatusCode == http.StatusOK {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
+		break
+	}
+	acc, err := resolveDesktopSessionAccount(loadGUIConfig())
+	if err != nil {
+		writeJSON(w, 404, map[string]any{"error": err.Error()})
+		return
+	}
+	defer acc.Wipe()
+	writeJSON(w, 200, map[string]any{
+		"account_id": acc.AccountID,
+		"mnemonic":   acc.Mnemonic,
+		"word_count": len(strings.Fields(acc.Mnemonic)),
+	})
 }
 
 func (f *frontendShell) trySilentBackendUpgrade(ctx context.Context) (bool, string) {

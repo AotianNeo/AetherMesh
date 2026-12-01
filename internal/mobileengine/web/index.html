@@ -765,14 +765,16 @@ async function finishCreateAccount() {
 function onImportPhraseInput() {
   const raw = document.getElementById('importPhraseInput').value || '';
   const words = raw.replace(/[,，;\n\r\t]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+  const targetLen = words.length > 12 ? 24 : 12;
+  const okLen = words.length === 12 || words.length === 24;
   const badge = document.getElementById('importWordCount');
-  badge.textContent = words.length + ' / 12 词';
-  badge.className = 'pill ' + (words.length === 12 ? 'pill-green' : 'pill-muted');
+  badge.textContent = words.length + ' / ' + targetLen + ' 词';
+  badge.className = 'pill ' + (okLen ? 'pill-green' : 'pill-muted');
 
   clearTimeout(previewTimer);
   const prevBox = document.getElementById('importPreviewBox');
   const errEl = document.getElementById('importErrorText');
-  if (words.length !== 12) {
+  if (!okLen) {
     prevBox.style.display = 'none';
     errEl.style.display = 'none';
     return;

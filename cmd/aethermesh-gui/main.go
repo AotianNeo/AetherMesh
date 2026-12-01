@@ -62,6 +62,38 @@ func guiConfigPath() string {
 	return filepath.Join(home, ".aethermesh", "gui-config.json")
 }
 
+func guiSessionAccountPath() string {
+	return filepath.Join(filepath.Dir(guiConfigPath()), mesh.SessionAccountFileName)
+}
+
+func loadPersistedDesktopSessionAccount() (*mesh.SessionAccount, error) {
+	primary := guiSessionAccountPath()
+	if acc, err := mesh.LoadSessionAccount(primary); err == nil {
+		return acc, nil
+	}
+	def := mesh.DefaultSessionAccountPath()
+	if def != primary {
+		if acc, err := mesh.LoadSessionAccount(def); err == nil {
+			return acc, nil
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+func resolveDesktopSessionAccount(cfg guiConfig) (*mesh.SessionAccount, error) {
+	key := strings.TrimSpace(cfg.UserKey)
+	if acc, err := loadPersistedDesktopSessionAccount(); err == nil {
+		if key == "" || acc.MeshUserKey == key {
+			return acc, nil
+		}
+		acc.Wipe()
+	}
+	if key != "" {
+		return mesh.SessionAccountFromUserKey(key, cfg.NodeName)
+	}
+	return nil, fmt.Errorf("尚未配置密钥或生成助记词账号")
+}
+
 func loadGUIConfig() guiConfig {
 	hostName, _ := os.Hostname()
 	hostName = strings.TrimSuffix(strings.ToLower(hostName), ".local")
@@ -230,7 +262,7 @@ func (s *appState) connectMesh(cfg guiConfig) error {
 
 	trusted := parseTrustRaw(cfg.TrustRaw)
 	var deterministicID *mesh.DeviceIdentity
-	if acc, err := mesh.LoadSessionAccount(""); err == nil {
+	if acc, err := loadPersistedDesktopSessionAccount(); err == nil {
 		if acc.MeshUserKey == key {
 			deterministicID = acc.Identity
 		} else {
@@ -752,17 +784,18 @@ func (s *appState) routes() http.Handler {
 			"peers":               []mesh.PeerInfo{},
 			"chats":               []protocol.ChatMessage{},
 		}
+		cfgSnap := s.cfg
 		s.mu.Unlock()
 		if node != nil {
 			resp["session_id"] = node.SessionAccountID()
 			resp["peers"] = node.Peers()
 			resp["chats"] = node.ChatHistory()
-		} else if acc, err := mesh.LoadSessionAccount(""); err == nil {
-			resp["session_id"] = acc.AccountID
-			acc.Wipe()
 		}
-		if acc, err := mesh.LoadSessionAccount(""); err == nil {
+		if acc, err := resolveDesktopSessionAccount(cfgSnap); err == nil {
 			resp["has_session_mnemonic"] = true
+			if _, hasSID := resp["session_id"]; !hasSID {
+				resp["session_id"] = acc.AccountID
+			}
 			acc.Wipe()
 		} else {
 			resp["has_session_mnemonic"] = false
@@ -792,7 +825,7 @@ func (s *appState) routes() http.Handler {
 			return
 		}
 		defer acc.Wipe()
-		if err := mesh.SaveSessionAccount("", acc); err != nil {
+		if err := mesh.SaveSessionAccount(guiSessionAccountPath(), acc); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
@@ -837,7 +870,7 @@ func (s *appState) routes() http.Handler {
 			return
 		}
 		defer acc.Wipe()
-		if err := mesh.SaveSessionAccount("", acc); err != nil {
+		if err := mesh.SaveSessionAccount(guiSessionAccountPath(), acc); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
@@ -856,15 +889,24 @@ func (s *appState) routes() http.Handler {
 	})
 
 	mux.HandleFunc("/api/session/mnemonic", func(w http.ResponseWriter, r *http.Request) {
-		acc, err := mesh.LoadSessionAccount("")
+		s.mu.Lock()
+		cfg := s.cfg
+		node := s.node
+		s.mu.Unlock()
+		acc, err := resolveDesktopSessionAccount(cfg)
 		if err != nil {
-			writeJSON(w, 404, map[string]any{"error": "尚未生成或导入助记词账号"})
+			writeJSON(w, 404, map[string]any{"error": err.Error()})
 			return
 		}
 		defer acc.Wipe()
+		accountID := acc.AccountID
+		if node != nil && node.SessionAccountID() != "" {
+			accountID = node.SessionAccountID()
+		}
 		writeJSON(w, 200, map[string]any{
-			"account_id": acc.AccountID,
+			"account_id": accountID,
 			"mnemonic":   acc.Mnemonic,
+			"word_count": len(strings.Fields(acc.Mnemonic)),
 		})
 	})
 
