@@ -70,12 +70,12 @@ echo "[2/6] Compiling Android resources via aapt2..."
   --auto-add-overlay \
   "$WORK_DIR/res-compiled/res.zip"
 
-echo "[3/6] Compiling Java WebView shell..."
+echo "[3/6] Compiling Java WebView & VpnService shell..."
 javac --release 17 \
   -classpath "$ANDROID_JAR" \
   -d "$WORK_DIR/classes" \
   "$WORK_DIR/gen/net/aethermesh/mobile/R.java" \
-  "$ANDROID_DIR/src/net/aethermesh/mobile/MainActivity.java"
+  "$ANDROID_DIR"/src/net/aethermesh/mobile/*.java
 
 echo "[4/6] Converting bytecode to DEX via d8..."
 "$BUILD_TOOLS/d8" --min-api 26 --lib "$ANDROID_JAR" --output "$WORK_DIR/dex" \

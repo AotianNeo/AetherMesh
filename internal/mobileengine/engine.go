@@ -1,0 +1,1149 @@
+package mobileengine
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"aethermesh/internal/config"
+	"aethermesh/internal/mesh"
+	"aethermesh/internal/p2p"
+	"aethermesh/internal/protocol"
+)
+
+//go:embed web/*
+var mobileWebFS embed.FS
+
+// MobileContact represents a trusted Session Account ID saved on the phone.
+type MobileContact struct {
+	AccountID string `json:"account_id"`
+	Alias     string `json:"alias,omitempty"`
+	Scope     string `json:"scope"`
+	AddedAt   string `json:"added_at"`
+}
+
+type vpnSettings struct {
+	Mode     string `json:"mode"`
+	ExitPeer string `json:"exit_peer"`
+}
+
+// Engine is the shared mobile core embedded identically in Android
+// (libaethermesh_engine.so) and iOS (libaethermesh_ios.a).
+type Engine struct {
+	mu           sync.Mutex
+	dataDir      string
+	sessionToken string
+	account      *mesh.SessionAccount
+	contacts     []MobileContact
+	node         *mesh.Node
+	nodeCancel   context.CancelFunc
+	statusText   string
+
+	vpnEnabled      bool
+	vpnNativeActive bool
+	vpnMode         string
+	vpnExitPeer     string
+	vpnRouter       *UserspaceTUNRouter
+	vpnPipeLn       net.Listener
+	vpnPipeAddr     string
+	vpnPipeConns    map[net.Conn]struct{}
+
+	httpLn  net.Listener
+	httpSrv *http.Server
+	closed  bool
+}
+
+func generateMobileToken() string {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// InstallDNSFallback installs a pure-Go DNS resolver on mobile targets where
+// /etc/resolv.conf is absent (notably Android static binaries).
+func InstallDNSFallback(dnsListRaw string) {
+	if _, err := os.Stat("/etc/resolv.conf"); err == nil && strings.TrimSpace(dnsListRaw) == "" {
+		return
+	}
+	var servers []string
+	seen := make(map[string]struct{})
+	addDNS := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		if _, _, err := net.SplitHostPort(s); err != nil {
+			s = net.JoinHostPort(strings.Trim(s, "[]"), "53")
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			servers = append(servers, s)
+		}
+	}
+	for _, part := range strings.Split(dnsListRaw, ",") {
+		addDNS(part)
+	}
+	addDNS("223.5.5.5:53")
+	addDNS("1.1.1.1:53")
+	addDNS("8.8.8.8:53")
+
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var lastErr error
+			for _, srv := range servers {
+				c, err := dialer.DialContext(ctx, network, srv)
+				if err == nil {
+					return c, nil
+				}
+				lastErr = err
+			}
+			if lastErr == nil {
+				lastErr = errors.New("no dns server reachable")
+			}
+			return nil, lastErr
+		},
+	}
+	log.Printf("[mobile] pure-Go DNS resolver active (servers=%v)", servers)
+}
+
+// NewEngine creates a mobile engine backed by dataDir and starts its loopback
+// VPN packet pipe listener for OS-level TUN integration.
+func NewEngine(dataDir, token string) *Engine {
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = filepath.Join(config.DefaultConfigDir(), "mobile")
+	}
+	_ = os.MkdirAll(dataDir, 0o700)
+	if strings.TrimSpace(token) == "" {
+		token = generateMobileToken()
+	}
+	e := &Engine{
+		dataDir:      dataDir,
+		sessionToken: token,
+		statusText:   "未登录 — 请新建账号 ID 或导入助记词",
+		vpnMode:      "global",
+		vpnExitPeer:  "auto",
+		vpnPipeConns: make(map[net.Conn]struct{}),
+	}
+	e.loadContactsLocked()
+	e.loadVPNSettingsLocked()
+	if acc, err := mesh.LoadSessionAccount(e.accountPath()); err == nil {
+		e.account = acc
+		e.statusText = "正在恢复账号并接入去中心化 Mesh..."
+	}
+	e.startVPNPipeListener()
+	return e
+}
+
+// DataDir returns the persistent storage directory.
+func (e *Engine) DataDir() string { return e.dataDir }
+
+// SessionToken returns the per-launch loopback authentication token.
+func (e *Engine) SessionToken() string { return e.sessionToken }
+
+// HasAccount reports whether a Session Account ID is currently persisted.
+func (e *Engine) HasAccount() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.account != nil
+}
+
+// StartMeshIfAccountPresent connects the persisted account to the Mesh in the background.
+func (e *Engine) StartMeshIfAccountPresent() {
+	e.mu.Lock()
+	acc := e.account
+	e.mu.Unlock()
+	if acc != nil {
+		_ = e.StartMeshForAccount(acc)
+	}
+}
+
+func (e *Engine) accountPath() string {
+	return filepath.Join(e.dataDir, mesh.SessionAccountFileName)
+}
+
+func (e *Engine) contactsPath() string {
+	return filepath.Join(e.dataDir, "contacts.json")
+}
+
+func (e *Engine) vpnSettingsPath() string {
+	return filepath.Join(e.dataDir, "vpn_settings.json")
+}
+
+func (e *Engine) loadContactsLocked() {
+	raw, err := os.ReadFile(e.contactsPath())
+	if err != nil {
+		return
+	}
+	var list []MobileContact
+	if json.Unmarshal(raw, &list) == nil {
+		e.contacts = list
+	}
+}
+
+func (e *Engine) saveContactsLocked() error {
+	raw, err := json.MarshalIndent(e.contacts, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := e.contactsPath() + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, e.contactsPath())
+}
+
+func (e *Engine) loadVPNSettingsLocked() {
+	raw, err := os.ReadFile(e.vpnSettingsPath())
+	if err != nil {
+		return
+	}
+	var st vpnSettings
+	if json.Unmarshal(raw, &st) == nil {
+		if st.Mode == "global" || st.Mode == "split" {
+			e.vpnMode = st.Mode
+		}
+		if strings.TrimSpace(st.ExitPeer) != "" {
+			e.vpnExitPeer = strings.TrimSpace(st.ExitPeer)
+		}
+	}
+}
+
+func (e *Engine) saveVPNSettingsLocked() {
+	raw, err := json.MarshalIndent(vpnSettings{
+		Mode:     e.vpnMode,
+		ExitPeer: e.vpnExitPeer,
+	}, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := e.vpnSettingsPath() + ".tmp"
+	if os.WriteFile(tmp, raw, 0o600) == nil {
+		_ = os.Rename(tmp, e.vpnSettingsPath())
+	}
+}
+
+func (e *Engine) derivedLocalVIPLocked() string {
+	if e.node != nil {
+		if vip := strings.TrimSpace(e.node.VirtualIP()); vip != "" {
+			return vip
+		}
+	}
+	if e.account != nil {
+		name := strings.TrimSpace(e.account.DisplayName)
+		if name == "" && len(e.account.AccountID) >= 8 {
+			name = "mobile-" + e.account.AccountID[2:8]
+		}
+		if vip := mesh.VirtualIPString(e.account.MeshUserKey, name); vip != "" {
+			return vip
+		}
+	}
+	return DefaultFallbackVIP
+}
+
+func (e *Engine) ensureRouterLocked() *UserspaceTUNRouter {
+	vip := e.derivedLocalVIPLocked()
+	var resolver PeerResolver
+	if e.node != nil {
+		resolver = e.node
+	}
+	if e.vpnRouter == nil {
+		e.vpnRouter = NewUserspaceTUNRouter(resolver, e.vpnMode, e.vpnExitPeer, vip)
+	} else {
+		e.vpnRouter.UpdateConfig(resolver, e.vpnMode, e.vpnExitPeer, vip)
+	}
+	return e.vpnRouter
+}
+
+func (e *Engine) closeRouterLocked() {
+	if e.vpnRouter != nil {
+		_ = e.vpnRouter.Close()
+		e.vpnRouter = nil
+	}
+	for c := range e.vpnPipeConns {
+		_ = c.Close()
+	}
+}
+
+func (e *Engine) vpnSnapshotLocked() map[string]any {
+	vip := e.derivedLocalVIPLocked()
+	var stats TunnelStats
+	resolvedExit := ""
+	if e.vpnRouter != nil {
+		stats = e.vpnRouter.Stats()
+		resolvedExit = e.vpnRouter.ResolvedExitPeer()
+		if rv := e.vpnRouter.LocalVIP(); rv != "" {
+			vip = rv
+		}
+	} else if e.node != nil {
+		tmp := &UserspaceTUNRouter{node: e.node, exitPeer: e.vpnExitPeer}
+		resolvedExit = tmp.ResolvedExitPeer()
+	}
+	return map[string]any{
+		"enabled":       e.vpnEnabled,
+		"native_active": e.vpnNativeActive,
+		"platform":      runtime.GOOS,
+		"mode":          e.vpnMode,
+		"exit_peer":     e.vpnExitPeer,
+		"resolved_exit": resolvedExit,
+		"virtual_ip":    vip,
+		"dns":           DefaultGatewayIP,
+		"mtu":           DefaultTunnelMTU,
+		"pipe_addr":     e.vpnPipeAddr,
+		"tx_bytes":      stats.TxBytes,
+		"rx_bytes":      stats.RxBytes,
+		"tx_packets":    stats.TxPackets,
+		"rx_packets":    stats.RxPackets,
+		"active_flows":  stats.ActiveFlows,
+	}
+}
+
+func (e *Engine) startVPNPipeListener() {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Printf("[mobile] vpn pipe listen failed: %v", err)
+		return
+	}
+	e.vpnPipeLn = ln
+	e.vpnPipeAddr = ln.Addr().String()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go e.serveVPNPipeConn(conn)
+		}
+	}()
+}
+
+func (e *Engine) serveVPNPipeConn(conn net.Conn) {
+	defer conn.Close()
+	if !isLoopbackAddr(conn.RemoteAddr().String()) {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReaderSize(conn, 64*1024)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return
+	}
+	tok := strings.TrimSpace(line)
+	if subtle.ConstantTimeCompare([]byte(tok), []byte(e.sessionToken)) != 1 {
+		log.Printf("[mobile] rejected unauthorized vpn pipe connection")
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	e.mu.Lock()
+	e.vpnPipeConns[conn] = struct{}{}
+	e.vpnEnabled = true
+	e.vpnNativeActive = true
+	router := e.ensureRouterLocked()
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		delete(e.vpnPipeConns, conn)
+		if len(e.vpnPipeConns) == 0 {
+			e.vpnNativeActive = false
+		}
+		e.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Downlink writer: UserspaceTUNRouter -> OS TUN fd via length-prefixed frames.
+	go func() {
+		var hdr [2]byte
+		for {
+			pkt, err := router.PopPacket(ctx)
+			if err != nil {
+				_ = conn.Close()
+				return
+			}
+			if len(pkt) == 0 || len(pkt) > 65535 {
+				continue
+			}
+			binary.BigEndian.PutUint16(hdr[:], uint16(len(pkt)))
+			if _, err := conn.Write(hdr[:]); err != nil {
+				return
+			}
+			if _, err := conn.Write(pkt); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Uplink reader: OS TUN fd -> UserspaceTUNRouter.
+	var hdr [2]byte
+	buf := make([]byte, 65536)
+	for {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n == 0 || n > len(buf) {
+			return
+		}
+		if _, err := io.ReadFull(br, buf[:n]); err != nil {
+			return
+		}
+		router.PushPacket(buf[:n])
+	}
+}
+
+// SetNativeVPNState lets iOS native code (or Simulator fallback) toggle the
+// in-process UserspaceTUNRouter and report OS tunnel activation state.
+func (e *Engine) SetNativeVPNState(active bool, mode, exitPeer string) (map[string]any, error) {
+	e.mu.Lock()
+	if mode == "global" || mode == "split" {
+		e.vpnMode = mode
+	}
+	if strings.TrimSpace(exitPeer) != "" {
+		e.vpnExitPeer = strings.TrimSpace(exitPeer)
+	}
+	e.saveVPNSettingsLocked()
+	e.vpnEnabled = active
+	e.vpnNativeActive = active
+	var router *UserspaceTUNRouter
+	if active {
+		router = e.ensureRouterLocked()
+	} else {
+		e.closeRouterLocked()
+	}
+	snap := e.vpnSnapshotLocked()
+	e.mu.Unlock()
+
+	if active && router != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_, _ = router.ProbeGateway(ctx)
+		cancel()
+		e.mu.Lock()
+		snap = e.vpnSnapshotLocked()
+		e.mu.Unlock()
+	}
+	return snap, nil
+}
+
+// PushTUNPacket injects a raw IPv4 packet directly into the active router.
+func (e *Engine) PushTUNPacket(pkt []byte) {
+	e.mu.Lock()
+	router := e.vpnRouter
+	e.mu.Unlock()
+	if router != nil {
+		router.PushPacket(pkt)
+	}
+}
+
+// PopTUNPacket reads the next downlink IPv4 packet from the active router.
+func (e *Engine) PopTUNPacket(ctx context.Context) ([]byte, error) {
+	e.mu.Lock()
+	router := e.vpnRouter
+	e.mu.Unlock()
+	if router == nil {
+		return nil, io.EOF
+	}
+	return router.PopPacket(ctx)
+}
+
+func (e *Engine) stopNodeLocked() {
+	if e.nodeCancel != nil {
+		e.nodeCancel()
+		e.nodeCancel = nil
+	}
+	if e.node != nil {
+		e.node.SetIPHandler(nil)
+		_ = e.node.Close()
+		e.node = nil
+	}
+}
+
+// StartMeshForAccount starts or restarts the decentralized Mesh stack for acc.
+func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
+	if acc == nil {
+		return errors.New("nil account")
+	}
+	e.mu.Lock()
+	e.stopNodeLocked()
+	trusted := make(map[string]string, len(e.contacts))
+	for _, c := range e.contacts {
+		if strings.TrimSpace(c.AccountID) != "" {
+			sc := c.Scope
+			if sc == "" {
+				sc = "chat"
+			}
+			trusted[c.AccountID] = sc
+		}
+	}
+	displayName := strings.TrimSpace(acc.DisplayName)
+	if displayName == "" && len(acc.AccountID) >= 8 {
+		displayName = "mobile-" + acc.AccountID[2:8]
+	}
+	e.statusText = "正在接入去中心化 Mesh..."
+	e.mu.Unlock()
+
+	urls := append([]string(nil), config.DefaultSignalURLs...)
+	urls = config.EnsureLANSignal(urls)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	node := mesh.NewNode(mesh.Config{
+		NodeID:           displayName,
+		Identity:         acc.Identity,
+		UserKey:          acc.MeshUserKey,
+		TrustedKeys:      trusted,
+		PrivateOnly:      true,
+		Room:             config.DefaultGlobalMeshRoom,
+		Token:            config.DefaultGlobalMeshToken,
+		SignalURLs:       urls,
+		CanRelay:         false,
+		TransportMode:    "auto",
+		DirectListenAddr: ":0",
+	}, p2p.ICEOptions{})
+
+	e.mu.Lock()
+	e.node = node
+	e.nodeCancel = cancel
+	if e.vpnRouter != nil {
+		e.vpnRouter.UpdateConfig(node, e.vpnMode, e.vpnExitPeer, e.derivedLocalVIPLocked())
+	}
+	e.mu.Unlock()
+
+	go func() {
+		if err := node.Start(ctx); err != nil {
+			cancel()
+			e.mu.Lock()
+			if e.node == node {
+				e.node = nil
+				e.nodeCancel = nil
+				e.statusText = fmt.Sprintf("连接失败：%v", err)
+			}
+			e.mu.Unlock()
+			return
+		}
+		e.mu.Lock()
+		if e.node == node {
+			e.statusText = fmt.Sprintf("已加密在线 · %s", node.NodeID())
+			if e.vpnRouter != nil {
+				e.vpnRouter.UpdateConfig(node, e.vpnMode, e.vpnExitPeer, node.VirtualIP())
+			}
+		}
+		e.mu.Unlock()
+	}()
+	return nil
+}
+
+func (e *Engine) validToken(r *http.Request) bool {
+	tok := r.Header.Get("X-Aether-Token")
+	if tok == "" {
+		if c, err := r.Cookie("aether_mobile_token"); err == nil {
+			tok = c.Value
+		}
+	}
+	return tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(e.sessionToken)) == 1
+}
+
+func writeMobileJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func isLoopbackAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// StartHTTP binds and serves the mobile HTTP/WebView API in a background goroutine.
+func (e *Engine) StartHTTP(listenAddr string) (string, error) {
+	if strings.TrimSpace(listenAddr) == "" {
+		listenAddr = "127.0.0.1:18089"
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return "", err
+	}
+	srv := &http.Server{Handler: e.Handler()}
+	e.mu.Lock()
+	e.httpLn = ln
+	e.httpSrv = srv
+	e.mu.Unlock()
+
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[mobile] http server stopped: %v", err)
+		}
+	}()
+	return ln.Addr().String(), nil
+}
+
+// Close shuts down the HTTP server, VPN pipe listener, TUN router, and Mesh node.
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
+	e.closed = true
+	srv := e.httpSrv
+	pipeLn := e.vpnPipeLn
+	e.closeRouterLocked()
+	e.stopNodeLocked()
+	if e.account != nil {
+		e.account.Wipe()
+		e.account = nil
+	}
+	e.mu.Unlock()
+
+	if pipeLn != nil {
+		_ = pipeLn.Close()
+	}
+	if srv != nil {
+		_ = srv.Close()
+	}
+	return nil
+}
+
+// Handler returns the loopback-restricted HTTP handler serving the shared Web UI and APIs.
+func (e *Engine) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeMobileJSON(w, 200, map[string]any{"ok": true, "os": runtime.GOOS, "arch": runtime.GOARCH})
+	})
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+			http.NotFound(w, r)
+			return
+		}
+		b, err := mobileWebFS.ReadFile("web/index.html")
+		if err != nil {
+			http.Error(w, "missing mobile ui", 500)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     "aether_mobile_token",
+			Value:    e.sessionToken,
+			Path:     "/",
+			SameSite: http.SameSiteStrictMode,
+		})
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(b)
+	})
+
+	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		acc := e.account
+		node := e.node
+		contacts := append([]MobileContact(nil), e.contacts...)
+		status := e.statusText
+		vpnSnap := e.vpnSnapshotLocked()
+		e.mu.Unlock()
+
+		resp := map[string]any{
+			"has_account": acc != nil,
+			"connected":   node != nil,
+			"status":      status,
+			"platform":    runtime.GOOS,
+			"contacts":    contacts,
+			"peers":       []mesh.PeerInfo{},
+			"chats":       []protocol.ChatMessage{},
+			"vpn":         vpnSnap,
+		}
+		if acc != nil {
+			resp["account_id"] = acc.AccountID
+			resp["display_name"] = acc.DisplayName
+			resp["created_at"] = acc.CreatedAt.Format(time.RFC3339)
+		}
+		if node != nil {
+			resp["node_id"] = node.NodeID()
+			resp["route_id"] = node.RouteID()
+			resp["virtual_ip"] = node.VirtualIP()
+			resp["peers"] = node.Peers()
+			resp["chats"] = node.ChatHistory()
+		} else if vip, ok := vpnSnap["virtual_ip"].(string); ok && vip != "" {
+			resp["virtual_ip"] = vip
+		}
+		writeMobileJSON(w, 200, resp)
+	})
+
+	mux.HandleFunc("/api/vpn/configure", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Enabled  *bool  `json:"enabled"`
+			Mode     string `json:"mode"`
+			ExitPeer string `json:"exit_peer"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		if req.Mode == "global" || req.Mode == "split" {
+			e.vpnMode = req.Mode
+		}
+		if strings.TrimSpace(req.ExitPeer) != "" {
+			e.vpnExitPeer = strings.TrimSpace(req.ExitPeer)
+		}
+		e.saveVPNSettingsLocked()
+		if req.Enabled != nil {
+			e.vpnEnabled = *req.Enabled
+			if *req.Enabled {
+				e.ensureRouterLocked()
+			} else {
+				e.vpnNativeActive = false
+				e.closeRouterLocked()
+			}
+		} else if e.vpnRouter != nil {
+			e.ensureRouterLocked()
+		}
+		snap := e.vpnSnapshotLocked()
+		e.mu.Unlock()
+		snap["ok"] = true
+		writeMobileJSON(w, 200, snap)
+	})
+
+	mux.HandleFunc("/api/vpn/probe", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		e.mu.Lock()
+		router := e.vpnRouter
+		if router == nil {
+			router = e.ensureRouterLocked()
+		}
+		e.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		rtt, err := router.ProbeGateway(ctx)
+		if err != nil {
+			writeMobileJSON(w, 500, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		snap := e.vpnSnapshotLocked()
+		e.mu.Unlock()
+		writeMobileJSON(w, 200, map[string]any{
+			"ok":            true,
+			"gateway":       DefaultGatewayIP,
+			"virtual_ip":    snap["virtual_ip"],
+			"resolved_exit": snap["resolved_exit"],
+			"rtt_ms":        float64(rtt.Microseconds()) / 1000.0,
+			"vpn":           snap,
+		})
+	})
+
+	mux.HandleFunc("/api/account/preview-mnemonic", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Mnemonic string `json:"mnemonic"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"valid": false, "error": err.Error()})
+			return
+		}
+		acc, err := mesh.SessionAccountFromMnemonic(req.Mnemonic, "")
+		if err != nil {
+			writeMobileJSON(w, 200, map[string]any{"valid": false, "error": err.Error()})
+			return
+		}
+		id := acc.AccountID
+		acc.Wipe()
+		writeMobileJSON(w, 200, map[string]any{"valid": true, "account_id": id})
+	})
+
+	mux.HandleFunc("/api/account/create", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			DisplayName string `json:"display_name"`
+			Connect     *bool  `json:"connect"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		name := strings.TrimSpace(req.DisplayName)
+		if name == "" {
+			name = "AetherPhone"
+		}
+		acc, err := mesh.GenerateSessionAccount(name)
+		if err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := mesh.SaveSessionAccount(e.accountPath(), acc); err != nil {
+			acc.Wipe()
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		if e.account != nil {
+			e.account.Wipe()
+		}
+		e.account = acc
+		e.mu.Unlock()
+
+		shouldConnect := req.Connect == nil || *req.Connect
+		if shouldConnect {
+			_ = e.StartMeshForAccount(acc)
+		}
+		writeMobileJSON(w, 200, map[string]any{
+			"ok":           true,
+			"account_id":   acc.AccountID,
+			"mnemonic":     acc.Mnemonic,
+			"display_name": acc.DisplayName,
+		})
+	})
+
+	mux.HandleFunc("/api/account/import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Mnemonic    string `json:"mnemonic"`
+			DisplayName string `json:"display_name"`
+			Connect     *bool  `json:"connect"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		name := strings.TrimSpace(req.DisplayName)
+		if name == "" {
+			name = "AetherPhone"
+		}
+		acc, err := mesh.SessionAccountFromMnemonic(req.Mnemonic, name)
+		if err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := mesh.SaveSessionAccount(e.accountPath(), acc); err != nil {
+			acc.Wipe()
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		if e.account != nil {
+			e.account.Wipe()
+		}
+		e.account = acc
+		e.mu.Unlock()
+
+		shouldConnect := req.Connect == nil || *req.Connect
+		if shouldConnect {
+			_ = e.StartMeshForAccount(acc)
+		}
+		writeMobileJSON(w, 200, map[string]any{
+			"ok":           true,
+			"account_id":   acc.AccountID,
+			"display_name": acc.DisplayName,
+		})
+	})
+
+	mux.HandleFunc("/api/account/mnemonic", func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		acc := e.account
+		e.mu.Unlock()
+		if acc == nil {
+			writeMobileJSON(w, 404, map[string]any{"error": "尚未创建账号 ID"})
+			return
+		}
+		writeMobileJSON(w, 200, map[string]any{
+			"account_id": acc.AccountID,
+			"mnemonic":   acc.Mnemonic,
+		})
+	})
+
+	mux.HandleFunc("/api/account/profile", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			DisplayName string `json:"display_name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		name := strings.TrimSpace(req.DisplayName)
+		if name == "" {
+			writeMobileJSON(w, 400, map[string]any{"error": "昵称不能为空"})
+			return
+		}
+		e.mu.Lock()
+		acc := e.account
+		if acc == nil {
+			e.mu.Unlock()
+			writeMobileJSON(w, 404, map[string]any{"error": "尚未创建账号"})
+			return
+		}
+		acc.DisplayName = name
+		err := mesh.SaveSessionAccount(e.accountPath(), acc)
+		e.mu.Unlock()
+		if err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		_ = e.StartMeshForAccount(acc)
+		writeMobileJSON(w, 200, map[string]any{"ok": true, "display_name": name})
+	})
+
+	mux.HandleFunc("/api/account/logout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		e.mu.Lock()
+		e.vpnEnabled = false
+		e.vpnNativeActive = false
+		e.closeRouterLocked()
+		e.stopNodeLocked()
+		if e.account != nil {
+			e.account.Wipe()
+			e.account = nil
+		}
+		e.contacts = nil
+		e.statusText = "已退出账号"
+		_ = os.Remove(e.accountPath())
+		_ = os.Remove(e.contactsPath())
+		e.mu.Unlock()
+		writeMobileJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/contacts/add", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			AccountID string `json:"account_id"`
+			Alias     string `json:"alias"`
+			Scope     string `json:"scope"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		rawID := strings.TrimSpace(req.AccountID)
+		pub, err := mesh.ParseIdentityPublicKey(rawID)
+		if err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": "无效的账号 ID（需为 66 位 05... 十六进制 ID 或 aepk-... 公钥）"})
+			return
+		}
+		canonicalID := mesh.EncodeSessionAccountID(pub)
+		scope := strings.ToLower(strings.TrimSpace(req.Scope))
+		if scope != "all" && scope != "tcp" && scope != "chat" {
+			scope = "chat"
+		}
+		alias := strings.TrimSpace(req.Alias)
+		if alias == "" {
+			alias = canonicalID[:10] + "..." + canonicalID[len(canonicalID)-6:]
+		}
+
+		e.mu.Lock()
+		if e.account != nil && strings.EqualFold(e.account.AccountID, canonicalID) {
+			e.mu.Unlock()
+			writeMobileJSON(w, 400, map[string]any{"error": "不能添加自己的账号 ID"})
+			return
+		}
+		updated := false
+		for i := range e.contacts {
+			if strings.EqualFold(e.contacts[i].AccountID, canonicalID) {
+				e.contacts[i].Alias = alias
+				e.contacts[i].Scope = scope
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			e.contacts = append(e.contacts, MobileContact{
+				AccountID: canonicalID,
+				Alias:     alias,
+				Scope:     scope,
+				AddedAt:   time.Now().UTC().Format(time.RFC3339),
+			})
+		}
+		_ = e.saveContactsLocked()
+		node := e.node
+		e.mu.Unlock()
+
+		if node != nil {
+			if err := node.AddTrustedKey(canonicalID, scope); err != nil {
+				writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		writeMobileJSON(w, 200, map[string]any{"ok": true, "account_id": canonicalID, "alias": alias, "scope": scope})
+	})
+
+	mux.HandleFunc("/api/contacts/remove", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			AccountID string `json:"account_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		target := strings.ToLower(strings.TrimSpace(req.AccountID))
+		e.mu.Lock()
+		kept := e.contacts[:0]
+		for _, c := range e.contacts {
+			if strings.ToLower(c.AccountID) != target {
+				kept = append(kept, c)
+			}
+		}
+		e.contacts = kept
+		_ = e.saveContactsLocked()
+		acc := e.account
+		e.mu.Unlock()
+		if acc != nil {
+			_ = e.StartMeshForAccount(acc)
+		}
+		writeMobileJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/chat/send", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Target string `json:"target"`
+			Text   string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		node := e.node
+		e.mu.Unlock()
+		if node == nil {
+			writeMobileJSON(w, 400, map[string]any{"error": "Mesh 尚未连接"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		msg, via, err := node.SendChat(ctx, strings.TrimSpace(req.Target), req.Text)
+		if err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeMobileJSON(w, 200, map[string]any{"ok": true, "message": msg, "via": via})
+	})
+
+	mux.HandleFunc("/api/sysinfo", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Target string `json:"target"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		node := e.node
+		e.mu.Unlock()
+		if node == nil {
+			writeMobileJSON(w, 400, map[string]any{"error": "Mesh 尚未连接"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		var out protocol.SysInfoResponse
+		via, err := node.Call(ctx, strings.TrimSpace(req.Target), protocol.MethodSysInfo, nil, &out)
+		if err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeMobileJSON(w, 200, map[string]any{"sysinfo": out, "via": via})
+	})
+
+	mux.HandleFunc("/api/exec", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Target  string `json:"target"`
+			Command string `json:"command"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		node := e.node
+		e.mu.Unlock()
+		if node == nil {
+			writeMobileJSON(w, 400, map[string]any{"error": "Mesh 尚未连接"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		var out protocol.ExecResponse
+		via, err := node.Call(ctx, strings.TrimSpace(req.Target), protocol.MethodExec, protocol.ExecRequest{
+			Command:    req.Command,
+			TimeoutSec: 25,
+		}, &out)
+		if err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeMobileJSON(w, 200, map[string]any{"result": out, "via": via})
+	})
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if !isLoopbackAddr(r.RemoteAddr) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") && !e.validToken(r) {
+			writeMobileJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}

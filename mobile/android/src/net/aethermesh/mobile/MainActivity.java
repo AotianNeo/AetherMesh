@@ -10,10 +10,11 @@ import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.Uri;
+import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
-import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
@@ -26,9 +27,12 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
@@ -40,16 +44,39 @@ public class MainActivity extends Activity {
     private static final String TAG = "AetherMeshMobile";
     private static final String ENGINE_PORT = "18089";
     private static final String BASE_URL = "http://127.0.0.1:" + ENGINE_PORT;
+    private static final int REQ_VPN_PREPARE = 1001;
 
     private static Process engineProcess;
     private static String sessionToken;
+    private static WeakReference<MainActivity> currentActivity = new WeakReference<>(null);
 
     private WebView webView;
+    private String pendingVpnConfigJson;
+    private boolean pageLoaded = false;
+    private boolean pendingAutoSetupVpn = false;
+
+    public static void dispatchVpnEvent(boolean ok, String message) {
+        MainActivity act = currentActivity.get();
+        if (act == null || act.webView == null) {
+            return;
+        }
+        final String safeMsg = message == null ? "" : message.replace("\\", "\\\\").replace("'", "\\'");
+        act.runOnUiThread(() -> {
+            if (act.webView != null) {
+                act.webView.evaluateJavascript(
+                        "window.onNativeVpnEvent && window.onNativeVpnEvent({ok:" + ok + ",message:'" + safeMsg + "'});",
+                        null
+                );
+            }
+        });
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        currentActivity = new WeakReference<>(this);
+        inspectLaunchIntent(getIntent());
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#101115"));
@@ -71,7 +98,16 @@ public class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
 
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (url != null && url.startsWith(BASE_URL)) {
+                    pageLoaded = true;
+                    maybeTriggerAutoSetupVpn();
+                }
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
@@ -94,10 +130,39 @@ public class MainActivity extends Activity {
         webView.loadDataWithBaseURL(null,
                 "<html><body style='margin:0;background:#101115;color:#00f782;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;'>"
                         + "<div style='text-align:center;'><div style='font-size:22px;font-weight:800;'>AetherMesh</div>"
-                        + "<div style='color:#8b93a7;font-size:13px;margin-top:8px;'>正在启动加密传输引擎...</div></div></body></html>",
+                        + "<div style='color:#8b93a7;font-size:13px;margin-top:8px;'>正在启动加密传输与 VPN 引擎...</div></div></body></html>",
                 "text/html", "utf-8", null);
 
         new Thread(this::startEngineAndLoadUI, "aethermesh-boot").start();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        inspectLaunchIntent(intent);
+        maybeTriggerAutoSetupVpn();
+    }
+
+    private void inspectLaunchIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        Uri data = intent.getData();
+        if (data != null && "aethermesh".equalsIgnoreCase(data.getScheme())
+                && "setup-and-vpn".equalsIgnoreCase(data.getHost())) {
+            pendingAutoSetupVpn = true;
+        }
+    }
+
+    private void maybeTriggerAutoSetupVpn() {
+        if (pendingAutoSetupVpn && pageLoaded && webView != null) {
+            pendingAutoSetupVpn = false;
+            webView.postDelayed(() -> webView.evaluateJavascript(
+                    "window.aetherRunAutoSetupVpn && window.aetherRunAutoSetupVpn('AetherPhone-Android');",
+                    null
+            ), 350);
+        }
     }
 
     private synchronized void ensureEngineStarted() throws Exception {
@@ -195,6 +260,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void launchVpnService(String configJson) {
+        try {
+            JSONObject obj = new JSONObject(configJson != null ? configJson : "{}");
+            Intent svc = new Intent(this, AetherVpnService.class);
+            svc.setAction(AetherVpnService.ACTION_START);
+            svc.putExtra(AetherVpnService.EXTRA_VIRTUAL_IP, obj.optString("virtual_ip", "10.24.0.2"));
+            svc.putExtra(AetherVpnService.EXTRA_DNS, obj.optString("dns", "10.24.0.1"));
+            svc.putExtra(AetherVpnService.EXTRA_MTU, obj.optInt("mtu", 1360));
+            svc.putExtra(AetherVpnService.EXTRA_MODE, obj.optString("mode", "global"));
+            svc.putExtra(AetherVpnService.EXTRA_PIPE_ADDR, obj.optString("pipe_addr", ""));
+            svc.putExtra(AetherVpnService.EXTRA_TOKEN, sessionToken);
+            startService(svc);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to launch AetherVpnService", e);
+            dispatchVpnEvent(false, "VPN 启动参数异常：" + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VPN_PREPARE) {
+            if (resultCode == RESULT_OK) {
+                launchVpnService(pendingVpnConfigJson);
+            } else {
+                dispatchVpnEvent(false, "未授予 Android 系统 VPN 权限");
+            }
+            pendingVpnConfigJson = null;
+        }
+    }
+
     private boolean checkHealthz() {
         HttpURLConnection conn = null;
         try {
@@ -272,6 +368,29 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void showToast(String text) {
             runOnUiThread(() -> Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show());
+        }
+
+        @JavascriptInterface
+        public void startSystemVpn(String configJson) {
+            runOnUiThread(() -> {
+                Intent prep = VpnService.prepare(MainActivity.this);
+                if (prep != null) {
+                    pendingVpnConfigJson = configJson;
+                    //noinspection deprecation
+                    startActivityForResult(prep, REQ_VPN_PREPARE);
+                } else {
+                    launchVpnService(configJson);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopSystemVpn() {
+            runOnUiThread(() -> {
+                Intent svc = new Intent(MainActivity.this, AetherVpnService.class);
+                svc.setAction(AetherVpnService.ACTION_STOP);
+                startService(svc);
+            });
         }
     }
 }

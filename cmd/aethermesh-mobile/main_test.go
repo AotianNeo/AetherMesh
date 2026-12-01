@@ -9,11 +9,13 @@ import (
 	"testing"
 
 	"aethermesh/internal/mesh"
+	"aethermesh/internal/mobileengine"
 )
 
-func TestMobileSessionAccountLifecycleAndContacts(t *testing.T) {
-	srv := newMobileServer(t.TempDir(), "test-mobile-token-123456")
-	ts := httptest.NewServer(srv.handler())
+func TestMobileSessionAccountLifecycleAndVPN(t *testing.T) {
+	eng := mobileengine.NewEngine(t.TempDir(), "test-mobile-token-123456")
+	defer eng.Close()
+	ts := httptest.NewServer(eng.Handler())
 	defer ts.Close()
 
 	doJSON := func(method, path string, body any) (int, map[string]any) {
@@ -64,7 +66,26 @@ func TestMobileSessionAccountLifecycleAndContacts(t *testing.T) {
 		t.Fatalf("unexpected mnemonic word count: %q", mnemonic)
 	}
 
-	// 3. Preview valid mnemonic returns identical Account ID; invalid phrase fails.
+	// 3. Configure and probe system VPN userspace router.
+	enabled := true
+	code, vpnCfg := doJSON(http.MethodPost, "/api/vpn/configure", map[string]any{
+		"enabled":   &enabled,
+		"mode":      "global",
+		"exit_peer": "auto",
+	})
+	if code != 200 || vpnCfg["ok"] != true || vpnCfg["enabled"] != true {
+		t.Fatalf("vpn configure failed: code=%d resp=%v", code, vpnCfg)
+	}
+	if pipeAddr, _ := vpnCfg["pipe_addr"].(string); !strings.HasPrefix(pipeAddr, "127.0.0.1:") {
+		t.Fatalf("expected loopback pipe_addr, got %q", pipeAddr)
+	}
+
+	code, probe := doJSON(http.MethodPost, "/api/vpn/probe", map[string]any{})
+	if code != 200 || probe["ok"] != true {
+		t.Fatalf("vpn probe failed: code=%d resp=%v", code, probe)
+	}
+
+	// 4. Preview valid mnemonic returns identical Account ID; invalid phrase fails.
 	code, prev := doJSON(http.MethodPost, "/api/account/preview-mnemonic", map[string]any{"mnemonic": mnemonic})
 	if code != 200 || prev["valid"] != true || prev["account_id"] != accID {
 		t.Fatalf("preview valid failed: %v", prev)
@@ -74,7 +95,7 @@ func TestMobileSessionAccountLifecycleAndContacts(t *testing.T) {
 		t.Fatalf("expected invalid preview, got %v", badPrev)
 	}
 
-	// 4. Logout clears persisted account.
+	// 5. Logout clears persisted account.
 	code, _ = doJSON(http.MethodPost, "/api/account/logout", nil)
 	if code != 200 {
 		t.Fatalf("logout failed: %d", code)
@@ -84,7 +105,7 @@ func TestMobileSessionAccountLifecycleAndContacts(t *testing.T) {
 		t.Fatalf("expected has_account=false after logout")
 	}
 
-	// 5. Import mnemonic restores exact same Account ID.
+	// 6. Import mnemonic restores exact same Account ID.
 	code, restored := doJSON(http.MethodPost, "/api/account/import", map[string]any{
 		"mnemonic":     mnemonic,
 		"display_name": "Restored-Phone",
@@ -94,7 +115,7 @@ func TestMobileSessionAccountLifecycleAndContacts(t *testing.T) {
 		t.Fatalf("import mismatch: code=%d resp=%v want=%q", code, restored, accID)
 	}
 
-	// 6. Add friend via 66-hex Session Account ID.
+	// 7. Add friend via 66-hex Session Account ID.
 	friend, err := mesh.GenerateSessionAccount("friend-bob")
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +130,7 @@ func TestMobileSessionAccountLifecycleAndContacts(t *testing.T) {
 		t.Fatalf("add contact failed: code=%d resp=%v", code, added)
 	}
 
-	// 7. Reject adding own Account ID.
+	// 8. Reject adding own Account ID.
 	code, _ = doJSON(http.MethodPost, "/api/contacts/add", map[string]any{
 		"account_id": accID,
 		"alias":      "Self",

@@ -171,7 +171,7 @@
   .bottom-nav {
     height: 62px; min-height: 62px;
     background: var(--bg2); border-top: 1px solid var(--border);
-    display: grid; grid-template-columns: repeat(3, 1fr);
+    display: grid; grid-template-columns: repeat(4, 1fr);
   }
   .nav-item {
     border: none; background: transparent; color: var(--muted);
@@ -180,6 +180,66 @@
   }
   .nav-item.active { color: var(--accent); }
   .nav-item svg { width: 21px; height: 21px; }
+
+  /* VPN Centerpiece */
+  .vpn-hero {
+    display: flex; flex-direction: column; align-items: center; text-align: center;
+    padding: 20px 16px;
+  }
+  .vpn-power-btn {
+    width: 126px; height: 126px; border-radius: 50%;
+    border: 2.5px solid var(--border);
+    background: radial-gradient(circle at 35% 30%, #232836, #13161e);
+    color: var(--muted);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+    cursor: pointer; transition: all .22s ease;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+  }
+  .vpn-power-btn:active { transform: scale(0.96); }
+  .vpn-power-btn.active {
+    border-color: var(--accent);
+    background: radial-gradient(circle at 35% 30%, rgba(0,247,130,0.28), rgba(0,247,130,0.06));
+    color: var(--accent);
+    box-shadow: 0 0 42px rgba(0,247,130,0.34), inset 0 0 22px rgba(0,247,130,0.16);
+  }
+  .vpn-power-btn svg { width: 42px; height: 42px; }
+  .vpn-power-label { font-size: 12px; font-weight: 800; letter-spacing: 0.6px; }
+  .vpn-status-title { font-size: 18px; font-weight: 800; margin-top: 14px; }
+  .vpn-status-sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; font-family: var(--mono); }
+
+  .seg-group {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+  }
+  .seg-btn {
+    border: 1.5px solid var(--border); background: #12141a; color: var(--muted);
+    border-radius: 12px; padding: 11px 10px; text-align: left; cursor: pointer;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .seg-btn.active {
+    border-color: var(--accent); background: var(--accent-dim); color: var(--text);
+  }
+  .seg-title { font-size: 13.5px; font-weight: 700; }
+  .seg-desc { font-size: 11px; color: var(--muted); line-height: 1.35; }
+  .seg-btn.active .seg-desc { color: #b7f7d8; }
+
+  .metric-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  .metric-box {
+    background: #12141a; border: 1px solid var(--border); border-radius: 12px;
+    padding: 11px 12px;
+  }
+  .metric-label { font-size: 11px; color: var(--muted); }
+  .metric-val { font-size: 14.5px; font-weight: 700; font-family: var(--mono); margin-top: 4px; color: var(--text); }
+  .metric-val.green { color: var(--accent); }
+
+  .exit-option {
+    width: 100%; border: 1.5px solid var(--border); background: #12141a;
+    border-radius: 12px; padding: 10px 12px; color: var(--text);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    cursor: pointer; text-align: left; margin-top: 8px;
+  }
+  .exit-option.active { border-color: var(--accent); background: rgba(0,247,130,0.09); }
 
   /* Lists */
   .list-row {
@@ -290,11 +350,11 @@
         </svg>
       </div>
       <h1 class="hero-title">AetherMesh</h1>
-      <p class="hero-sub">仿 Session 匿名账号 ID 与端到端加密通信<br/>无手机号 · 无邮箱 · 去中心化多跳直连</p>
+      <p class="hero-sub">仿 Session 匿名账号 ID 与系统级加密 VPN 隧道<br/>无手机号 · 无邮箱 · Android / iOS 共享内核</p>
       <div class="hero-chips">
         <span class="chip">05... 66位账号 ID</span>
         <span class="chip">12词 BIP-39 助记词</span>
-        <span class="chip">端到端加密</span>
+        <span class="chip">系统级 VPN 隧道</span>
       </div>
     </div>
 
@@ -325,7 +385,7 @@
       <div class="card-label">12 词恢复助记词（唯一恢复凭证）</div>
       <div id="newMnemonicGrid" class="word-grid"></div>
       <div style="font-size:12px;color:var(--muted);margin-top:10px;line-height:1.5;">
-        请抄写或离线保存以上 12 个英文单词。任何设备导入同一组助记词即可还原完全一致的账号 ID 并自动组建加密 Mesh。
+        请抄写或离线保存以上 12 个英文单词。任何 Android、iOS 或桌面设备导入同一组助记词即可还原一致的账号 ID 并自动互通。
       </div>
       <div style="margin-top:10px;">
         <button class="btn btn-ghost btn-sm" onclick="copyText(pendingCreated.mnemonic)">复制全部 12 词</button>
@@ -363,7 +423,7 @@
 
     <div class="card">
       <div class="card-label">本机设备昵称</div>
-      <input id="importDisplayName" class="input" type="text" placeholder="例如：Neo-Android" value="AetherPhone" />
+      <input id="importDisplayName" class="input" type="text" placeholder="例如：Neo-Mobile" value="AetherPhone" />
     </div>
 
     <button id="btnConfirmImport" class="btn btn-primary" onclick="submitImportAccount()">恢复账号并上线</button>
@@ -383,7 +443,10 @@
         </div>
       </div>
     </div>
-    <span id="peerCountPill" class="pill pill-green">0 台在线</span>
+    <div style="display:flex;align-items:center;gap:6px;">
+      <span id="vpnTopPill" class="pill pill-muted">VPN 未开启</span>
+      <span id="peerCountPill" class="pill pill-green">0 台在线</span>
+    </div>
   </header>
 
   <!-- Tab 1: Chats -->
@@ -392,12 +455,74 @@
     <button class="fab" title="添加账号 ID" onclick="openAddContactSheet()">+</button>
   </div>
 
-  <!-- Tab 2: Devices / Mesh -->
+  <!-- Tab 2: System VPN Tunnel -->
+  <div id="tab-vpn" class="tab-pane">
+    <div class="scroll-body">
+      <div class="card vpn-hero">
+        <button id="vpnPowerBtn" class="vpn-power-btn" onclick="toggleSystemVpn()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+          <span id="vpnPowerLabel" class="vpn-power-label">点击开启</span>
+        </button>
+        <div id="vpnStatusTitle" class="vpn-status-title">系统 VPN 隧道未开启</div>
+        <div id="vpnStatusSub" class="vpn-status-sub">10.24.0.2/16 · MTU 1360 · DNS 10.24.0.1</div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">路由模式</div>
+        <div class="seg-group">
+          <button id="modeGlobalBtn" class="seg-btn active" onclick="selectVpnMode('global')">
+            <span class="seg-title">全局加密出口</span>
+            <span class="seg-desc">接管全机流量经出口设备加密转发 + 防泄漏 DNS</span>
+          </button>
+          <button id="modeSplitBtn" class="seg-btn" onclick="selectVpnMode('split')">
+            <span class="seg-title">Mesh 智能分流</span>
+            <span class="seg-desc">仅接管 10.24.0.0/16 与 *.mesh 内网直连</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">实时隧道遥测</div>
+        <div class="metric-grid">
+          <div class="metric-box">
+            <div class="metric-label">本机虚拟 IP</div>
+            <div id="vpnMetricVip" class="metric-val green">10.24.0.2</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">当前加密出口</div>
+            <div id="vpnMetricExit" class="metric-val">自动选择</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">上行 / 下行流量</div>
+            <div id="vpnMetricTraffic" class="metric-val">0 B / 0 B</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">数据包 / 活跃流</div>
+            <div id="vpnMetricFlows" class="metric-val">0 包 · 0 流</div>
+          </div>
+        </div>
+        <div style="margin-top:12px;display:flex;gap:8px;align-items:center;">
+          <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="runVpnProbe()">隧道连通性自检</button>
+          <span id="vpnProbeBadge" class="pill pill-muted">未探测</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">选择 Mesh 出口设备</div>
+        <div id="vpnExitList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tab 3: Devices / Mesh -->
   <div id="tab-devices" class="tab-pane">
     <div id="deviceListBody" class="scroll-body"></div>
   </div>
 
-  <!-- Tab 3: Account ID -->
+  <!-- Tab 4: Account ID -->
   <div id="tab-account" class="tab-pane">
     <div class="scroll-body">
       <div class="card" style="display:flex;flex-direction:column;align-items:center;text-align:center;">
@@ -434,6 +559,10 @@
     <button class="nav-item active" data-tab="chats" onclick="switchMainTab('chats', this)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       <span>会话</span>
+    </button>
+    <button class="nav-item" data-tab="vpn" onclick="switchMainTab('vpn', this)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      <span>VPN 隧道</span>
     </button>
     <button class="nav-item" data-tab="devices" onclick="switchMainTab('devices', this)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
@@ -516,18 +645,34 @@ function getCookie(name) {
   return m ? decodeURIComponent(m[1]) : '';
 }
 
+function formatBytes(n) {
+  const v = Number(n || 0);
+  if (v < 1024) return v + ' B';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  if (v < 1024 * 1024 * 1024) return (v / (1024 * 1024)).toFixed(2) + ' MB';
+  return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove('show'), 2300);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2500);
+}
+
+function iosBridge() {
+  return window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aetherBridge;
 }
 
 function copyText(text) {
   if (!text) return toast('无可复制内容');
   if (window.AndroidBridge && typeof window.AndroidBridge.copyToClipboard === 'function') {
     window.AndroidBridge.copyToClipboard(text);
+    return toast('已复制到剪贴板');
+  }
+  if (iosBridge()) {
+    iosBridge().postMessage({ action: 'copy', text });
     return toast('已复制到剪贴板');
   }
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -548,6 +693,8 @@ function shareAccountID() {
   if (!id) return;
   if (window.AndroidBridge && typeof window.AndroidBridge.shareText === 'function') {
     window.AndroidBridge.shareText(id);
+  } else if (iosBridge()) {
+    iosBridge().postMessage({ action: 'share', text: id });
   } else {
     copyText(id);
   }
@@ -680,6 +827,11 @@ async function toggleRevealMyMnemonic() {
 
 async function logoutAccount() {
   if (!confirm('确认清除本机账号 ID？若未备份 12 词助记词将无法找回！')) return;
+  if (window.AndroidBridge && typeof window.AndroidBridge.stopSystemVpn === 'function') {
+    window.AndroidBridge.stopSystemVpn();
+  } else if (iosBridge()) {
+    iosBridge().postMessage({ action: 'stopVpn' });
+  }
   await api('/api/account/logout', {});
   revealedMnemonic = '';
   document.getElementById('myMnemonicReveal').style.display = 'none';
@@ -693,10 +845,109 @@ function switchMainTab(name, btn) {
   document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
   const pane = document.getElementById('tab-' + name);
   if (pane) pane.classList.add('active');
+  if (!btn) {
+    btn = document.querySelector(`.nav-item[data-tab="${name}"]`);
+  }
   if (btn) btn.classList.add('active');
-  const titles = { chats: '会话', devices: 'Mesh 设备', account: '我的账号 ID' };
+  const titles = { chats: '会话', vpn: '系统 VPN 隧道', devices: 'Mesh 设备', account: '我的账号 ID' };
   document.getElementById('appBarTitle').textContent = titles[name] || 'AetherMesh';
 }
+
+async function toggleSystemVpn() {
+  const vpn = appState.vpn || {};
+  const currentlyOn = !!(vpn.enabled || vpn.native_active);
+  if (currentlyOn) {
+    if (window.AndroidBridge && typeof window.AndroidBridge.stopSystemVpn === 'function') {
+      window.AndroidBridge.stopSystemVpn();
+    } else if (iosBridge()) {
+      iosBridge().postMessage({ action: 'stopVpn' });
+    }
+    await api('/api/vpn/configure', { enabled: false });
+    toast('已断开系统 VPN 隧道');
+    await refreshState();
+    return;
+  }
+
+  const mode = vpn.mode || 'global';
+  const exit_peer = vpn.exit_peer || 'auto';
+  const cfg = await api('/api/vpn/configure', { enabled: true, mode, exit_peer });
+  if (cfg.error) return toast('启动失败：' + cfg.error);
+
+  if (window.AndroidBridge && typeof window.AndroidBridge.startSystemVpn === 'function') {
+    window.AndroidBridge.startSystemVpn(JSON.stringify(cfg));
+    toast('正在接管 Android 系统 VPN...');
+  } else if (iosBridge()) {
+    iosBridge().postMessage({ action: 'startVpn', config: cfg });
+    toast('正在接管 iOS 系统 VPN...');
+  } else {
+    toast('用户态 VPN 路由器已激活');
+  }
+  await refreshState();
+}
+
+async function selectVpnMode(mode) {
+  const vpn = appState.vpn || {};
+  const cfg = await api('/api/vpn/configure', { mode, exit_peer: vpn.exit_peer || 'auto' });
+  if (cfg.error) return toast(cfg.error);
+  toast(mode === 'global' ? '已切换至全局加密出口' : '已切换至 Mesh 智能分流');
+  if (vpn.enabled || vpn.native_active) {
+    if (window.AndroidBridge && typeof window.AndroidBridge.startSystemVpn === 'function') {
+      window.AndroidBridge.startSystemVpn(JSON.stringify(cfg));
+    } else if (iosBridge()) {
+      iosBridge().postMessage({ action: 'startVpn', config: cfg });
+    }
+  }
+  await refreshState();
+}
+
+async function selectExitPeer(peerId) {
+  const vpn = appState.vpn || {};
+  const cfg = await api('/api/vpn/configure', { mode: vpn.mode || 'global', exit_peer: peerId });
+  if (cfg.error) return toast(cfg.error);
+  toast('已设置出口设备：' + (peerId === 'auto' ? '自动优选' : peerId));
+  await refreshState();
+}
+
+async function runVpnProbe() {
+  const badge = document.getElementById('vpnProbeBadge');
+  badge.textContent = '探测中...';
+  badge.className = 'pill pill-amber';
+  const r = await api('/api/vpn/probe', {});
+  if (r.ok) {
+    badge.textContent = '正常 · ' + Number(r.rtt_ms || 0).toFixed(2) + ' ms';
+    badge.className = 'pill pill-green';
+    toast('网关 10.24.0.1 隧道回环正常');
+    await refreshState();
+  } else {
+    badge.textContent = '异常';
+    badge.className = 'pill pill-muted';
+    toast('自检失败：' + (r.error || '未知错误'));
+  }
+}
+
+window.onNativeVpnEvent = function(ev) {
+  if (ev && ev.message) toast(ev.message);
+  refreshState();
+};
+
+window.aetherRunAutoSetupVpn = async function(deviceName) {
+  await refreshState();
+  if (!appState.has_account) {
+    const name = deviceName || (iosBridge() ? 'AetherPhone-iOS' : 'AetherPhone-Android');
+    const created = await api('/api/account/create', { display_name: name, connect: true });
+    if (created && created.ok) {
+      await refreshState();
+    }
+  }
+  openScreen('screen-main');
+  switchMainTab('vpn');
+  const vpn = appState.vpn || {};
+  if (!(vpn.enabled || vpn.native_active)) {
+    await toggleSystemVpn();
+  }
+  await runVpnProbe();
+  await refreshState();
+};
 
 function formatTransportPill(p) {
   const raw = ((p && p.transport) || '').toLowerCase();
@@ -725,6 +976,59 @@ function renderIdenticonSVG(hexId) {
   return `<svg width="80" height="80" viewBox="0 0 80 80"><rect width="80" height="80" rx="22" fill="#12141a" stroke="#00F782" stroke-opacity="0.4" stroke-width="1.5"/>${cells}</svg>`;
 }
 
+function renderVpnTab(peers) {
+  const vpn = appState.vpn || {};
+  const isOn = !!(vpn.enabled || vpn.native_active);
+  const btn = document.getElementById('vpnPowerBtn');
+  btn.classList.toggle('active', isOn);
+  document.getElementById('vpnPowerLabel').textContent = isOn ? '已保护' : '点击开启';
+  document.getElementById('vpnStatusTitle').textContent = isOn
+    ? (vpn.native_active ? '系统级 VPN 隧道运行中' : '用户态隧道已就绪')
+    : '系统 VPN 隧道未开启';
+  const vip = vpn.virtual_ip || appState.virtual_ip || '10.24.0.2';
+  document.getElementById('vpnStatusSub').textContent = `${vip}/16 · MTU ${vpn.mtu || 1360} · DNS ${vpn.dns || '10.24.0.1'}`;
+
+  const topPill = document.getElementById('vpnTopPill');
+  topPill.textContent = isOn ? 'VPN 已开启' : 'VPN 未开启';
+  topPill.className = 'pill ' + (isOn ? 'pill-green' : 'pill-muted');
+
+  const mode = vpn.mode || 'global';
+  document.getElementById('modeGlobalBtn').classList.toggle('active', mode === 'global');
+  document.getElementById('modeSplitBtn').classList.toggle('active', mode === 'split');
+
+  document.getElementById('vpnMetricVip').textContent = vip;
+  const resolved = vpn.resolved_exit || '';
+  const selectedExit = vpn.exit_peer || 'auto';
+  document.getElementById('vpnMetricExit').textContent = resolved
+    ? resolved
+    : (selectedExit === 'auto' ? '等待在线出口' : selectedExit);
+  document.getElementById('vpnMetricTraffic').textContent =
+    `${formatBytes(vpn.tx_bytes)} / ${formatBytes(vpn.rx_bytes)}`;
+  const pkts = Number(vpn.tx_packets || 0) + Number(vpn.rx_packets || 0);
+  document.getElementById('vpnMetricFlows').textContent = `${pkts} 包 · ${vpn.active_flows || 0} 流`;
+
+  const exitBox = document.getElementById('vpnExitList');
+  let html = `<button class="exit-option ${selectedExit === 'auto' ? 'active' : ''}" onclick="selectExitPeer('auto')">
+    <div>
+      <div style="font-weight:700;font-size:13.5px;">自动优选在线设备</div>
+      <div style="font-size:11.5px;color:var(--muted);">优先选择 VisionTCP 直连设备作为加密出口</div>
+    </div>
+    <span class="pill ${selectedExit === 'auto' ? 'pill-green' : 'pill-muted'}">${selectedExit === 'auto' ? '当前' : '选择'}</span>
+  </button>`;
+  peers.filter(p => !p.friend).forEach(p => {
+    const tr = formatTransportPill(p);
+    const active = selectedExit === p.node_id;
+    html += `<button class="exit-option ${active ? 'active' : ''}" onclick="selectExitPeer('${escHTML(p.node_id)}')">
+      <div style="min-width:0;">
+        <div style="font-weight:700;font-size:13.5px;">${escHTML(p.node_id)}</div>
+        <div style="font-size:11.5px;color:var(--muted);font-family:var(--mono);">${escHTML(p.virtual_ip || '')} ${p.remote_addr ? '· ' + escHTML(p.remote_addr) : ''}</div>
+      </div>
+      <span class="pill ${tr.cls}">${escHTML(tr.label)}</span>
+    </button>`;
+  });
+  exitBox.innerHTML = html;
+}
+
 function renderAll() {
   const hasAcc = !!appState.has_account;
   const welcomeActive = document.getElementById('screen-welcome').classList.contains('active');
@@ -742,6 +1046,8 @@ function renderAll() {
   const chats = appState.chats || [];
   document.getElementById('peerCountPill').textContent = peers.length + ' 台在线';
 
+  renderVpnTab(peers);
+
   // Account Tab
   document.getElementById('accountNameLabel').textContent = name;
   document.getElementById('accountVipLabel').textContent = appState.virtual_ip ? ('虚拟 IP · ' + appState.virtual_ip) : '';
@@ -757,9 +1063,7 @@ function renderAll() {
   });
 
   const convList = [];
-  const seenTargets = new Set();
   peers.forEach(p => {
-    seenTargets.add(p.node_id);
     convList.push({
       target: p.node_id,
       title: p.node_id,
