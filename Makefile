@@ -50,9 +50,6 @@ build-hardened:
 		go build $(HARDEN_FLAGS) -o $(DIST)/hardened/aethermesh-gui ./cmd/aethermesh-gui; \
 	fi
 
-build-cloudflare-wasm:
-	GOOS=js GOARCH=wasm go build -tags cloudflare $(HARDEN_FLAGS) -o workers/aethermesh-edge/src/aethermesh.wasm ./cmd/aethermesh-cf-wasm
-
 test:
 	go test -v ./...
 

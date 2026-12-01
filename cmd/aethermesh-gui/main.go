@@ -47,11 +47,10 @@ type guiConfig struct {
 	TURNPass    string   `json:"turn_pass"`
 	AgentListen string   `json:"agent_listen"`
 	AgentExit   string   `json:"agent_exit"`
-	DisableLAN    bool     `json:"disable_lan,omitempty"`
-	HideRelay     bool     `json:"hide_relay"`
-	StealthLink   bool     `json:"stealth_link"`
-	GuardPeers    []string `json:"guard_peers,omitempty"`
-	EdgeRelayURLs []string `json:"edge_relay_urls,omitempty"`
+	DisableLAN  bool     `json:"disable_lan,omitempty"`
+	HideRelay   bool     `json:"hide_relay"`
+	StealthLink bool     `json:"stealth_link"`
+	GuardPeers  []string `json:"guard_peers,omitempty"`
 }
 
 var guiConfigPathOverride string
@@ -121,11 +120,10 @@ type redactedGUIConfig struct {
 	HasTURNPass bool     `json:"has_turn_pass"`
 	AgentListen string   `json:"agent_listen"`
 	AgentExit   string   `json:"agent_exit"`
-	DisableLAN    bool     `json:"disable_lan,omitempty"`
-	HideRelay     bool     `json:"hide_relay"`
-	StealthLink   bool     `json:"stealth_link"`
-	GuardPeers    []string `json:"guard_peers,omitempty"`
-	EdgeRelayURLs []string `json:"edge_relay_urls,omitempty"`
+	DisableLAN  bool     `json:"disable_lan,omitempty"`
+	HideRelay   bool     `json:"hide_relay"`
+	StealthLink bool     `json:"stealth_link"`
+	GuardPeers  []string `json:"guard_peers,omitempty"`
 }
 
 func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
@@ -137,10 +135,9 @@ func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
 		AgentListen: cfg.AgentListen,
 		AgentExit:   cfg.AgentExit,
 		DisableLAN:  cfg.DisableLAN,
-		HideRelay:     cfg.HideRelay,
-		StealthLink:   cfg.StealthLink,
-		GuardPeers:    append([]string(nil), cfg.GuardPeers...),
-		EdgeRelayURLs: append([]string(nil), cfg.EdgeRelayURLs...),
+		HideRelay:   cfg.HideRelay,
+		StealthLink: cfg.StealthLink,
+		GuardPeers:  append([]string(nil), cfg.GuardPeers...),
 	}
 	if cfg.UserKey != "" {
 		out.UserKey = secretMask
@@ -266,7 +263,6 @@ func (s *appState) connectMesh(cfg guiConfig) error {
 		HideRelay:        cfg.HideRelay,
 		StealthLink:      cfg.StealthLink,
 		GuardPeers:       append([]string(nil), cfg.GuardPeers...),
-		EdgeRelayURLs:    append([]string(nil), cfg.EdgeRelayURLs...),
 		TransportMode:    "auto",
 		DirectListenAddr: ":0",
 	}, p2p.ICEOptions{

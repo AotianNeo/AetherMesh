@@ -1,4 +1,4 @@
-//go:build linux && !cloudflare
+//go:build linux
 
 package signal
 

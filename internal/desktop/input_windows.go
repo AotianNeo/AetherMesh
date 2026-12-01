@@ -1,4 +1,4 @@
-//go:build windows && !router && !cloudflare
+//go:build windows && !router
 
 package desktop
 

@@ -1,4 +1,4 @@
-//go:build windows && !cloudflare
+//go:build windows
 
 package signal
 

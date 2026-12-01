@@ -1,5 +1,3 @@
-//go:build !cloudflare
-
 package signal
 
 import (
@@ -123,7 +121,10 @@ func connectDHT(ctx context.Context, opts Options) (Channel, error) {
 	if err != nil {
 		return nil, err
 	}
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	if err != nil {
+		udpConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("dht udp listen: %w", err)
 	}

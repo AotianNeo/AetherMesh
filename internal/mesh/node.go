@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -149,7 +150,7 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		id  *DeviceIdentity
 		err error
 	)
-	if testing.Testing() || runtime.GOOS == "js" {
+	if testing.Testing() {
 		id, err = GenerateDeviceIdentity()
 	} else {
 		id, err = LoadOrCreateDeviceIdentity("")
@@ -431,7 +432,6 @@ func (n *Node) Start(ctx context.Context) error {
 	go n.signalLoop()
 	go n.announceLoop()
 	go n.relayLoop()
-	n.startEdgeRelayLoops()
 	n.broadcastAnnounce()
 	return nil
 }
@@ -1091,6 +1091,68 @@ func (n *Node) DialNeighbor(ctx context.Context, targetNodeID string) error {
 	return nil
 }
 
+func isMeshOverlayIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 10 && v4[1] == 24
+}
+
+func filterAdvertisedInterfaceIPs(ifAddrs []net.Addr, tcpPort int) []string {
+	if tcpPort <= 0 {
+		return nil
+	}
+	var pubV4, pubV6, lanV4, ulaV6 []string
+	seen := make(map[string]struct{})
+	push := func(dst *[]string, ip net.IP) {
+		addr := net.JoinHostPort(ip.String(), fmt.Sprintf("%d", tcpPort))
+		if _, ok := seen[addr]; ok {
+			return
+		}
+		seen[addr] = struct{}{}
+		*dst = append(*dst, addr)
+	}
+
+	for _, ia := range ifAddrs {
+		var ip net.IP
+		switch v := ia.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			continue
+		}
+		if isMeshOverlayIP(ip) {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			if isPublicRoutableIP(v4) {
+				push(&pubV4, v4)
+			} else {
+				push(&lanV4, v4)
+			}
+			continue
+		}
+		if len(ip) == net.IPv6len && ip.IsGlobalUnicast() {
+			if ip.IsPrivate() {
+				push(&ulaV6, ip)
+			} else {
+				push(&pubV6, ip)
+			}
+		}
+	}
+
+	out := make([]string, 0, len(pubV4)+len(pubV6)+len(lanV4)+len(ulaV6))
+	out = append(out, pubV4...)
+	out = append(out, pubV6...)
+	out = append(out, lanV4...)
+	out = append(out, ulaV6...)
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
 func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
 	if n.cfg.HideRelay {
 		return nil, 0
@@ -1119,14 +1181,8 @@ func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
 			if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
 				addAddr(net.JoinHostPort(ip.String(), fmt.Sprintf("%d", tcpPort)))
 			} else if ifAddrs, err := net.InterfaceAddrs(); err == nil {
-				for _, ia := range ifAddrs {
-					ipNet, ok := ia.(*net.IPNet)
-					if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
-						continue
-					}
-					if v4 := ipNet.IP.To4(); v4 != nil {
-						addAddr(net.JoinHostPort(v4.String(), fmt.Sprintf("%d", tcpPort)))
-					}
+				for _, a := range filterAdvertisedInterfaceIPs(ifAddrs, tcpPort) {
+					addAddr(a)
 				}
 			}
 		}
@@ -1180,21 +1236,13 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 	log.Printf("[mesh:%s] inbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), remoteID, fc.RemoteAddr())
 }
 
-// AttachFrameConn attaches an externally authenticated FrameConn (such as a Cloudflare Edge
-// WebSocket stream) directly into the live Mesh router and neighbor table.
-func (n *Node) AttachFrameConn(remoteID string, fc transport.FrameConn) error {
-	if !isValidNodeID(remoteID) || remoteID == n.cfg.NodeID || !n.canDirectPeer(remoteID) {
-		_ = fc.Close()
-		return fmt.Errorf("peer %q rejected by policy", remoteID)
+func isIPv6AddressPort(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
 	}
-	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
-	n.registerNeighbor(remoteID, tunnel)
-	return nil
-}
-
-// DeriveStealthLinkKey returns the 32-byte transport handshake key derived from the node's E2E key.
-func (n *Node) DeriveStealthLinkKey() []byte {
-	return n.deriveStealthLinkKey()
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.To4() == nil
 }
 
 func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2p.Tunnel, error) {
@@ -1212,37 +1260,79 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 		return nil, fmt.Errorf("no direct addresses advertised")
 	}
 	limit := len(addrs)
-	if limit > 3 {
-		limit = 3
+	if limit > 8 {
+		limit = 8
 	}
-	var lastErr error
-	for _, tcpAddr := range addrs[:limit] {
-		fakeAddr := ""
-		if fakePort > 0 {
-			if host, _, err := net.SplitHostPort(tcpAddr); err == nil {
-				fakeAddr = net.JoinHostPort(host, fmt.Sprintf("%d", fakePort))
+	candidates := addrs[:limit]
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+
+	type dialAttempt struct {
+		fc      transport.FrameConn
+		tcpAddr string
+		err     error
+	}
+	resCh := make(chan dialAttempt, len(candidates))
+	localID := n.cfg.NodeID
+	linkKey := n.deriveStealthLinkKey()
+	mode := n.transportMode
+
+	for _, tcpAddr := range candidates {
+		go func(targetAddr string) {
+			fakeAddr := ""
+			isV6 := isIPv6AddressPort(targetAddr)
+			if fakePort > 0 && !isV6 {
+				if host, _, err := net.SplitHostPort(targetAddr); err == nil {
+					fakeAddr = net.JoinHostPort(host, fmt.Sprintf("%d", fakePort))
+				}
 			}
+			candTimeout := 4 * time.Second
+			dCtx, cancel := context.WithTimeout(raceCtx, candTimeout)
+			defer cancel()
+			candPort := fakePort
+			if isV6 {
+				candPort = 0
+			}
+			fc, remoteID, err := transport.DialAuto(dCtx, targetAddr, fakeAddr, transport.DialOptions{
+				Mode:          mode,
+				LocalRouteID:  localID,
+				LinkKey:       linkKey,
+				VisionTCPPort: candPort,
+				Timeout:       2 * time.Second,
+			})
+			if err != nil {
+				resCh <- dialAttempt{err: err}
+				return
+			}
+			if remoteID != targetNodeID {
+				_ = fc.Close()
+				resCh <- dialAttempt{err: fmt.Errorf("route id mismatch: got %q want %q", remoteID, targetNodeID)}
+				return
+			}
+			resCh <- dialAttempt{fc: fc, tcpAddr: targetAddr}
+		}(tcpAddr)
+	}
+
+	var winner transport.FrameConn
+	var winnerAddr string
+	var lastErr error
+	for i := 0; i < len(candidates); i++ {
+		res := <-resCh
+		if res.err == nil && res.fc != nil {
+			if winner == nil {
+				winner = res.fc
+				winnerAddr = res.tcpAddr
+				raceCancel()
+			} else {
+				_ = res.fc.Close()
+			}
+		} else if res.err != nil {
+			lastErr = res.err
 		}
-		dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		fc, remoteID, err := transport.DialAuto(dCtx, tcpAddr, fakeAddr, transport.DialOptions{
-			Mode:          n.transportMode,
-			LocalRouteID:  n.cfg.NodeID,
-			LinkKey:       n.deriveStealthLinkKey(),
-			VisionTCPPort: fakePort,
-			Timeout:       2 * time.Second,
-		})
-		cancel()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if remoteID != targetNodeID {
-			_ = fc.Close()
-			lastErr = fmt.Errorf("route id mismatch: got %q want %q", remoteID, targetNodeID)
-			continue
-		}
-		log.Printf("[mesh:%s] outbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), targetNodeID, tcpAddr)
-		return n.wrapFrameConnAsTunnel(targetNodeID, fc), nil
+	}
+	if winner != nil {
+		log.Printf("[mesh:%s] outbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, winner.TransportName(), targetNodeID, winnerAddr)
+		return n.wrapFrameConnAsTunnel(targetNodeID, winner), nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("all direct candidates failed")
@@ -1512,6 +1602,22 @@ func isPublicRoutableIP(ip net.IP) bool {
 		}
 	}
 	return true
+}
+
+func publicOnlyDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid dialed address %q: %w", address, err)
+	}
+	host = strings.Trim(host, "[]")
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	ip := net.ParseIP(host)
+	if !isPublicRoutableIP(ip) {
+		return fmt.Errorf("tcp friend cannot dial private/loopback/metadata IP %s", host)
+	}
+	return nil
 }
 
 func isPrivateLANCandidate(cand string) bool {
@@ -2245,13 +2351,20 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
+	d := &net.Dialer{
+		Timeout:  timeout,
+		Resolver: m.resolver,
+	}
+	if publicOnly {
+		d.Control = publicOnlyDialControl
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := dialMeshTCP(dialCtx, timeout, m.resolver, req.Address, publicOnly)
+	conn, err := d.DialContext(dialCtx, "tcp", req.Address)
 	if err != nil {
 		if publicOnly {
 			return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: remote dial %s: %w", req.Address, err)

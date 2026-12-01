@@ -26,36 +26,15 @@ const (
 	stealthRejectMaxMs    = 120
 )
 
-type NonceReplayCache struct {
+type nonceReplayCache struct {
 	mu   sync.Mutex
 	seen map[[stealthNonceLen]byte]time.Time
 }
 
-type nonceReplayCache = NonceReplayCache
-
-func NewNonceReplayCache() *NonceReplayCache {
-	return &NonceReplayCache{
+func newNonceReplayCache() *nonceReplayCache {
+	return &nonceReplayCache{
 		seen: make(map[[stealthNonceLen]byte]time.Time),
 	}
-}
-
-func newNonceReplayCache() *nonceReplayCache {
-	return NewNonceReplayCache()
-}
-
-// ExchangeRouteIDServer runs server-side handshake authentication (stealth HMAC-SHA256 when linkKey is set,
-// or legacy AEM1 otherwise). Used by both native transports and Cloudflare Workers WASM.
-func ExchangeRouteIDServer(
-	ctx context.Context,
-	conn FrameConn,
-	localRouteID string,
-	linkKey []byte,
-	replay *NonceReplayCache,
-) (string, error) {
-	if len(linkKey) > 0 {
-		return exchangeRouteIDStealth(ctx, conn, localRouteID, linkKey, true, replay)
-	}
-	return exchangeRouteID(ctx, conn, localRouteID)
 }
 
 func (c *nonceReplayCache) checkAndMark(nonce [stealthNonceLen]byte, now time.Time) bool {
