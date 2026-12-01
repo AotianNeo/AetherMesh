@@ -111,15 +111,14 @@ func TestGUIMiddlewareRejectsNonLoopbackAndSpoofedHost(t *testing.T) {
 
 func TestRedactGUIConfigStealthFields(t *testing.T) {
 	cfg := guiConfig{
-		UserKey:     "0123456789abcdef0123456789abcdef",
-		NodeName:    "test-node",
-		HideRelay:   true,
-		StealthLink: true,
-		GuardPeers:  []string{"guard-a", "guard-b"},
+		UserKey:    "0123456789abcdef0123456789abcdef",
+		NodeName:   "test-node",
+		HideRelay:  true,
+		GuardPeers: []string{"guard-a", "guard-b"},
 	}
 	red := redactGUIConfig(cfg)
-	if !red.HideRelay || !red.StealthLink {
-		t.Fatalf("expected HideRelay and StealthLink preserved in redacted config: %+v", red)
+	if !red.HideRelay {
+		t.Fatalf("expected HideRelay preserved in redacted config: %+v", red)
 	}
 	if len(red.GuardPeers) != 2 || red.GuardPeers[0] != "guard-a" || red.GuardPeers[1] != "guard-b" {
 		t.Fatalf("expected GuardPeers preserved in redacted config: %+v", red.GuardPeers)
@@ -129,7 +128,7 @@ func TestRedactGUIConfigStealthFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	if !strings.Contains(s, `"hide_relay":true`) || !strings.Contains(s, `"stealth_link":true`) || !strings.Contains(s, `"guard_peers":["guard-a","guard-b"]`) {
+	if !strings.Contains(s, `"hide_relay":true`) || !strings.Contains(s, `"guard_peers":["guard-a","guard-b"]`) {
 		t.Fatalf("unexpected JSON serialization: %s", s)
 	}
 }

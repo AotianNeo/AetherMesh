@@ -86,7 +86,6 @@ func cmdMesh(args []string) error {
 	directListen := fs.String("direct-listen", envOrDefault("AETHER_DIRECT_LISTEN", ":0"), "direct VisionTCP/TCP listen address")
 	directAddr := fs.String("direct-addr", os.Getenv("AETHER_DIRECT_ADDR"), "comma-separated public/LAN direct host:port addresses to advertise")
 	hideRelay := fs.Bool("hide-relay", false, "stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists")
-	stealthLink := fs.Bool("stealth-link", false, "enforce zero-plaintext HMAC+SHA256 authenticated transport handshakes")
 	guardPeers := fs.String("guard-peers", os.Getenv("AETHER_GUARD_PEERS"), "comma-separated guard RouteID list for multi-hop entry locking")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -133,7 +132,6 @@ func cmdMesh(args []string) error {
 		SignalURLs:       urls,
 		RelayOnly:        *relayOnly,
 		HideRelay:        *hideRelay,
-		StealthLink:      *stealthLink,
 		GuardPeers:       config.ParseSignalList(*guardPeers),
 		RelayMaxStreams:  *relayMaxStreams,
 		RelayMaxKBps:     *relayMaxKBps,

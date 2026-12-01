@@ -49,7 +49,6 @@ type guiConfig struct {
 	AgentExit   string   `json:"agent_exit"`
 	DisableLAN  bool     `json:"disable_lan,omitempty"`
 	HideRelay   bool     `json:"hide_relay"`
-	StealthLink bool     `json:"stealth_link"`
 	GuardPeers  []string `json:"guard_peers,omitempty"`
 }
 
@@ -122,7 +121,6 @@ type redactedGUIConfig struct {
 	AgentExit   string   `json:"agent_exit"`
 	DisableLAN  bool     `json:"disable_lan,omitempty"`
 	HideRelay   bool     `json:"hide_relay"`
-	StealthLink bool     `json:"stealth_link"`
 	GuardPeers  []string `json:"guard_peers,omitempty"`
 }
 
@@ -136,7 +134,6 @@ func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
 		AgentExit:   cfg.AgentExit,
 		DisableLAN:  cfg.DisableLAN,
 		HideRelay:   cfg.HideRelay,
-		StealthLink: cfg.StealthLink,
 		GuardPeers:  append([]string(nil), cfg.GuardPeers...),
 	}
 	if cfg.UserKey != "" {
@@ -261,7 +258,6 @@ func (s *appState) connectMesh(cfg guiConfig) error {
 		SignalURLs:       urls,
 		CanRelay:         true,
 		HideRelay:        cfg.HideRelay,
-		StealthLink:      cfg.StealthLink,
 		GuardPeers:       append([]string(nil), cfg.GuardPeers...),
 		TransportMode:    "auto",
 		DirectListenAddr: ":0",

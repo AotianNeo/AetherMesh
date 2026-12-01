@@ -253,14 +253,52 @@ func (n *Node) hasE2E() bool {
 	return false
 }
 
-func (n *Node) deriveStealthLinkKey() []byte {
-	if !n.cfg.StealthLink || !n.hasE2E() || len(n.e2eKey) == 0 {
+func deriveStealthLinkKeyFromSecret(secret []byte) []byte {
+	if len(secret) == 0 {
 		return nil
 	}
 	h := sha256.New()
 	h.Write([]byte("aethermesh-link-v2:"))
-	h.Write(n.e2eKey)
+	h.Write(secret)
 	return h.Sum(nil)
+}
+
+func (n *Node) collectStealthLinkKeys() [][]byte {
+	if !n.hasE2E() {
+		return nil
+	}
+	var keys [][]byte
+	seen := make(map[string]struct{})
+	pushSecret := func(secret []byte) {
+		k := deriveStealthLinkKeyFromSecret(secret)
+		if len(k) == 0 {
+			return
+		}
+		ks := string(k)
+		if _, ok := seen[ks]; ok {
+			return
+		}
+		seen[ks] = struct{}{}
+		keys = append(keys, k)
+	}
+	pushSecret(n.e2eKey)
+	n.mu.RLock()
+	for _, t := range n.trustedE2E {
+		pushSecret(t.sessionKey)
+		pushSecret(t.peerE2E)
+	}
+	n.mu.RUnlock()
+	return keys
+}
+
+func (n *Node) stealthLinkKeyForPeer(routeID string) []byte {
+	if !n.hasE2E() {
+		return nil
+	}
+	if sessKey, _ := n.sessionKeyForPeer(routeID); len(sessKey) > 0 {
+		return deriveStealthLinkKeyFromSecret(sessKey)
+	}
+	return deriveStealthLinkKeyFromSecret(n.e2eKey)
 }
 
 // IdentityPublicKey returns this node's canonical aepk-<base64url> Ed25519 public key.
@@ -279,7 +317,13 @@ func (n *Node) AddTrustedKey(rawKey, scope string) error {
 	}
 	n.mu.Lock()
 	n.trustedE2E = append(n.trustedE2E, entries...)
+	srv := n.directSrv
 	n.mu.Unlock()
+	if srv != nil {
+		if keys := n.collectStealthLinkKeys(); len(keys) > 0 {
+			srv.SetLinkKeys(keys)
+		}
+	}
 	return nil
 }
 
@@ -409,8 +453,8 @@ func (n *Node) Start(ctx context.Context) error {
 		if serr != nil {
 			log.Printf("[mesh:%s] direct transport listen (%s) failed: %v", n.cfg.NodeID, n.cfg.DirectListenAddr, serr)
 		} else {
-			if linkKey := n.deriveStealthLinkKey(); len(linkKey) > 0 {
-				srv.SetLinkKey(linkKey)
+			if keys := n.collectStealthLinkKeys(); len(keys) > 0 {
+				srv.SetLinkKeys(keys)
 			}
 			n.directSrv = srv
 			log.Printf("[mesh:%s] direct transport listening (mode=%s tcp=:%d visiontcp=:%d)",
@@ -1265,7 +1309,7 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 	}
 	resCh := make(chan dialAttempt, len(candidates))
 	localID := n.cfg.NodeID
-	linkKey := n.deriveStealthLinkKey()
+	linkKey := n.stealthLinkKeyForPeer(targetNodeID)
 	mode := n.transportMode
 
 	for _, tcpAddr := range candidates {
