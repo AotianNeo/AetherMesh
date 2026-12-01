@@ -4,6 +4,8 @@ package transport
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -12,9 +14,28 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
+	"unsafe"
 )
 
-// VisionTCPSupported returns true when running as root on macOS with raw TCP socket capability.
+func bpfAvailable() bool {
+	for i := 0; i < 64; i++ {
+		fd, err := syscall.Open(fmt.Sprintf("/dev/bpf%d", i), syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err == nil {
+			_ = syscall.Close(fd)
+			return true
+		}
+		if errors.Is(err, syscall.EBUSY) {
+			continue
+		}
+		if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOENT) {
+			return false
+		}
+	}
+	return false
+}
+
+// VisionTCPSupported returns true when running as root on macOS with raw TCP send and BPF capture access.
 func VisionTCPSupported() bool {
 	if os.Geteuid() != 0 {
 		return false
@@ -24,10 +45,10 @@ func VisionTCPSupported() bool {
 		return false
 	}
 	_ = syscall.Close(fd)
-	return true
+	return bpfAvailable()
 }
 
-// VisionTCPv6Supported returns true when running as root on macOS with IPv6 raw TCP socket capability.
+// VisionTCPv6Supported returns true when running as root on macOS with IPv6 raw TCP send and BPF capture access.
 func VisionTCPv6Supported() bool {
 	if os.Geteuid() != 0 {
 		return false
@@ -37,7 +58,7 @@ func VisionTCPv6Supported() bool {
 		return false
 	}
 	_ = syscall.Close(fd)
-	return true
+	return bpfAvailable()
 }
 
 // VisionTCPPrivilegeHint explains how to enable native VisionTCP when running without root on macOS.
@@ -45,16 +66,24 @@ func VisionTCPPrivilegeHint() string {
 	if VisionTCPSupported() {
 		return ""
 	}
-	return "VisionTCP requires root privileges on macOS (currently using Real TCP fallback). Run with sudo to enable native VisionTCP."
+	return "VisionTCP requires root privileges (BPF + raw socket) on macOS (currently using Real TCP fallback). Run with sudo to enable native VisionTCP."
+}
+
+type darwinBPFReader struct {
+	fd     int
+	bufLen int
+	dlt    uint32
 }
 
 type darwinRawSocketIO struct {
-	fd        int
-	isV6      bool
-	manageRST bool
-	localIP   net.IP
+	fd4       int
+	fd6       int
+	bpfs      []darwinBPFReader
+	localIP4  net.IP
+	localIP6  net.IP
 	localPort uint16
 	pfAnchor  string
+	manageRST bool
 
 	mu        sync.Mutex
 	sessions  map[string]*VisionTCPSession
@@ -63,179 +92,493 @@ type darwinRawSocketIO struct {
 	doneCh    chan struct{}
 }
 
-func newDarwinRawSocketIO(localIP net.IP, port uint16, isV6 bool, manageRST bool, sharedAcceptCh chan *VisionTCPSession) (*darwinRawSocketIO, error) {
-	family := syscall.AF_INET
-	if isV6 {
-		family = syscall.AF_INET6
+func bpfIoctl(fd int, req uintptr, ptr unsafe.Pointer) error {
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(ptr))
+	if errno != 0 {
+		return errno
 	}
-	fd, err := syscall.Socket(family, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+	return nil
+}
+
+func selectDarwinBPFInterfaces(targetIP net.IP) []string {
+	if targetIP != nil && !targetIP.IsUnspecified() {
+		if targetIP.IsLoopback() {
+			return []string{"lo0"}
+		}
+		ifaces, err := net.Interfaces()
+		if err == nil {
+			for _, ifc := range ifaces {
+				addrs, aerr := ifc.Addrs()
+				if aerr != nil {
+					continue
+				}
+				for _, a := range addrs {
+					var ip net.IP
+					switch v := a.(type) {
+					case *net.IPNet:
+						ip = v.IP
+					case *net.IPAddr:
+						ip = v.IP
+					}
+					if ip != nil && ip.Equal(targetIP) {
+						return []string{ifc.Name}
+					}
+				}
+			}
+		}
+	}
+
+	out := []string{"lo0"}
+	seen := map[string]struct{}{"lo0": {}}
+	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil, fmt.Errorf("open darwin raw tcp socket: %w", err)
+		return out
 	}
+	var enIfaces, otherIfaces []string
+	for _, ifc := range ifaces {
+		if len(out)+len(enIfaces)+len(otherIfaces) >= 8 {
+			break
+		}
+		if _, ok := seen[ifc.Name]; ok {
+			continue
+		}
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagRunning == 0 {
+			continue
+		}
+		if strings.HasPrefix(ifc.Name, "utun") ||
+			strings.HasPrefix(ifc.Name, "awdl") ||
+			strings.HasPrefix(ifc.Name, "llw") ||
+			strings.HasPrefix(ifc.Name, "anpi") ||
+			strings.HasPrefix(ifc.Name, "gif") ||
+			strings.HasPrefix(ifc.Name, "stf") ||
+			strings.HasPrefix(ifc.Name, "ap") {
+			continue
+		}
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		hasUsableAddr := false
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil || (ip.To16() != nil && ip.IsGlobalUnicast()) {
+				hasUsableAddr = true
+				break
+			}
+		}
+		if !hasUsableAddr {
+			continue
+		}
+		seen[ifc.Name] = struct{}{}
+		if strings.HasPrefix(ifc.Name, "en") {
+			enIfaces = append(enIfaces, ifc.Name)
+		} else {
+			otherIfaces = append(otherIfaces, ifc.Name)
+		}
+	}
+	out = append(out, enIfaces...)
+	out = append(out, otherIfaces...)
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
+func buildTCPDstPortBPF(dlt uint32, dstPort uint16) []syscall.BpfInsn {
+	var off uint32
+	switch dlt {
+	case syscall.DLT_EN10MB:
+		off = 14
+	case syscall.DLT_NULL:
+		off = 4
+	case syscall.DLT_RAW:
+		off = 0
+	default:
+		return nil
+	}
+	return []syscall.BpfInsn{
+		{Code: syscall.BPF_LD | syscall.BPF_B | syscall.BPF_ABS, K: off},
+		{Code: syscall.BPF_ALU | syscall.BPF_AND | syscall.BPF_K, K: 0xf0},
+		{Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K, Jt: 0, Jf: 6, K: 0x40},
+		{Code: syscall.BPF_LD | syscall.BPF_B | syscall.BPF_ABS, K: off + 9},
+		{Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K, Jt: 0, Jf: 10, K: 6},
+		{Code: syscall.BPF_LDX | syscall.BPF_B | syscall.BPF_MSH, K: off},
+		{Code: syscall.BPF_LD | syscall.BPF_H | syscall.BPF_IND, K: off + 2},
+		{Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K, Jt: 6, Jf: 7, K: uint32(dstPort)},
+		{Code: syscall.BPF_JMP | syscall.BPF_JA, K: 6},
+		{Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K, Jt: 0, Jf: 5, K: 0x60},
+		{Code: syscall.BPF_LD | syscall.BPF_B | syscall.BPF_ABS, K: off + 6},
+		{Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K, Jt: 0, Jf: 3, K: 6},
+		{Code: syscall.BPF_LD | syscall.BPF_H | syscall.BPF_ABS, K: off + 42},
+		{Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K, Jt: 0, Jf: 1, K: uint32(dstPort)},
+		{Code: syscall.BPF_RET | syscall.BPF_K, K: 0xffff},
+		{Code: syscall.BPF_RET | syscall.BPF_K, K: 0},
+	}
+}
+
+func openDarwinBPF(ifName string, dstPort uint16) (darwinBPFReader, error) {
+	fd := -1
+	var openErr error
+	for i := 0; i < 256; i++ {
+		f, err := syscall.Open(fmt.Sprintf("/dev/bpf%d", i), syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err == nil {
+			fd = f
+			break
+		}
+		openErr = err
+		if errors.Is(err, syscall.EBUSY) {
+			continue
+		}
+		if errors.Is(err, syscall.ENOENT) {
+			break
+		}
+		return darwinBPFReader{}, fmt.Errorf("open /dev/bpf%d: %w", i, err)
+	}
+	if fd < 0 {
+		return darwinBPFReader{}, fmt.Errorf("no free /dev/bpf device: %w", openErr)
+	}
+
+	closeOnErr := func(err error) (darwinBPFReader, error) {
+		_ = syscall.Close(fd)
+		return darwinBPFReader{}, err
+	}
+
+	reqLen := uint32(32768)
+	_ = bpfIoctl(fd, syscall.BIOCSBLEN, unsafe.Pointer(&reqLen))
+
+	var ifreq [32]byte
+	copy(ifreq[:15], ifName)
+	if err := bpfIoctl(fd, syscall.BIOCSETIF, unsafe.Pointer(&ifreq[0])); err != nil {
+		return closeOnErr(fmt.Errorf("BIOCSETIF %s: %w", ifName, err))
+	}
+
+	var bufLen uint32
+	if err := bpfIoctl(fd, syscall.BIOCGBLEN, unsafe.Pointer(&bufLen)); err != nil || bufLen < 4096 {
+		bufLen = 32768
+	}
+
+	imm := uint32(1)
+	_ = bpfIoctl(fd, syscall.BIOCIMMEDIATE, unsafe.Pointer(&imm))
+
+	seeSent := uint32(0)
+	if ifName == "lo0" {
+		seeSent = 1
+	}
+	_ = bpfIoctl(fd, syscall.BIOCSSEESENT, unsafe.Pointer(&seeSent))
+
+	tv := syscall.Timeval{Sec: 0, Usec: 200000}
+	_ = bpfIoctl(fd, syscall.BIOCSRTIMEOUT, unsafe.Pointer(&tv))
+
+	var dlt uint32
+	if err := bpfIoctl(fd, syscall.BIOCGDLT, unsafe.Pointer(&dlt)); err != nil {
+		dlt = syscall.DLT_EN10MB
+	}
+
+	if insns := buildTCPDstPortBPF(dlt, dstPort); len(insns) > 0 {
+		prog := syscall.BpfProgram{
+			Len:   uint32(len(insns)),
+			Insns: &insns[0],
+		}
+		_ = bpfIoctl(fd, syscall.BIOCSETF, unsafe.Pointer(&prog))
+	}
+
+	return darwinBPFReader{fd: fd, bufLen: int(bufLen), dlt: dlt}, nil
+}
+
+func newDarwinRawSocketIO(localIP4, localIP6 net.IP, port uint16, targetIP net.IP, wantV4, wantV6, manageRST bool) (*darwinRawSocketIO, error) {
+	fd4, fd6 := -1, -1
+	if wantV4 {
+		f, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+		if err != nil {
+			return nil, fmt.Errorf("open darwin raw tcp socket: %w", err)
+		}
+		fd4 = f
+	}
+	if wantV6 {
+		f, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_TCP)
+		if err != nil {
+			if fd4 < 0 {
+				return nil, fmt.Errorf("open darwin raw ipv6 tcp socket: %w", err)
+			}
+			// Gracefully continue with IPv4 only when IPv6 raw socket is unavailable.
+		} else {
+			fd6 = f
+		}
+	}
+
+	cleanupFds := func() {
+		if fd4 >= 0 {
+			_ = syscall.Close(fd4)
+		}
+		if fd6 >= 0 {
+			_ = syscall.Close(fd6)
+		}
+	}
+
 	if port == 0 {
 		netw, laddr := "udp4", "0.0.0.0:0"
-		if isV6 {
+		if fd4 < 0 && fd6 >= 0 {
 			netw, laddr = "udp6", "[::]:0"
 		}
 		pc, perr := net.ListenPacket(netw, laddr)
 		if perr != nil {
-			_ = syscall.Close(fd)
+			cleanupFds()
 			return nil, perr
 		}
 		port = uint16(pc.LocalAddr().(*net.UDPAddr).Port)
 		_ = pc.Close()
 	}
 
-	var normLocal net.IP
-	if isV6 {
-		normLocal = localIP.To16()
-		if normLocal == nil || localIP.To4() != nil {
-			normLocal = net.IPv6zero
-		}
-	} else {
-		normLocal = localIP.To4()
-		if normLocal == nil {
-			normLocal = net.IPv4zero.To4()
+	ifaces := selectDarwinBPFInterfaces(targetIP)
+	var bpfs []darwinBPFReader
+	for _, ifName := range ifaces {
+		r, berr := openDarwinBPF(ifName, port)
+		if berr == nil {
+			bpfs = append(bpfs, r)
 		}
 	}
+	if len(bpfs) == 0 {
+		cleanupFds()
+		return nil, fmt.Errorf("open darwin bpf readers for port %d failed (interfaces=%v)", port, ifaces)
+	}
 
-	acceptCh := sharedAcceptCh
-	if acceptCh == nil {
-		acceptCh = make(chan *VisionTCPSession, 64)
+	var norm4, norm6 net.IP
+	if localIP4 != nil {
+		norm4 = localIP4.To4()
+	}
+	if localIP6 != nil && localIP6.To4() == nil {
+		norm6 = localIP6.To16()
 	}
 
 	ioObj := &darwinRawSocketIO{
-		fd:        fd,
-		isV6:      isV6,
-		manageRST: manageRST,
-		localIP:   normLocal,
+		fd4:       fd4,
+		fd6:       fd6,
+		bpfs:      bpfs,
+		localIP4:  norm4,
+		localIP6:  norm6,
 		localPort: port,
 		pfAnchor:  fmt.Sprintf("com.apple/aethermesh_vtcp_%d", port),
+		manageRST: manageRST,
 		sessions:  make(map[string]*VisionTCPSession),
-		acceptCh:  acceptCh,
+		acceptCh:  make(chan *VisionTCPSession, 64),
 		doneCh:    make(chan struct{}),
 	}
 	if manageRST {
 		ioObj.installRSTSuppression()
 	}
-	go ioObj.readLoop()
+	for _, b := range bpfs {
+		go ioObj.readBPFLoop(b)
+	}
 	return ioObj, nil
 }
 
-func (d *darwinRawSocketIO) LocalIP() net.IP     { return d.localIP }
+func (d *darwinRawSocketIO) LocalIP() net.IP {
+	if d.localIP4 != nil {
+		return d.localIP4
+	}
+	if d.localIP6 != nil {
+		return d.localIP6
+	}
+	return net.IPv4zero.To4()
+}
+
 func (d *darwinRawSocketIO) LocalPort() uint16 { return d.localPort }
 
 func (d *darwinRawSocketIO) SendPacket(dstIP net.IP, dstPort uint16, tcpSegment []byte) error {
-	if d.isV6 {
-		if dstIP == nil || dstIP.To4() != nil {
-			return fmt.Errorf("visiontcp ipv6 socket requires ipv6 address")
-		}
-		d16 := dstIP.To16()
-		if d16 == nil {
-			return fmt.Errorf("visiontcp invalid ipv6 address")
-		}
-		var sa syscall.SockaddrInet6
-		// Port must be 0 on AF_INET6 SOCK_RAW sockets on macOS to avoid EINVAL; destination port is in the TCP header.
-		sa.Port = 0
-		copy(sa.Addr[:], d16)
-		return syscall.Sendto(d.fd, tcpSegment, 0, &sa)
+	if dstIP == nil {
+		return fmt.Errorf("visiontcp nil dst ip")
 	}
-	d4 := dstIP.To4()
-	if d4 == nil {
-		return fmt.Errorf("visiontcp requires ipv4 address")
+	if d4 := dstIP.To4(); d4 != nil {
+		if d.fd4 < 0 {
+			return fmt.Errorf("visiontcp ipv4 socket not open")
+		}
+		var sa syscall.SockaddrInet4
+		sa.Port = int(dstPort)
+		copy(sa.Addr[:], d4)
+		return syscall.Sendto(d.fd4, tcpSegment, 0, &sa)
 	}
-	var sa syscall.SockaddrInet4
-	sa.Port = int(dstPort)
-	copy(sa.Addr[:], d4)
-	return syscall.Sendto(d.fd, tcpSegment, 0, &sa)
+	if d.fd6 < 0 {
+		return fmt.Errorf("visiontcp ipv6 socket not open")
+	}
+	d16 := dstIP.To16()
+	if d16 == nil {
+		return fmt.Errorf("visiontcp invalid ipv6 address")
+	}
+	var sa syscall.SockaddrInet6
+	// Port must be 0 on AF_INET6 SOCK_RAW sockets on macOS XNU to avoid EINVAL; destination port is in the TCP header.
+	sa.Port = 0
+	copy(sa.Addr[:], d16)
+	return syscall.Sendto(d.fd6, tcpSegment, 0, &sa)
 }
 
-func (d *darwinRawSocketIO) readLoop() {
-	buf := make([]byte, 4096)
+func (d *darwinRawSocketIO) readBPFLoop(r darwinBPFReader) {
+	buf := make([]byte, r.bufLen)
+	hdrSize := int(unsafe.Sizeof(syscall.BpfHdr{}))
 	for {
-		n, from, err := syscall.Recvfrom(d.fd, buf, 0)
+		select {
+		case <-d.doneCh:
+			return
+		default:
+		}
+		n, err := syscall.Read(r.fd, buf)
 		if err != nil {
 			select {
 			case <-d.doneCh:
 				return
 			default:
+			}
+			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) {
 				continue
 			}
-		}
-
-		var (
-			srcIP     net.IP
-			sessLocal net.IP
-			pkt       TCPPacket
-			perr      error
-		)
-		if d.isV6 {
-			// On AF_INET6 SOCK_RAW IPPROTO_TCP, XNU delivers the TCP segment starting at byte 0.
-			if n < visionTCPHeaderLen {
-				continue
+			if errors.Is(err, syscall.EBADF) {
+				return
 			}
-			sa6, ok := from.(*syscall.SockaddrInet6)
-			if !ok {
-				continue
-			}
-			srcIP = make(net.IP, net.IPv6len)
-			copy(srcIP, sa6.Addr[:])
-			pkt, perr = ParseTCPPacket(buf[:n])
-			if perr != nil || pkt.DstPort != d.localPort {
-				continue
-			}
-			sessLocal = outboundLocalIP(srcIP)
-		} else {
-			if n < 40 {
-				continue
-			}
-			ihl := int(buf[0]&0x0f) * 4
-			if ihl < 20 || ihl+visionTCPHeaderLen > n {
-				continue
-			}
-			srcIP = net.IPv4(buf[12], buf[13], buf[14], buf[15]).To4()
-			dstIP := net.IPv4(buf[16], buf[17], buf[18], buf[19]).To4()
-			// Use actual bytes received (n) rather than buf[2:4] because BSD raw sockets convert ip_len to host byte order.
-			pkt, perr = ParseTCPPacket(buf[ihl:n])
-			if perr != nil || pkt.DstPort != d.localPort {
-				continue
-			}
-			if dstIP != nil && !dstIP.IsUnspecified() {
-				sessLocal = dstIP
-			} else {
-				sessLocal = outboundLocalIP(srcIP)
-			}
-		}
-
-		key := net.JoinHostPort(srcIP.String(), strconv.Itoa(int(pkt.SrcPort)))
-		d.mu.Lock()
-		if d.sessions == nil {
-			d.mu.Unlock()
-			return
-		}
-		sess := d.sessions[key]
-		d.mu.Unlock()
-		if sess != nil {
-			sess.HandlePacket(pkt)
+			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		if pkt.Flags&FlagSYN != 0 && pkt.Flags&FlagACK == 0 {
-			pio := &boundPacketIO{PacketIO: d, localIP: sessLocal}
-			ns := NewVisionTCPSession(pio, srcIP, pkt.SrcPort, false)
-			d.mu.Lock()
-			if d.sessions != nil && len(d.sessions) < 256 {
-				d.sessions[key] = ns
-			} else {
-				ns = nil
+		if n <= 0 {
+			continue
+		}
+
+		off := 0
+		for off+hdrSize <= n {
+			hdr := (*syscall.BpfHdr)(unsafe.Pointer(&buf[off]))
+			hdrLen := int(hdr.Hdrlen)
+			capLen := int(hdr.Caplen)
+			if hdrLen <= 0 || off+hdrLen+capLen > n {
+				break
 			}
-			d.mu.Unlock()
-			if ns != nil {
-				if err := ns.AcceptSYN(pkt); err == nil {
-					select {
-					case d.acceptCh <- ns:
-					default:
-						_ = ns.Close()
-					}
+			d.handleBPFFrame(buf[off+hdrLen:off+hdrLen+capLen], r.dlt)
+			step := (hdrLen + capLen + syscall.BPF_ALIGNMENT - 1) &^ (syscall.BPF_ALIGNMENT - 1)
+			if step <= 0 {
+				break
+			}
+			off += step
+		}
+	}
+}
+
+func (d *darwinRawSocketIO) handleBPFFrame(frame []byte, dlt uint32) {
+	var ipBuf []byte
+	switch dlt {
+	case syscall.DLT_EN10MB:
+		if len(frame) < 14 {
+			return
+		}
+		ethType := binary.BigEndian.Uint16(frame[12:14])
+		start := 14
+		if ethType == 0x8100 && len(frame) >= 18 {
+			ethType = binary.BigEndian.Uint16(frame[16:18])
+			start = 18
+		}
+		if ethType != 0x0800 && ethType != 0x86dd {
+			return
+		}
+		ipBuf = frame[start:]
+	case syscall.DLT_NULL:
+		if len(frame) < 4 {
+			return
+		}
+		ipBuf = frame[4:]
+	case syscall.DLT_RAW:
+		ipBuf = frame
+	default:
+		return
+	}
+
+	if len(ipBuf) < 20 {
+		return
+	}
+
+	var (
+		srcIP  net.IP
+		dstIP  net.IP
+		tcpRaw []byte
+	)
+	ver := ipBuf[0] >> 4
+	switch ver {
+	case 4:
+		if ipBuf[9] != syscall.IPPROTO_TCP {
+			return
+		}
+		ihl := int(ipBuf[0]&0x0f) * 4
+		if ihl < 20 || ihl+visionTCPHeaderLen > len(ipBuf) {
+			return
+		}
+		totalLen := int(binary.BigEndian.Uint16(ipBuf[2:4]))
+		if totalLen <= 0 || totalLen > len(ipBuf) {
+			totalLen = len(ipBuf)
+		}
+		if totalLen < ihl+visionTCPHeaderLen {
+			return
+		}
+		srcIP = net.IPv4(ipBuf[12], ipBuf[13], ipBuf[14], ipBuf[15]).To4()
+		dstIP = net.IPv4(ipBuf[16], ipBuf[17], ipBuf[18], ipBuf[19]).To4()
+		tcpRaw = ipBuf[ihl:totalLen]
+	case 6:
+		if len(ipBuf) < 40+visionTCPHeaderLen || ipBuf[6] != syscall.IPPROTO_TCP {
+			return
+		}
+		payloadLen := int(binary.BigEndian.Uint16(ipBuf[4:6]))
+		end := 40 + payloadLen
+		if payloadLen == 0 || end > len(ipBuf) {
+			end = len(ipBuf)
+		}
+		if end < 40+visionTCPHeaderLen {
+			return
+		}
+		srcIP = make(net.IP, net.IPv6len)
+		copy(srcIP, ipBuf[8:24])
+		dstIP = make(net.IP, net.IPv6len)
+		copy(dstIP, ipBuf[24:40])
+		tcpRaw = ipBuf[40:end]
+	default:
+		return
+	}
+
+	pkt, perr := ParseTCPPacket(tcpRaw)
+	if perr != nil || pkt.DstPort != d.localPort {
+		return
+	}
+
+	key := net.JoinHostPort(srcIP.String(), strconv.Itoa(int(pkt.SrcPort)))
+	d.mu.Lock()
+	if d.sessions == nil {
+		d.mu.Unlock()
+		return
+	}
+	sess := d.sessions[key]
+	d.mu.Unlock()
+	if sess != nil {
+		sess.HandlePacket(pkt)
+		return
+	}
+
+	if pkt.Flags&FlagSYN != 0 && pkt.Flags&FlagACK == 0 {
+		pio := &boundPacketIO{PacketIO: d, localIP: dstIP}
+		ns := NewVisionTCPSession(pio, srcIP, pkt.SrcPort, false)
+		d.mu.Lock()
+		if d.sessions != nil && d.sessions[key] == nil && len(d.sessions) < 256 {
+			d.sessions[key] = ns
+		} else {
+			ns = nil
+		}
+		d.mu.Unlock()
+		if ns != nil {
+			if err := ns.AcceptSYN(pkt); err == nil {
+				select {
+				case d.acceptCh <- ns:
+				default:
+					_ = ns.Close()
 				}
 			}
 		}
@@ -266,7 +609,15 @@ func (d *darwinRawSocketIO) Close() error {
 		if d.manageRST {
 			d.removeRSTSuppression()
 		}
-		_ = syscall.Close(d.fd)
+		if d.fd4 >= 0 {
+			_ = syscall.Close(d.fd4)
+		}
+		if d.fd6 >= 0 {
+			_ = syscall.Close(d.fd6)
+		}
+		for _, b := range d.bpfs {
+			_ = syscall.Close(b.fd)
+		}
 		d.mu.Lock()
 		sessions := make([]*VisionTCPSession, 0, len(d.sessions))
 		for _, s := range d.sessions {
@@ -283,39 +634,23 @@ func (d *darwinRawSocketIO) Close() error {
 
 // VisionTCPListener accepts inbound dual-stack IPv4/IPv6 VisionTCP connections on macOS.
 type VisionTCPListener struct {
-	raw4      *darwinRawSocketIO
-	raw6      *darwinRawSocketIO
-	port      uint16
-	acceptCh  chan *VisionTCPSession
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	raw *darwinRawSocketIO
 }
 
-func (f *VisionTCPListener) Port() uint16 { return f.port }
+func (f *VisionTCPListener) Port() uint16 { return f.raw.LocalPort() }
 
 func (f *VisionTCPListener) Accept() (FrameConn, error) {
 	select {
-	case s := <-f.acceptCh:
+	case s := <-f.raw.acceptCh:
 		return s, nil
-	case <-f.doneCh:
+	case <-f.raw.doneCh:
 		return nil, net.ErrClosed
 	}
 }
 
-func (f *VisionTCPListener) Close() error {
-	f.closeOnce.Do(func() {
-		close(f.doneCh)
-		if f.raw4 != nil {
-			_ = f.raw4.Close()
-		}
-		if f.raw6 != nil {
-			_ = f.raw6.Close()
-		}
-	})
-	return nil
-}
+func (f *VisionTCPListener) Close() error { return f.raw.Close() }
 
-// ListenVisionTCP starts a macOS dual-stack raw-socket VisionTCP listener.
+// ListenVisionTCP starts a macOS dual-stack BPF+raw-socket VisionTCP listener.
 func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 	if !VisionTCPSupported() && !VisionTCPv6Supported() {
 		return nil, ErrVisionTCPNotSupported
@@ -327,67 +662,39 @@ func ListenVisionTCP(addr string) (*VisionTCPListener, error) {
 	p, _ := strconv.Atoi(portStr)
 	host = strings.Trim(host, "[]")
 	parsedIP := net.ParseIP(host)
-	acceptCh := make(chan *VisionTCPSession, 64)
-
-	// Explicit IPv6-only bind address (not unspecified "::")
-	if parsedIP != nil && parsedIP.To4() == nil && !parsedIP.IsUnspecified() {
-		if !VisionTCPv6Supported() {
-			return nil, ErrVisionTCPNotSupported
-		}
-		raw6, err := newDarwinRawSocketIO(parsedIP, uint16(p), true, true, acceptCh)
-		if err != nil {
-			return nil, err
-		}
-		return &VisionTCPListener{
-			raw6:     raw6,
-			port:     raw6.LocalPort(),
-			acceptCh: acceptCh,
-			doneCh:   make(chan struct{}),
-		}, nil
-	}
 
 	var (
-		raw4 *darwinRawSocketIO
-		raw6 *darwinRawSocketIO
-		port = uint16(p)
+		local4, local6 net.IP
+		targetIP       net.IP
+		wantV4         = VisionTCPSupported()
+		wantV6         = VisionTCPv6Supported()
 	)
-	if VisionTCPSupported() {
-		v4IP := parsedIP
-		if v4IP == nil || v4IP.To4() == nil {
-			v4IP = outboundLocalIP(net.IPv4(8, 8, 8, 8))
+	if parsedIP != nil && !parsedIP.IsUnspecified() {
+		targetIP = normalizeVisionIP(parsedIP)
+		if targetIP.To4() != nil {
+			wantV6 = false
+			local4 = targetIP.To4()
+		} else {
+			if !VisionTCPv6Supported() {
+				return nil, ErrVisionTCPNotSupported
+			}
+			wantV4 = false
+			local6 = targetIP.To16()
 		}
-		raw4, err = newDarwinRawSocketIO(v4IP, port, false, true, acceptCh)
-		if err != nil {
-			return nil, err
+	} else {
+		if wantV4 {
+			local4 = outboundLocalIP(net.IPv4(8, 8, 8, 8))
 		}
-		port = raw4.LocalPort()
-	}
-
-	wantV6 := parsedIP == nil || parsedIP.IsUnspecified()
-	if wantV6 && VisionTCPv6Supported() {
-		v6IP := net.IPv6zero
-		if raw4 == nil {
-			v6IP = outboundLocalIP(net.ParseIP("2001:4860:4860::8888"))
-		}
-		if r6, err6 := newDarwinRawSocketIO(v6IP, port, true, raw4 == nil, acceptCh); err6 == nil {
-			raw6 = r6
-			port = r6.LocalPort()
-		} else if raw4 == nil {
-			return nil, err6
+		if wantV6 {
+			local6 = outboundLocalIP(net.ParseIP("2001:4860:4860::8888"))
 		}
 	}
 
-	if raw4 == nil && raw6 == nil {
-		return nil, ErrVisionTCPNotSupported
+	raw, err := newDarwinRawSocketIO(local4, local6, uint16(p), targetIP, wantV4, wantV6, true)
+	if err != nil {
+		return nil, err
 	}
-
-	return &VisionTCPListener{
-		raw4:     raw4,
-		raw6:     raw6,
-		port:     port,
-		acceptCh: acceptCh,
-		doneCh:   make(chan struct{}),
-	}, nil
+	return &VisionTCPListener{raw: raw}, nil
 }
 
 // DialVisionTCP opens an outbound VisionTCP connection on macOS and exchanges RouteIDs.
@@ -440,7 +747,13 @@ func DialVisionTCPWithKey(ctx context.Context, addr, localRouteID string, linkKe
 	}
 
 	localIP := outboundLocalIP(dstIP)
-	raw, err := newDarwinRawSocketIO(localIP, 0, isV6, true, nil)
+	var local4, local6 net.IP
+	if isV6 {
+		local6 = localIP
+	} else {
+		local4 = localIP
+	}
+	raw, err := newDarwinRawSocketIO(local4, local6, 0, localIP, !isV6, isV6, true)
 	if err != nil {
 		return nil, "", err
 	}
