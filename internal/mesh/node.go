@@ -1534,10 +1534,20 @@ func (n *Node) Peers() []PeerInfo {
 
 		nbrLink, isDirect := n.neighbors[id]
 		isLAN := false
+		peerTransport := ""
+		peerRemoteAddr := ""
 		if isDirect && nbrLink != nil && nbrLink.tunnel != nil {
-			isLAN = isPrivateLANCandidate(nbrLink.tunnel.ConnInfo().RemoteCandidate)
+			ci := nbrLink.tunnel.ConnInfo()
+			isLAN = isPrivateLANCandidate(ci.RemoteCandidate)
+			peerTransport = ci.Transport
+			peerRemoteAddr = ci.RemoteCandidate
 		}
 		rawRoute := bfsRoute(adj, n.cfg.NodeID, id)
+		if !isDirect && len(rawRoute) >= 2 {
+			if firstHop := n.neighbors[rawRoute[1]]; firstHop != nil && firstHop.tunnel != nil {
+				peerTransport = firstHop.tunnel.ConnInfo().Transport
+			}
+		}
 		if !isDirect && rec != nil && !rec.lastSeen.IsZero() {
 			age := time.Since(rec.lastSeen)
 			if age > 90*time.Second || (len(rawRoute) == 0 && age > 30*time.Second) {
@@ -1562,10 +1572,12 @@ func (n *Node) Peers() []PeerInfo {
 		}
 
 		info := PeerInfo{
-			NodeID: displayID,
-			Direct: isDirect,
-			LAN:    isLAN,
-			Route:  displayRoute,
+			NodeID:     displayID,
+			Direct:     isDirect,
+			LAN:        isLAN,
+			Transport:  peerTransport,
+			RemoteAddr: peerRemoteAddr,
+			Route:      displayRoute,
 		}
 		if rec == nil || !rec.friend {
 			info.VirtualIP = VirtualIPString(n.cfg.UserKey, displayID)

@@ -108,7 +108,7 @@
   .peer-card.active { background: var(--blue-soft); border-color: #93c5fd; }
   .peer-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .peer-name { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .peer-meta { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: var(--muted); }
+  .peer-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; margin-top: 5px; font-size: 11px; color: var(--muted); }
 
   .pill {
     display: inline-flex; align-items: center; gap: 4px;
@@ -360,6 +360,7 @@
         <span style="color:var(--muted);font-size:12px;">目标</span>
         <strong id="selTarget" style="font-size:14px;max-width:150px;overflow:hidden;text-overflow:ellipsis;">未选择Agent</strong>
         <span id="selRoute" class="pill pill-muted" style="max-width:210px;overflow:hidden;text-overflow:ellipsis;"></span>
+        <span id="selProto" class="pill pill-muted" style="display:none;"></span>
       </div>
       <div class="topbar-right">
         <span id="transportBadge" class="pill pill-muted">Real TCP</span>
@@ -410,6 +411,7 @@
             <div class="card-title">当前选中Agent</div>
             <div id="kpiTarget" class="card-big">—</div>
             <div id="kpiTargetSub" class="card-sub">点击左侧设备即可切换目标</div>
+            <div id="kpiTargetProto" class="card-sub" style="margin-top:4px;"></div>
             <div id="kpiTargetVIP" class="card-sub" style="margin-top:4px;"></div>
           </div>
         </div>
@@ -1217,6 +1219,23 @@ async function replayDockBreakout() {
   toast('已触发破狱动画');
 }
 
+function formatPeerTransport(p) {
+  const raw = ((p && p.transport) || '').toLowerCase();
+  if (raw === 'visiontcp') {
+    return { label: p.direct ? 'VisionTCP' : '首跳 VisionTCP', cls: 'pill-green' };
+  }
+  if (raw === 'tcp') {
+    return { label: p.direct ? 'Real TCP' : '首跳 Real TCP', cls: 'pill-blue' };
+  }
+  if (raw === 'webrtc') {
+    return { label: p.direct ? 'WebRTC' : '首跳 WebRTC', cls: 'pill-amber' };
+  }
+  if (raw) {
+    return { label: raw.toUpperCase(), cls: 'pill-muted' };
+  }
+  return { label: '', cls: 'pill-muted' };
+}
+
 function render() {
   const trBadge = document.getElementById('transportBadge');
   if (trBadge) {
@@ -1294,6 +1313,11 @@ function render() {
       rolePill = p.scope === 'control' ? '<span class="pill pill-amber">单向受控</span>' : '<span class="pill pill-muted">好友:' + escHTML(p.scope) + '</span>';
     }
 
+    const proto = formatPeerTransport(p);
+    const protoPill = proto.label
+      ? '<span class="pill ' + proto.cls + '"' + (p.remote_addr ? ' title="' + escHTML(p.remote_addr) + '"' : '') + '>' + escHTML(proto.label) + '</span>'
+      : '';
+
     btn.innerHTML = `
       <div class="peer-top">
         <span class="peer-name">${escHTML(p.node_id)}</span>
@@ -1301,6 +1325,7 @@ function render() {
       </div>
       <div class="peer-meta">
         <span>${escHTML(p.os || '?')}/${escHTML(p.arch || '?')}</span>
+        ${protoPill}
         ${p.virtual_ip ? '<span style="font-family:var(--mono);color:var(--blue);">' + escHTML(p.virtual_ip) + '</span>' : ''}
         ${rolePill}
       </div>`;
@@ -1315,18 +1340,51 @@ function render() {
   const dtEl = document.getElementById('desktopTargetName');
   if (dtEl) dtEl.textContent = selectedNode || '未选择';
   const selRoute = document.getElementById('selRoute');
+  const selProto = document.getElementById('selProto');
   if (selPeer) {
     selRoute.textContent = selPeer.direct ? (selPeer.lan ? '局域网直连' : '直连 P2P') : (selPeer.route && selPeer.route.length ? selPeer.route.join(' → ') : '多跳中继');
     selRoute.className = 'pill ' + (selPeer.direct ? 'pill-green' : 'pill-amber');
+    if (selProto) {
+      const sp = formatPeerTransport(selPeer);
+      if (sp.label) {
+        selProto.textContent = sp.label;
+        selProto.className = 'pill ' + sp.cls;
+        selProto.title = selPeer.remote_addr ? ('对端地址: ' + selPeer.remote_addr) : '';
+        selProto.style.display = 'inline-flex';
+      } else {
+        selProto.style.display = 'none';
+      }
+    }
   } else {
     selRoute.textContent = '';
     selRoute.className = 'pill pill-muted';
+    if (selProto) selProto.style.display = 'none';
   }
 
   document.getElementById('kpiConn').textContent = state.connected ? ('在线 · ' + peers.length + ' 台设备') : '离线';
   document.getElementById('kpiStatus').textContent = (state.status || '') + (state.virtual_ip ? (' · 本机虚拟IP ' + state.virtual_ip) : '');
   document.getElementById('kpiTarget').textContent = selectedNode || '—';
   document.getElementById('kpiTargetSub').textContent = selPeer ? ((selPeer.os || '') + '/' + (selPeer.arch || '') + ' · 魔法域名 ' + selPeer.node_id + '.mesh') : '点击左侧设备即可切换';
+  const protoEl = document.getElementById('kpiTargetProto');
+  if (protoEl) {
+    protoEl.textContent = '';
+    if (selPeer) {
+      const sp = formatPeerTransport(selPeer);
+      if (sp.label) {
+        protoEl.appendChild(document.createTextNode('连接协议：'));
+        const badge = document.createElement('span');
+        badge.className = 'pill ' + sp.cls;
+        badge.textContent = sp.label;
+        protoEl.appendChild(badge);
+        if (selPeer.remote_addr) {
+          const ep = document.createElement('span');
+          ep.style.cssText = 'margin-left:6px;font-family:var(--mono);font-size:11.5px;color:var(--muted);';
+          ep.textContent = selPeer.remote_addr;
+          protoEl.appendChild(ep);
+        }
+      }
+    }
+  }
   const vipEl = document.getElementById('kpiTargetVIP');
   vipEl.textContent = '';
   if (selPeer && selPeer.virtual_ip) {
