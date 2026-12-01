@@ -232,7 +232,7 @@ type Server struct {
 	onLink        func(remoteRouteID string, conn FrameConn)
 
 	linkKeyMu    sync.RWMutex
-	linkKey      []byte
+	linkKeys     [][]byte
 	replayCache  *nonceReplayCache
 	handshakeSem chan struct{}
 	ipRateMu     sync.Mutex
@@ -244,19 +244,31 @@ type Server struct {
 
 // SetLinkKey enables authenticated zero-plaintext stealth handshakes on inbound connections.
 func (s *Server) SetLinkKey(key []byte) {
-	s.linkKeyMu.Lock()
 	if len(key) > 0 {
-		s.linkKey = append([]byte(nil), key...)
+		s.SetLinkKeys([][]byte{key})
 	} else {
-		s.linkKey = nil
+		s.SetLinkKeys(nil)
 	}
+}
+
+// SetLinkKeys configures multiple accepted link keys (e.g., owner + trusted friends)
+// for authenticated zero-plaintext stealth handshakes on inbound connections.
+func (s *Server) SetLinkKeys(keys [][]byte) {
+	var copied [][]byte
+	for _, k := range keys {
+		if len(k) > 0 {
+			copied = append(copied, append([]byte(nil), k...))
+		}
+	}
+	s.linkKeyMu.Lock()
+	s.linkKeys = copied
 	s.linkKeyMu.Unlock()
 }
 
-func (s *Server) getLinkKey() []byte {
+func (s *Server) getLinkKeys() [][]byte {
 	s.linkKeyMu.RLock()
 	defer s.linkKeyMu.RUnlock()
-	return s.linkKey
+	return s.linkKeys
 }
 
 func (s *Server) allowInboundIP(addr net.Addr) bool {
@@ -399,8 +411,8 @@ func (s *Server) handleInbound(conn FrameConn) {
 		remoteID string
 		err      error
 	)
-	if key := s.getLinkKey(); len(key) > 0 {
-		remoteID, err = exchangeRouteIDStealth(ctx, conn, s.localID, key, true, s.replayCache)
+	if keys := s.getLinkKeys(); len(keys) > 0 {
+		remoteID, err = exchangeRouteIDStealthMulti(ctx, conn, s.localID, keys, s.replayCache)
 	} else {
 		remoteID, err = exchangeRouteID(ctx, conn, s.localID)
 	}

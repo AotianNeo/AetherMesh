@@ -71,7 +71,6 @@ type Config struct {
 	CanRelay        bool
 	RelayOnly       bool // If true, forward Mesh packets for peers but refuse local exec/file RPCs
 	HideRelay       bool     // Stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists
-	StealthLink     bool     // Enforce zero-plaintext HMAC+SHA256 authenticated transport handshakes
 	GuardPeers      []string // Optional fixed entry/upstream guard RouteIDs for multi-hop route pinning
 	RelayMaxStreams int      // Max concurrent foreign relayed flows (0 = unlimited)
 	RelayMaxKBps    int  // Max KB/s per foreign relayed flow (0 = unlimited)

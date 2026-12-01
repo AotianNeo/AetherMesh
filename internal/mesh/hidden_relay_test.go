@@ -186,7 +186,6 @@ func TestStealthLinkEndToEndMesh(t *testing.T) {
 		Room:             room,
 		Token:            tok,
 		SignalURLs:       []string{sigURL},
-		StealthLink:      true,
 		TransportMode:    "tcp",
 		DirectListenAddr: "127.0.0.1:0",
 	}, localICE)
@@ -197,7 +196,6 @@ func TestStealthLinkEndToEndMesh(t *testing.T) {
 		Room:             room,
 		Token:            tok,
 		SignalURLs:       []string{sigURL},
-		StealthLink:      true,
 		TransportMode:    "tcp",
 		DirectListenAddr: "127.0.0.1:0",
 	}, localICE)

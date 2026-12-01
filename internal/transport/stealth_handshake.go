@@ -198,6 +198,78 @@ func stealthRejectJitter(ctx context.Context) {
 	}
 }
 
+// exchangeRouteIDStealthMulti performs server-side authenticated, zero-plaintext, anti-probe
+// RouteID exchange accepting any key in linkKeys (supporting owner + trusted friend keys).
+func exchangeRouteIDStealthMulti(
+	ctx context.Context,
+	conn FrameConn,
+	localRouteID string,
+	linkKeys [][]byte,
+	replay *nonceReplayCache,
+) (string, error) {
+	if len(linkKeys) == 0 {
+		return "", errors.New("no stealth link keys configured")
+	}
+	done := make(chan struct{})
+	defer close(done)
+	if ctx != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
+
+	peerFrame, err := conn.ReadFrame()
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		stealthRejectJitter(ctx)
+		return "", err
+	}
+
+	now := time.Now().UTC()
+	var (
+		remoteID   string
+		matchedKey []byte
+		lastErr    error
+	)
+	for _, k := range linkKeys {
+		if len(k) == 0 {
+			continue
+		}
+		id, perr := parseStealthHelloFrame(peerFrame, k, now, replay)
+		if perr == nil {
+			remoteID = id
+			matchedKey = k
+			break
+		}
+		lastErr = perr
+	}
+	if len(matchedKey) == 0 {
+		stealthRejectJitter(ctx)
+		if lastErr == nil {
+			lastErr = errors.New("stealth handshake mac mismatch")
+		}
+		return "", lastErr
+	}
+
+	respFrame, err := buildStealthHelloFrame(localRouteID, matchedKey, now)
+	if err != nil {
+		return "", err
+	}
+	if err := conn.WriteFrame(respFrame); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", err
+	}
+	return remoteID, nil
+}
+
 // exchangeRouteIDStealth performs an authenticated, zero-plaintext, anti-probe and
 // anti-replay RouteID exchange. Client speaks first; server sends zero bytes until verified.
 func exchangeRouteIDStealth(
