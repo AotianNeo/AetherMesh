@@ -694,8 +694,7 @@ async function saveAndReconnect() {
     disable_lan: !!document.getElementById('cfgDisableLAN').checked,
     hide_relay: !!document.getElementById('cfgHideRelay').checked,
     stealth_link: !!document.getElementById('cfgStealthLink').checked,
-    guard_peers: (state.config && Array.isArray(state.config.guard_peers)) ? state.config.guard_peers : undefined,
-    edge_relay_urls: (state.config && Array.isArray(state.config.edge_relay_urls)) ? state.config.edge_relay_urls : undefined
+    guard_peers: (state.config && Array.isArray(state.config.guard_peers)) ? state.config.guard_peers : undefined
   };
   const r = await api('/api/connect', cfg);
   if (r.error) return toast('连接失败：' + r.error);

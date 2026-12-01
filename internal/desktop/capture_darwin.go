@@ -1,4 +1,4 @@
-//go:build darwin && !router && !cloudflare
+//go:build darwin && !router
 
 package desktop
 

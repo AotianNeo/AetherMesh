@@ -8,15 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/coder/websocket"
 )
 
 func TestTCPPacketEncodeDecodeAndChecksum(t *testing.T) {
@@ -421,66 +416,5 @@ func TestStealthHandshakeZeroByteActiveProbesAndTimingJitter(t *testing.T) {
 				t.Fatalf("probe %s closed too quickly (%v), expected >=15ms anti-timing jitter", tc.name, elapsed)
 			}
 		})
-	}
-}
-
-func TestDialWSSAndStealthHandshake(t *testing.T) {
-	linkKey := []byte("ws-stealth-key-0123456789abcdef!")
-	replay := NewNonceReplayCache()
-	srvAccepted := make(chan string, 1)
-
-	hsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("edge_ip") != "" {
-			t.Errorf("expected edge_ip query param to be stripped before wire request")
-		}
-		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err != nil {
-			return
-		}
-		wctx, cancel := context.WithCancel(r.Context())
-		fc := &wssFrameConn{conn: c, remoteAddr: r.RemoteAddr, ctx: wctx, cancel: cancel}
-		defer fc.Close()
-
-		remoteID, err := ExchangeRouteIDServer(wctx, fc, "cf-edge", linkKey, replay)
-		if err != nil {
-			return
-		}
-		srvAccepted <- remoteID
-		fr, err := fc.ReadFrame()
-		if err != nil {
-			return
-		}
-		_ = fc.WriteFrame(append([]byte("echo:"), fr...))
-	}))
-	defer hsrv.Close()
-
-	wssURL := "ws" + strings.TrimPrefix(hsrv.URL, "http") + "/mesh?topic=testtopic&edge_ip=127.0.0.1"
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	fc, remoteID, err := DialWSS(ctx, wssURL, DialOptions{
-		LocalRouteID: "client-ws",
-		LinkKey:      linkKey,
-	})
-	if err != nil {
-		t.Fatalf("DialWSS: %v", err)
-	}
-	defer fc.Close()
-
-	if remoteID != "cf-edge" {
-		t.Fatalf("expected cf-edge, got %q", remoteID)
-	}
-	if got := <-srvAccepted; got != "client-ws" {
-		t.Fatalf("expected client-ws, got %q", got)
-	}
-	if err := fc.WriteFrame([]byte("hello-edge")); err != nil {
-		t.Fatalf("WriteFrame: %v", err)
-	}
-	reply, err := fc.ReadFrame()
-	if err != nil {
-		t.Fatalf("ReadFrame: %v", err)
-	}
-	if string(reply) != "echo:hello-edge" {
-		t.Fatalf("unexpected echo reply: %q", reply)
 	}
 }

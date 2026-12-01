@@ -917,7 +917,6 @@ func cmdMesh(args []string) error {
 		hideRelay := fs.Bool("hide-relay", false, "stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists")
 		stealthLink := fs.Bool("stealth-link", false, "enforce zero-plaintext HMAC+SHA256 authenticated transport handshakes")
 		guardPeers := fs.String("guard-peers", os.Getenv("AETHER_GUARD_PEERS"), "comma-separated guard RouteID list for multi-hop entry locking")
-		edgeRelay := fs.String("edge-relay", os.Getenv("AETHER_EDGE_RELAY"), "comma-separated Cloudflare/WSS edge relay URLs (e.g. wss://.../mesh?edge_ip=...)")
 		_ = fs.Parse(rest)
 
 		var room, token, userKey string
@@ -961,7 +960,6 @@ func cmdMesh(args []string) error {
 			HideRelay:        *hideRelay,
 			StealthLink:      *stealthLink,
 			GuardPeers:       config.ParseSignalList(*guardPeers),
-			EdgeRelayURLs:    config.ParseSignalList(*edgeRelay),
 			RelayMaxStreams:  *relayMaxStreams,
 			RelayMaxKBps:     *relayMaxKBps,
 			RelayTotalKBps:   *relayTotalKBps,

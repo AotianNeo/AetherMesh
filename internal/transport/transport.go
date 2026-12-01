@@ -163,15 +163,28 @@ func exchangeRouteID(ctx context.Context, conn FrameConn, localRouteID string) (
 	return remoteID, nil
 }
 
-// DialAuto dials VisionTCP first (when supported and visionTCPAddr is provided),
-// automatically falling back to Real TCP on unsupported platforms or dial failure.
+func isIPv6HostAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.To4() == nil
+}
+
+// DialAuto dials VisionTCP first (when supported and visionTCPAddr is an IPv4 address),
+// automatically falling back to Real TCP on IPv6 targets, unsupported platforms, or dial failure.
 func DialAuto(ctx context.Context, tcpAddr, visionTCPAddr string, opts DialOptions) (FrameConn, string, error) {
 	mode := NormalizeMode(string(opts.Mode))
 	if opts.Timeout <= 0 {
 		opts.Timeout = defaultDialTimeout
 	}
 
-	if (mode == ModeAuto || mode == ModeVisionTCP) && visionTCPAddr != "" && VisionTCPSupported() {
+	if (mode == ModeAuto || mode == ModeVisionTCP) && visionTCPAddr != "" && !isIPv6HostAddr(visionTCPAddr) && VisionTCPSupported() {
 		ftTimeout := opts.Timeout
 		if ftTimeout > defaultVisionTCPDelay {
 			ftTimeout = defaultVisionTCPDelay

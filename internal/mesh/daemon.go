@@ -1,5 +1,3 @@
-//go:build !cloudflare
-
 package mesh
 
 import (

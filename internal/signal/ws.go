@@ -1,17 +1,11 @@
-//go:build !cloudflare
-
 package signal
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/coder/websocket"
 )
@@ -26,65 +20,25 @@ type wsChannel struct {
 	once   sync.Once
 }
 
-// prepareWSURLAndClient parses an optional edge_ip query parameter, strips it from the wire URL,
-// and configures TLS SNI + custom TCP dial target so censored networks can reach Cloudflare edge IPs
-// without poisoned DNS.
-func prepareWSURLAndClient(rawURL, topic string) (string, *http.Client, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return "", nil, fmt.Errorf("parse ws signal URL: %w", err)
-	}
-	q := u.Query()
-	edgeIP := strings.TrimSpace(q.Get("edge_ip"))
-	q.Del("edge_ip")
-	if topic != "" {
-		q.Set("topic", topic)
-	}
-	u.RawQuery = q.Encode()
-
-	var httpClient *http.Client
-	if edgeIP != "" {
-		host := u.Hostname()
-		port := u.Port()
-		if port == "" {
-			if strings.EqualFold(u.Scheme, "wss") {
-				port = "443"
-			} else {
-				port = "80"
-			}
-		}
-		dialTarget := net.JoinHostPort(edgeIP, port)
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-		tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return d.DialContext(ctx, network, dialTarget)
-		}
-		if strings.EqualFold(u.Scheme, "wss") {
-			tr.TLSClientConfig = &tls.Config{ServerName: host}
-		}
-		httpClient = &http.Client{Transport: tr}
-	}
-	return u.String(), httpClient, nil
-}
-
 func connectWS(ctx context.Context, opts Options) (Channel, error) {
 	c, err := newCodec(opts.Room, opts.Token)
 	if err != nil {
 		return nil, err
 	}
 
-	dialURL, httpClient, err := prepareWSURLAndClient(opts.URL, c.topic)
+	u, err := url.Parse(opts.URL)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse ws signal URL: %w", err)
 	}
+	q := u.Query()
+	q.Set("topic", c.topic)
+	u.RawQuery = q.Encode()
 
 	hdr := http.Header{}
 	hdr.Set("User-Agent", "ws/8.18.0")
-	dialOpts := &websocket.DialOptions{
+	conn, _, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
 		HTTPHeader: hdr,
-		HTTPClient: httpClient,
-	}
-	conn, _, err := websocket.Dial(ctx, dialURL, dialOpts)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("ws connect %s: %w", opts.URL, err)
 	}
