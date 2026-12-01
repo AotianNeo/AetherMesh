@@ -513,6 +513,35 @@
       <!-- Settings -->
       <section id="view-settings" class="view">
         <div class="card">
+          <div class="card-title" style="font-size:14px;color:var(--text);margin-bottom:6px;">仿 Session 匿名账号 ID 与 12 词助记词</div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:12px;">66 位十六进制公开账号 ID（<code>05...</code>）可直接发给好友添加端到端信任；同一组 12 词助记词在桌面端与 Android 手机端导入后自动还原相同 ID 并互通设备。</div>
+          <div class="field field-full" style="margin-bottom:10px;">
+            <label>本机公开账号 ID (Account ID)</label>
+            <div style="display:flex;gap:8px;">
+              <input id="sessionIdBox" type="text" readonly class="input input-mono" placeholder="等待上线或新建 ID..." />
+              <button class="btn" onclick="copySessionID()">复制 ID</button>
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+            <button class="btn btn-primary" onclick="createSessionID()">新建账号 ID</button>
+            <button class="btn" onclick="toggleImportMnemonic()">导入现有助记词</button>
+            <button id="revealMnemonicBtn" class="btn" onclick="revealSessionMnemonic()" style="display:none;">查看助记词备份</button>
+          </div>
+          <div id="mnemonicBackupBox" style="display:none;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px;">
+            <div style="font-size:12px;font-weight:600;color:var(--green);margin-bottom:6px;">12 词恢复助记词（请离线妥善保存，切勿泄露）</div>
+            <div id="mnemonicWordsText" style="font-family:var(--mono);font-size:13px;line-height:1.6;word-break:break-word;margin-bottom:8px;"></div>
+            <button class="btn btn-sm" onclick="copyText(document.getElementById('mnemonicWordsText').textContent)">复制助记词</button>
+          </div>
+          <div id="mnemonicImportBox" style="display:none;background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:12px;">
+            <label style="font-size:12px;font-weight:600;color:var(--text);display:block;margin-bottom:6px;">输入 12 词助记词（空格分隔）</label>
+            <textarea id="importMnemonicInput" rows="2" class="input input-mono" style="width:100%;resize:vertical;" placeholder="word1 word2 word3 ... word12"></textarea>
+            <div style="margin-top:8px;display:flex;gap:8px;">
+              <button class="btn btn-primary btn-sm" onclick="submitImportMnemonic()">验证并导入恢复</button>
+              <button class="btn btn-sm" onclick="toggleImportMnemonic()">取消</button>
+            </div>
+          </div>
+        </div>
+        <div class="card">
           <div class="card-title" style="font-size:14px;color:var(--text);margin-bottom:14px;">Agent身份与去中心化网络配置</div>
           <div class="form-grid">
             <div class="field field-full">
@@ -616,6 +645,51 @@ function switchTab(name, btn) {
 function switchTabByName(name) {
   const btn = document.querySelector('.nav-btn[data-tab="' + name + '"]');
   switchTab(name, btn);
+}
+
+function copySessionID() {
+  const v = (document.getElementById('sessionIdBox') || {}).value || '';
+  if (!v) return toast('当前暂无账号 ID');
+  copyText(v);
+}
+
+function toggleImportMnemonic() {
+  const el = document.getElementById('mnemonicImportBox');
+  if (!el) return;
+  el.style.display = el.style.display === 'none' ? 'block' : 'none';
+}
+
+async function createSessionID() {
+  if (!confirm('新建账号 ID 将生成全新 12 词助记词并切换当前网络身份，确认继续？')) return;
+  const name = (document.getElementById('cfgName') || {}).value || '';
+  const r = await api('/api/session/create', { display_name: name.trim() });
+  if (r.error) return toast('新建 ID 失败：' + r.error);
+  document.getElementById('sessionIdBox').value = r.account_id || '';
+  document.getElementById('mnemonicWordsText').textContent = r.mnemonic || '';
+  document.getElementById('mnemonicBackupBox').style.display = 'block';
+  settingsLoaded = false;
+  toast('已生成新账号 ID，请务必备份 12 词助记词');
+  refresh();
+}
+
+async function submitImportMnemonic() {
+  const phrase = (document.getElementById('importMnemonicInput') || {}).value || '';
+  const name = (document.getElementById('cfgName') || {}).value || '';
+  const r = await api('/api/session/import', { mnemonic: phrase.trim(), display_name: name.trim() });
+  if (r.error) return toast('助记词校验失败：' + r.error);
+  document.getElementById('sessionIdBox').value = r.account_id || '';
+  document.getElementById('mnemonicImportBox').style.display = 'none';
+  document.getElementById('importMnemonicInput').value = '';
+  settingsLoaded = false;
+  toast('助记词导入成功，已恢复账号 ID');
+  refresh();
+}
+
+async function revealSessionMnemonic() {
+  const r = await api('/api/session/mnemonic');
+  if (r.error) return toast(r.error);
+  document.getElementById('mnemonicWordsText').textContent = r.mnemonic || '';
+  document.getElementById('mnemonicBackupBox').style.display = 'block';
 }
 
 function toggleKeyVis() {
@@ -1459,6 +1533,14 @@ function render() {
     cb.scrollTop = cb.scrollHeight;
   }
 
+  const sidEl = document.getElementById('sessionIdBox');
+  if (sidEl && state.session_id) {
+    sidEl.value = state.session_id;
+  }
+  const revBtn = document.getElementById('revealMnemonicBtn');
+  if (revBtn) {
+    revBtn.style.display = state.has_session_mnemonic ? 'inline-flex' : 'none';
+  }
   if (!settingsLoaded && state.config) {
     settingsLoaded = true;
     const cfgKeyEl = document.getElementById('cfgKey');

@@ -147,7 +147,9 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		id  *DeviceIdentity
 		err error
 	)
-	if testing.Testing() {
+	if cfg.Identity != nil && len(cfg.Identity.Priv) == ed25519.PrivateKeySize {
+		id = cfg.Identity
+	} else if testing.Testing() {
 		id, err = GenerateDeviceIdentity()
 	} else {
 		id, err = LoadOrCreateDeviceIdentity("")
@@ -304,6 +306,14 @@ func (n *Node) IdentityPublicKey() string {
 		return ""
 	}
 	return n.identity.PublicKeyString()
+}
+
+// SessionAccountID returns this node's 66-hex Session-style "05..." Account ID.
+func (n *Node) SessionAccountID() string {
+	if n.identity == nil {
+		return ""
+	}
+	return n.identity.SessionAccountID()
 }
 
 // AddTrustedKey registers an additional trust entry (aepk-<base64url>:<scope> or legacy key) before Start.
@@ -1587,6 +1597,9 @@ func (n *Node) Peers() []PeerInfo {
 			info.Hops = len(displayRoute) - 1
 		}
 		if rec != nil {
+			if len(rec.identityPub) == ed25519.PublicKeySize {
+				info.AccountID = EncodeSessionAccountID(rec.identityPub)
+			}
 			info.OS = rec.os
 			info.Arch = rec.arch
 			info.IsAdmin = rec.isAdmin
