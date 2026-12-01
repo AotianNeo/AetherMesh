@@ -4,17 +4,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 	"aethermesh/internal/config"
 	wcrypto "aethermesh/internal/crypto"
 )
@@ -138,108 +132,68 @@ func TestDHTBootstrapSignaling(t *testing.T) {
 	}
 }
 
-func TestWebTorrentSignaling(t *testing.T) {
-	var mu sync.Mutex
-	var conns []*websocket.Conn
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ua := r.Header.Get("User-Agent")
-		if strings.Contains(ua, "Chrome/") || strings.Contains(ua, "Go-http-client") {
-			t.Errorf("unexpected WebTorrent User-Agent: %q", ua)
-		}
-		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err != nil {
-			return
-		}
-		c.SetReadLimit(1 << 20)
-		defer c.CloseNow()
-		mu.Lock()
-		conns = append(conns, c)
-		mu.Unlock()
-		for {
-			_, data, err := c.Read(r.Context())
-			if err != nil {
-				return
-			}
-			var ann wtAnnounce
-			if json.Unmarshal(data, &ann) == nil && len(ann.Offers) > 0 {
-				if len(ann.Offers) > 3 {
-					t.Errorf("expected at most 3 offers, got %d", len(ann.Offers))
-				}
-				seenIDs := make(map[string]bool)
-				seenSDPs := make(map[string]bool)
-				for _, off := range ann.Offers {
-					if seenIDs[off.OfferID] {
-						t.Errorf("duplicate offer_id %q", off.OfferID)
-					}
-					seenIDs[off.OfferID] = true
-					if seenSDPs[off.Offer.SDP] {
-						t.Errorf("duplicate SDP in offers")
-					}
-					seenSDPs[off.Offer.SDP] = true
-					if !strings.HasPrefix(off.Offer.SDP, "v=0\r\no=- ") || !strings.Contains(off.Offer.SDP, "a=fmtp:98 ") {
-						t.Errorf("offer.sdp is not valid WebRTC SDP: %q", off.Offer.SDP)
-					}
-					if strings.Contains(off.Offer.SDP, `{"sender_id":`) {
-						t.Errorf("offer.sdp leaked raw WirePacket JSON")
-					}
-				}
-				mu.Lock()
-				peers := append([]*websocket.Conn(nil), conns...)
-				mu.Unlock()
-				for _, peer := range peers {
-					if peer != c {
-						_ = wsjson.Write(r.Context(), peer, map[string]any{
-							"action":    "announce",
-							"info_hash": ann.InfoHash,
-							"peer_id":   ann.PeerID,
-							"offer_id":  ann.Offers[0].OfferID,
-							"offer":     ann.Offers[0].Offer,
-						})
-					}
-				}
-			}
-		}
-	}))
-	defer srv.Close()
+func TestMemBusEncryptedSignalingAndIsolation(t *testing.T) {
+	busURL, closeBus := NewMemoryBus()
+	defer closeBus()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	wtURL := "wt://" + strings.TrimPrefix(srv.URL, "http://")
-	ch1, err := Connect(ctx, Options{URL: wtURL, Room: "room-wt", Token: "secret-tok-wt"})
+	ch1, err := Connect(ctx, Options{URL: busURL, Room: "room-mem", Token: "tok-secret-1"})
 	if err != nil {
-		t.Fatalf("connect wt ch1: %v", err)
+		t.Fatalf("connect mem ch1: %v", err)
 	}
 	defer ch1.Close()
 
-	ch2, err := Connect(ctx, Options{URL: wtURL, Room: "room-wt", Token: "secret-tok-wt"})
+	ch2, err := Connect(ctx, Options{URL: busURL, Room: "room-mem", Token: "tok-secret-1"})
 	if err != nil {
-		t.Fatalf("connect wt ch2: %v", err)
+		t.Fatalf("connect mem ch2: %v", err)
 	}
 	defer ch2.Close()
 
-	// Verify UTC day infoHash rotation.
-	wt1 := ch1.(*wtChannel)
-	wt1.ihMu.Lock()
-	wt1.infoHashDate = "1999-12-31"
-	oldIH := wt1.infoHash
-	wt1.ihMu.Unlock()
-	newIH, rotated := wt1.currentInfoHash()
-	if !rotated || newIH == "" || newIH != oldIH && len(newIH) == 0 {
-		t.Fatalf("expected infoHash rotation across UTC day boundary")
+	// Unrelated room/token subscriber on the same bus must never receive ch1's messages.
+	chOther, err := Connect(ctx, Options{URL: busURL, Room: "room-mem", Token: "tok-wrong"})
+	if err != nil {
+		t.Fatalf("connect mem chOther: %v", err)
 	}
+	defer chOther.Close()
 
-	if err := ch1.Send(ctx, Message{SessionID: "wt-1", Role: "mesh", FromNode: "wt-a", Type: "announce"}); err != nil {
-		t.Fatalf("wt send: %v", err)
+	if err := ch1.Send(ctx, Message{SessionID: "mem-1", Role: "mesh", FromNode: "mem-a", Type: "announce"}); err != nil {
+		t.Fatalf("mem send: %v", err)
 	}
 
 	select {
 	case msg := <-ch2.Receive():
-		if msg.FromNode != "wt-a" || msg.SessionID != "wt-1" {
-			t.Fatalf("unexpected wt msg: %+v", msg)
+		if msg.FromNode != "mem-a" || msg.SessionID != "mem-1" {
+			t.Fatalf("unexpected mem msg: %+v", msg)
 		}
-	case <-time.After(4 * time.Second):
-		t.Fatalf("timeout waiting for WebTorrent signaling message")
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for mem signaling message")
+	}
+
+	select {
+	case leaked := <-chOther.Receive():
+		t.Fatalf("wrong room/token unexpectedly received message: %+v", leaked)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Verify ConnectMulti skips unreachable memory bus and brings live bus online.
+	multi, err := ConnectMulti(ctx, MultiOptions{
+		URLs:  []string{"mem://nonexistent-bus", busURL},
+		Room:  "room-multi",
+		Token: "tok-multi",
+	})
+	if err != nil {
+		t.Fatalf("ConnectMulti failover on mem:// failed: %v", err)
+	}
+	_ = multi.Close()
+
+	// Verify legacy ws:// / wt:// schemes are rejected.
+	if _, err := Connect(ctx, Options{URL: "ws://127.0.0.1:9527/signal", Room: "r", Token: "t"}); err == nil {
+		t.Fatal("expected ws:// scheme to be unsupported")
+	}
+	if _, err := Connect(ctx, Options{URL: "wt://tracker.openwebtorrent.com", Room: "r", Token: "t"}); err == nil {
+		t.Fatal("expected wt:// scheme to be unsupported")
 	}
 }
 
@@ -307,36 +261,12 @@ func TestDHTPutPacketStealthAndToken(t *testing.T) {
 	_ = enc
 }
 
-func TestWSUserAgentNoGoHTTPClient(t *testing.T) {
-	gotUA := make(chan string, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUA <- r.Header.Get("User-Agent")
-		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-		if err == nil {
-			_ = c.Close(websocket.StatusNormalClosure, "")
-		}
-	}))
-	defer srv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	wsURL := "ws://" + strings.TrimPrefix(srv.URL, "http://")
-	ch, err := Connect(ctx, Options{URL: wsURL, Room: "r1", Token: "t1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ch.Close()
-
-	ua := <-gotUA
-	if ua == "" || strings.Contains(ua, "Go-http-client") {
-		t.Fatalf("unexpected ws User-Agent: %q", ua)
-	}
-}
-
 func TestFilterNoBT(t *testing.T) {
-	in := []string{"ws://127.0.0.1:9527/signal", "dht://mainline", "wt://tracker.openwebtorrent.com", "wss://example.com/sig"}
+	busURL, closeBus := NewMemoryBus()
+	defer closeBus()
+	in := []string{"lan://multicast", "dht://mainline", busURL}
 	out := config.FilterSignalURLs(in, true)
-	if len(out) != 2 || out[0] != "ws://127.0.0.1:9527/signal" || out[1] != "wss://example.com/sig" {
+	if len(out) != 2 || out[0] != "lan://multicast" || out[1] != busURL {
 		t.Fatalf("unexpected FilterSignalURLs output: %v", out)
 	}
 }

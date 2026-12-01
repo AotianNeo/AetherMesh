@@ -2,8 +2,6 @@ package mesh
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -17,11 +15,9 @@ import (
 
 func startMeshTestSignalServer(t *testing.T) string {
 	t.Helper()
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	busURL, closeBus := signal.NewMemoryBus()
+	t.Cleanup(closeBus)
+	return busURL
 }
 
 func TestHiddenRelayZeroIPLeakAndInvisibleInPeers(t *testing.T) {

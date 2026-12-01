@@ -8,22 +8,20 @@ import (
 	"net"
 
 	"github.com/pion/turn/v5"
-	wsignal "aethermesh/internal/signal"
 )
 
-// Config configures the all-in-one AetherMesh private relay (WebSocket signaling + UDP/TCP TURN).
+// Config configures the standalone AetherMesh UDP/TCP TURN relay.
 type Config struct {
-	PublicIP     string
-	TurnPort     int
-	SignalListen string
-	Username     string
-	Password     string
-	Realm        string
-	MinPort      uint16
-	MaxPort      uint16
+	PublicIP string
+	TurnPort int
+	Username string
+	Password string
+	Realm    string
+	MinPort  uint16
+	MaxPort  uint16
 }
 
-// Run starts both the pion/turn v5 UDP+TCP TURN server and the encrypted WebSocket signaling relay.
+// Run starts the pion/turn v5 UDP+TCP TURN server.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.PublicIP == "" {
 		return errors.New("--public-ip is required for TURN relay")
@@ -98,10 +96,6 @@ func Run(ctx context.Context, cfg Config) error {
 
 	log.Printf("[relay] TURN UDP+TCP listening on 0.0.0.0:%d (public_ip=%s, relay_ports=%d-%d, realm=%s)",
 		cfg.TurnPort, cfg.PublicIP, cfg.MinPort, cfg.MaxPort, cfg.Realm)
-
-	if cfg.SignalListen != "" {
-		return wsignal.RunServer(ctx, cfg.SignalListen)
-	}
 
 	<-ctx.Done()
 	return nil

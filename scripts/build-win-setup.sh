@@ -47,8 +47,6 @@ if embed:
         "signal_urls": [
             "lan://multicast",
             "dht://mainline",
-            "wt://tracker.openwebtorrent.com",
-            "wt://tracker.webtorrent.dev",
         ],
         "turn_server": os.environ.get("AETHERMESH_TURN", ""),
         "turn_user": os.environ.get("AETHERMESH_TURN_USER", ""),
@@ -61,8 +59,6 @@ else:
         "signal_urls": [
             "lan://multicast",
             "dht://mainline",
-            "wt://tracker.openwebtorrent.com",
-            "wt://tracker.webtorrent.dev",
         ],
         "agent_listen": "127.0.0.1:10808",
     }

@@ -6,8 +6,6 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -22,11 +20,8 @@ func TestMeshMultiRelayStripingAndAggregation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	sharedRoom := config.DefaultGlobalMeshRoom
 	sharedTok := config.DefaultGlobalMeshToken
@@ -208,11 +203,8 @@ func TestMeshRelayMaxStreamsQuota(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	mux := http.NewServeMux()
-	mux.Handle("/signal", signal.NewServer())
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	sigURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/signal"
+	sigURL, closeBus := signal.NewMemoryBus()
+	defer closeBus()
 
 	// Relay with max 1 concurrent foreign stream: verify own-UserKey exemption & foreign quota.
 	relay := mesh.NewNode(mesh.Config{

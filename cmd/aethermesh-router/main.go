@@ -77,7 +77,7 @@ func cmdMesh(args []string) error {
 	code := fs.String("code", "", "optional dedicated Mesh room code")
 	signalRaw := fs.String("signal", os.Getenv("AETHERMESH_SIGNALS"), "comma-separated signaling URLs")
 	relayOnly := fs.Bool("relay-only", false, "only relay traffic, disable local command execution")
-	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT/WebTorrent signaling")
+	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT signaling")
 	relayMaxStreams := fs.Int("relay-max-streams", 0, "max concurrent foreign relayed flows")
 	relayMaxKBps := fs.Int("relay-max-kbps", 0, "max KB/s per foreign relayed flow")
 	relayTotalKBps := fs.Int("relay-total-kbps", 0, "max total KB/s across foreign relayed flows")
