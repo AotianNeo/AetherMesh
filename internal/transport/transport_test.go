@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -648,5 +649,52 @@ func TestVisionTCPLoopbackIPv4(t *testing.T) {
 	}
 	if !bytes.Equal(got, msg) {
 		t.Fatalf("got %q, want %q", got, msg)
+	}
+}
+
+type failingSendRawIO struct {
+	closeOnce sync.Once
+	mu        sync.Mutex
+	sessions  []*VisionTCPSession
+	sendErr   error
+}
+
+func (f *failingSendRawIO) LocalIP() net.IP     { return net.IPv6loopback }
+func (f *failingSendRawIO) LocalPort() uint16 { return 40010 }
+func (f *failingSendRawIO) SendPacket(net.IP, uint16, []byte) error {
+	return f.sendErr
+}
+func (f *failingSendRawIO) Close() error {
+	var list []*VisionTCPSession
+	f.closeOnce.Do(func() {
+		f.mu.Lock()
+		list = f.sessions
+		f.sessions = nil
+		f.mu.Unlock()
+	})
+	for _, s := range list {
+		_ = s.Close()
+	}
+	return nil
+}
+
+func TestVisionTCPRawIOCloseOrderNoDeadlock(t *testing.T) {
+	ioObj := &failingSendRawIO{sendErr: syscall.EHOSTUNREACH}
+	sess := NewVisionTCPSession(ioObj, net.ParseIP("2408:8340::1"), 41894, true)
+	ioObj.mu.Lock()
+	ioObj.sessions = append(ioObj.sessions, sess)
+	ioObj.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.DialHandshake(context.Background())
+		_ = ioObj.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("DialHandshake + raw.Close deadlocked under sync.Once")
 	}
 }

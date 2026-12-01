@@ -283,6 +283,7 @@ func (s *VisionTCPSession) sendTCP(flags uint8, opts, payload []byte) error {
 func (s *VisionTCPSession) DialHandshake(ctx context.Context) error {
 	for attempt := 0; attempt < 6; attempt++ {
 		if err := s.sendTCP(FlagSYN, synTCPOptions(), nil); err != nil {
+			_ = s.Close()
 			return err
 		}
 		select {

@@ -199,6 +199,9 @@ func DialAuto(ctx context.Context, tcpAddr, visionTCPAddr string, opts DialOptio
 		if err == nil {
 			return conn, remoteID, nil
 		}
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
 		if mode == ModeVisionTCP && !errors.Is(err, ErrVisionTCPNotSupported) && tcpAddr == "" {
 			return nil, "", err
 		}
