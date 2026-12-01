@@ -229,9 +229,18 @@ func (s *appState) connectMesh(cfg guiConfig) error {
 	}
 
 	trusted := parseTrustRaw(cfg.TrustRaw)
+	var deterministicID *mesh.DeviceIdentity
+	if acc, err := mesh.LoadSessionAccount(""); err == nil {
+		if acc.MeshUserKey == key {
+			deterministicID = acc.Identity
+		} else {
+			acc.Wipe()
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	node := mesh.NewNode(mesh.Config{
 		NodeID:           strings.TrimSpace(cfg.NodeName),
+		Identity:         deterministicID,
 		UserKey:          key,
 		TrustedKeys:      trusted,
 		PrivateOnly:      true,
@@ -745,10 +754,118 @@ func (s *appState) routes() http.Handler {
 		}
 		s.mu.Unlock()
 		if node != nil {
+			resp["session_id"] = node.SessionAccountID()
 			resp["peers"] = node.Peers()
 			resp["chats"] = node.ChatHistory()
+		} else if acc, err := mesh.LoadSessionAccount(""); err == nil {
+			resp["session_id"] = acc.AccountID
+			acc.Wipe()
+		}
+		if acc, err := mesh.LoadSessionAccount(""); err == nil {
+			resp["has_session_mnemonic"] = true
+			acc.Wipe()
+		} else {
+			resp["has_session_mnemonic"] = false
 		}
 		writeJSON(w, 200, resp)
+	})
+
+	mux.HandleFunc("/api/session/create", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			DisplayName string `json:"display_name"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s.mu.Lock()
+		cfg := s.cfg
+		s.mu.Unlock()
+		name := strings.TrimSpace(req.DisplayName)
+		if name == "" {
+			name = strings.TrimSpace(cfg.NodeName)
+		}
+		acc, err := mesh.GenerateSessionAccount(name)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		defer acc.Wipe()
+		if err := mesh.SaveSessionAccount("", acc); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg.UserKey = acc.MeshUserKey
+		if name != "" {
+			cfg.NodeName = name
+		}
+		if err := s.connectMesh(cfg); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":         true,
+			"account_id": acc.AccountID,
+			"mnemonic":   acc.Mnemonic,
+		})
+	})
+
+	mux.HandleFunc("/api/session/import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Mnemonic    string `json:"mnemonic"`
+			DisplayName string `json:"display_name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		s.mu.Lock()
+		cfg := s.cfg
+		s.mu.Unlock()
+		name := strings.TrimSpace(req.DisplayName)
+		if name == "" {
+			name = strings.TrimSpace(cfg.NodeName)
+		}
+		acc, err := mesh.SessionAccountFromMnemonic(req.Mnemonic, name)
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		defer acc.Wipe()
+		if err := mesh.SaveSessionAccount("", acc); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		cfg.UserKey = acc.MeshUserKey
+		if name != "" {
+			cfg.NodeName = name
+		}
+		if err := s.connectMesh(cfg); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"ok":         true,
+			"account_id": acc.AccountID,
+		})
+	})
+
+	mux.HandleFunc("/api/session/mnemonic", func(w http.ResponseWriter, r *http.Request) {
+		acc, err := mesh.LoadSessionAccount("")
+		if err != nil {
+			writeJSON(w, 404, map[string]any{"error": "尚未生成或导入助记词账号"})
+			return
+		}
+		defer acc.Wipe()
+		writeJSON(w, 200, map[string]any{
+			"account_id": acc.AccountID,
+			"mnemonic":   acc.Mnemonic,
+		})
 	})
 
 	mux.HandleFunc("/api/connect", func(w http.ResponseWriter, r *http.Request) {

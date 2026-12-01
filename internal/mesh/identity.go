@@ -176,6 +176,14 @@ func (id *DeviceIdentity) PublicKeyString() string {
 	return EncodeIdentityPublicKey(id.Pub)
 }
 
+// SessionAccountID returns the 66-hex Session-style "05..." Account ID for this device.
+func (id *DeviceIdentity) SessionAccountID() string {
+	if id == nil {
+		return ""
+	}
+	return EncodeSessionAccountID(id.Pub)
+}
+
 // RouteID returns the deterministic overlay RouteID derived from this device's Ed25519 public key.
 func (id *DeviceIdentity) RouteID() string {
 	if id == nil {
@@ -201,11 +209,15 @@ func EncodeIdentityPublicKey(pub ed25519.PublicKey) string {
 	return IdentityPublicKeyPrefix + base64.RawURLEncoding.EncodeToString(pub)
 }
 
-// ParseIdentityPublicKey parses an aepk-<base64url> string into a 32-byte Ed25519 public key.
+// ParseIdentityPublicKey parses either a 66-hex Session-style "05..." Account ID
+// or an aepk-<base64url> string into a 32-byte Ed25519 public key.
 func ParseIdentityPublicKey(raw string) (ed25519.PublicKey, error) {
 	s := strings.TrimSpace(raw)
+	if IsSessionAccountID(s) {
+		return ParseSessionAccountID(s)
+	}
 	if !strings.HasPrefix(s, IdentityPublicKeyPrefix) {
-		return nil, fmt.Errorf("identity public key must start with %q", IdentityPublicKeyPrefix)
+		return nil, fmt.Errorf("identity public key must start with %q or %q", SessionAccountIDPrefix, IdentityPublicKeyPrefix)
 	}
 	b64 := strings.TrimRight(strings.TrimPrefix(s, IdentityPublicKeyPrefix), "=")
 	if b64 == "" {
@@ -221,9 +233,11 @@ func ParseIdentityPublicKey(raw string) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(b), nil
 }
 
-// IsIdentityTrustKey reports whether raw uses the aepk-<base64url> public key format.
+// IsIdentityTrustKey reports whether raw uses either the Session-style "05..." Account ID
+// or the aepk-<base64url> public key format.
 func IsIdentityTrustKey(raw string) bool {
-	return strings.HasPrefix(strings.TrimSpace(raw), IdentityPublicKeyPrefix)
+	s := strings.TrimSpace(raw)
+	return strings.HasPrefix(s, IdentityPublicKeyPrefix) || IsSessionAccountID(s)
 }
 
 // NormalizeTrustScopeStrict validates and normalizes a trust scope ("chat", "tcp", "all", "control").
@@ -236,11 +250,12 @@ func NormalizeTrustScopeStrict(s string) (string, bool) {
 	}
 }
 
-// ParseTrustEntry parses an aepk-<base64url>:<scope> (or aepk-<base64url>, defaulting to "chat") trust entry.
+// ParseTrustEntry parses either a 05<64hex>[:scope] Session Account ID
+// or an aepk-<base64url>[:scope] trust entry (defaulting scope to "chat").
 func ParseTrustEntry(raw string) (TrustEntry, error) {
 	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, IdentityPublicKeyPrefix) {
-		return TrustEntry{}, fmt.Errorf("trust entry must start with %q", IdentityPublicKeyPrefix)
+	if !IsIdentityTrustKey(s) {
+		return TrustEntry{}, fmt.Errorf("trust entry must be a 66-hex %q account id or start with %q", SessionAccountIDPrefix, IdentityPublicKeyPrefix)
 	}
 	keyPart := s
 	scope := "chat"

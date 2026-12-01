@@ -41,8 +41,9 @@ type TopologyUpdate struct {
 
 // PeerInfo summarizes a known peer in the Mesh network and how it is currently reachable.
 type PeerInfo struct {
-	NodeID    string    `json:"node_id"`
-	VirtualIP string    `json:"virtual_ip,omitempty"`
+	NodeID     string    `json:"node_id"`
+	AccountID  string    `json:"account_id,omitempty"`
+	VirtualIP  string    `json:"virtual_ip,omitempty"`
 	OS        string    `json:"os,omitempty"`
 	Arch      string    `json:"arch,omitempty"`
 	IsAdmin   bool      `json:"is_admin"`
@@ -64,6 +65,7 @@ type PeerInfo struct {
 // Config configures a Mesh node.
 type Config struct {
 	NodeID      string
+	Identity    *DeviceIdentity   // Optional deterministic Ed25519 identity (e.g. derived from SessionAccount mnemonic)
 	UserKey     string            // Optional E2E user isolation key: enables I2P-style blind relay + zero-knowledge discovery
 	TrustedKeys map[string]string // Optional friend UserKey -> scope ("chat", "tcp", "all")
 	PrivateOnly bool              // When true with UserKey, isolate signaling room/token and reject foreign announce/dial
