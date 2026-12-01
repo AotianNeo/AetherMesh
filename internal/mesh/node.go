@@ -2054,24 +2054,58 @@ func (n *Node) Call(ctx context.Context, dstNodeID, method string, params any, o
 	if err != nil {
 		return nil, err
 	}
+	origKID := pkt.KeyID
 
 	if err := n.forwardPacket(ctx, pkt); err != nil {
 		return nil, err
 	}
 
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case respPkt := <-respCh:
-		if respPkt.Envelope.Error != "" {
-			return respPkt.Via, errors.New(respPkt.Envelope.Error)
-		}
-		if out != nil && len(respPkt.Envelope.Result) > 0 {
-			if err := json.Unmarshal(respPkt.Envelope.Result, out); err != nil {
-				return respPkt.Via, fmt.Errorf("unmarshal mesh rpc result: %w", err)
+	var retryTick *time.Ticker
+	var retryCh <-chan time.Time
+	if origKID != "" && n.pfs != nil {
+		retryTick = time.NewTicker(300 * time.Millisecond)
+		retryCh = retryTick.C
+		defer retryTick.Stop()
+	}
+	retried := false
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-retryCh:
+			if retried {
+				continue
 			}
+			curKID := n.pfs.currentKeyID(dstRouteID)
+			if curKID != "" && curKID != origKID {
+				retried = true
+				retryTick.Stop()
+				retryCh = nil
+				retryPkt, rerr := n.buildOutboundPacket(dstRouteID, protocol.Envelope{
+					ID:     reqID,
+					Type:   "req",
+					Method: method,
+					Params: rawParams,
+				})
+				if rerr != nil {
+					return nil, rerr
+				}
+				if ferr := n.forwardPacket(ctx, retryPkt); ferr != nil {
+					return nil, ferr
+				}
+			}
+		case respPkt := <-respCh:
+			if respPkt.Envelope.Error != "" {
+				return respPkt.Via, errors.New(respPkt.Envelope.Error)
+			}
+			if out != nil && len(respPkt.Envelope.Result) > 0 {
+				if err := json.Unmarshal(respPkt.Envelope.Result, out); err != nil {
+					return respPkt.Via, fmt.Errorf("unmarshal mesh rpc result: %w", err)
+				}
+			}
+			return respPkt.Via, nil
 		}
-		return respPkt.Via, nil
 	}
 }
 
@@ -2559,6 +2593,9 @@ func (n *Node) deliverLocal(pkt Packet) {
 			plain, err = n.pfs.open(pkt.Src, pkt.KeyID, aad, pkt.EncPayload)
 			if err != nil {
 				log.Printf("[mesh:%s] drop pfs packet from %s kid=%s: %v", n.cfg.NodeID, pkt.Src, pkt.KeyID, err)
+				if errors.Is(err, errUnknownPFSKey) {
+					go n.initiateRekey(pkt.Src, false)
+				}
 				return
 			}
 		} else {

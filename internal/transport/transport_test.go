@@ -698,3 +698,87 @@ func TestVisionTCPRawIOCloseOrderNoDeadlock(t *testing.T) {
 		t.Fatalf("DialHandshake + raw.Close deadlocked under sync.Once")
 	}
 }
+
+type noopPacketIO struct {
+	ip   net.IP
+	port uint16
+	mu   sync.Mutex
+	pkts [][]byte
+}
+
+func (n *noopPacketIO) LocalIP() net.IP     { return n.ip }
+func (n *noopPacketIO) LocalPort() uint16 { return n.port }
+func (n *noopPacketIO) Close() error      { return nil }
+func (n *noopPacketIO) SendPacket(_ net.IP, _ uint16, seg []byte) error {
+	cp := make([]byte, len(seg))
+	copy(cp, seg)
+	n.mu.Lock()
+	n.pkts = append(n.pkts, cp)
+	n.mu.Unlock()
+	return nil
+}
+
+func TestVisionTCPCoalescedAndSplitSegments(t *testing.T) {
+	cliIO := &noopPacketIO{ip: net.IPv4(127, 0, 0, 1).To4(), port: 41001}
+	srvIO := &noopPacketIO{ip: net.IPv4(127, 0, 0, 1).To4(), port: 41002}
+
+	cli := NewVisionTCPSession(cliIO, srvIO.ip, srvIO.port, true)
+	srv := NewVisionTCPSession(srvIO, cliIO.ip, cliIO.port, false)
+	defer cli.Close()
+	defer srv.Close()
+
+	// Complete in-memory 3-way handshake state so HandlePacket processes ARQ payloads.
+	cli.mu.Lock()
+	cli.established = true
+	cli.mu.Unlock()
+	srv.mu.Lock()
+	srv.established = true
+	srv.mu.Unlock()
+
+	msg1 := []byte("first-frame-coalesced")
+	msg2 := []byte("second-frame-split-across-tcp-segments-with-more-bytes")
+	msg3 := []byte("third-frame-tail")
+
+	if err := cli.WriteFrame(msg1); err != nil {
+		t.Fatalf("WriteFrame msg1: %v", err)
+	}
+	if err := cli.WriteFrame(msg2); err != nil {
+		t.Fatalf("WriteFrame msg2: %v", err)
+	}
+	if err := cli.WriteFrame(msg3); err != nil {
+		t.Fatalf("WriteFrame msg3: %v", err)
+	}
+
+	var combined bytes.Buffer
+	cliIO.mu.Lock()
+	for _, rawSeg := range cliIO.pkts {
+		p, err := ParseTCPPacket(rawSeg)
+		if err != nil {
+			t.Fatalf("ParseTCPPacket: %v", err)
+		}
+		combined.Write(p.Payload)
+	}
+	cliIO.mu.Unlock()
+
+	allBytes := combined.Bytes()
+	if len(allBytes) < 30 {
+		t.Fatalf("unexpected short combined ARQ payload: %d", len(allBytes))
+	}
+	// Feed an aligned chunk coalescing frame 1 + partial frame 2, then the rest containing rest of frame 2 + frame 3.
+	splitAt := len(msg1) + 4 + arqHeaderLen + 11
+	if splitAt >= len(allBytes) {
+		splitAt = len(allBytes) / 2
+	}
+	srv.HandlePacket(TCPPacket{SrcPort: cliIO.port, DstPort: srvIO.port, Flags: FlagPSH | FlagACK, Payload: allBytes[:splitAt]})
+	srv.HandlePacket(TCPPacket{SrcPort: cliIO.port, DstPort: srvIO.port, Flags: FlagPSH | FlagACK, Payload: allBytes[splitAt:]})
+
+	for idx, want := range [][]byte{msg1, msg2, msg3} {
+		got, err := srv.ReadFrame()
+		if err != nil {
+			t.Fatalf("ReadFrame %d: %v", idx+1, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("frame %d mismatch: got %q, want %q", idx+1, got, want)
+		}
+	}
+}
