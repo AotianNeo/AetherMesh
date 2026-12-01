@@ -18,7 +18,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -150,7 +149,7 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		id  *DeviceIdentity
 		err error
 	)
-	if testing.Testing() {
+	if testing.Testing() || runtime.GOOS == "js" {
 		id, err = GenerateDeviceIdentity()
 	} else {
 		id, err = LoadOrCreateDeviceIdentity("")
@@ -432,6 +431,7 @@ func (n *Node) Start(ctx context.Context) error {
 	go n.signalLoop()
 	go n.announceLoop()
 	go n.relayLoop()
+	n.startEdgeRelayLoops()
 	n.broadcastAnnounce()
 	return nil
 }
@@ -1180,6 +1180,23 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 	log.Printf("[mesh:%s] inbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), remoteID, fc.RemoteAddr())
 }
 
+// AttachFrameConn attaches an externally authenticated FrameConn (such as a Cloudflare Edge
+// WebSocket stream) directly into the live Mesh router and neighbor table.
+func (n *Node) AttachFrameConn(remoteID string, fc transport.FrameConn) error {
+	if !isValidNodeID(remoteID) || remoteID == n.cfg.NodeID || !n.canDirectPeer(remoteID) {
+		_ = fc.Close()
+		return fmt.Errorf("peer %q rejected by policy", remoteID)
+	}
+	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
+	n.registerNeighbor(remoteID, tunnel)
+	return nil
+}
+
+// DeriveStealthLinkKey returns the 32-byte transport handshake key derived from the node's E2E key.
+func (n *Node) DeriveStealthLinkKey() []byte {
+	return n.deriveStealthLinkKey()
+}
+
 func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2p.Tunnel, error) {
 	n.mu.RLock()
 	rec := n.peers[targetNodeID]
@@ -1495,22 +1512,6 @@ func isPublicRoutableIP(ip net.IP) bool {
 		}
 	}
 	return true
-}
-
-func publicOnlyDialControl(_, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("invalid dialed address %q: %w", address, err)
-	}
-	host = strings.Trim(host, "[]")
-	if idx := strings.IndexByte(host, '%'); idx >= 0 {
-		host = host[:idx]
-	}
-	ip := net.ParseIP(host)
-	if !isPublicRoutableIP(ip) {
-		return fmt.Errorf("tcp friend cannot dial private/loopback/metadata IP %s", host)
-	}
-	return nil
 }
 
 func isPrivateLANCandidate(cand string) bool {
@@ -2244,20 +2245,13 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	d := &net.Dialer{
-		Timeout:  timeout,
-		Resolver: m.resolver,
-	}
-	if publicOnly {
-		d.Control = publicOnlyDialControl
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	conn, err := d.DialContext(dialCtx, "tcp", req.Address)
+	conn, err := dialMeshTCP(dialCtx, timeout, m.resolver, req.Address, publicOnly)
 	if err != nil {
 		if publicOnly {
 			return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: remote dial %s: %w", req.Address, err)

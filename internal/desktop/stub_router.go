@@ -1,4 +1,4 @@
-//go:build router
+//go:build router || cloudflare
 
 package desktop
 

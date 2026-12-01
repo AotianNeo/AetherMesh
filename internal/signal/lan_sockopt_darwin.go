@@ -1,4 +1,4 @@
-//go:build darwin || freebsd || openbsd || netbsd
+//go:build (darwin || freebsd || openbsd || netbsd) && !cloudflare
 
 package signal
 

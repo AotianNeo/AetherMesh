@@ -6,4 +6,6 @@ dist/
 .DS_Store
 config.json
 cmd/aethermesh-setup/payload/
+workers/aethermesh-edge/src/aethermesh.wasm
+workers/aethermesh-edge/.wrangler/
 TODO.md
