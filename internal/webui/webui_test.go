@@ -20,6 +20,7 @@ func TestEmbeddedAssetsCompleteAndLoadOrder(t *testing.T) {
 		"api.js",
 		"topology.js",
 		"terminal.js",
+		"desktop.js",
 		"xterm.min.js",
 		"xterm.css",
 		"xterm-addon-fit.min.js",
@@ -54,6 +55,7 @@ func TestEmbeddedAssetsCompleteAndLoadOrder(t *testing.T) {
 		"/api.js",
 		"/topology.js",
 		"/terminal.js",
+		"/desktop.js",
 		"/app.js",
 	}
 	prevIdx := -1
@@ -67,8 +69,18 @@ func TestEmbeddedAssetsCompleteAndLoadOrder(t *testing.T) {
 		}
 		prevIdx = idx
 	}
-	if strings.Contains(strings.ToLower(html), "onclick=") {
+	lowerHTML := strings.ToLower(html)
+	if strings.Contains(lowerHTML, "onclick=") {
 		t.Fatalf("index.html must not use inline onclick= handlers")
+	}
+	if strings.Contains(lowerHTML, "<style") {
+		t.Fatalf("index.html must not contain inline <style> blocks")
+	}
+	scriptTagRe := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+	for _, m := range scriptTagRe.FindAllStringSubmatch(html, -1) {
+		if !strings.Contains(strings.ToLower(m[1]), "src=") || strings.TrimSpace(m[2]) != "" {
+			t.Fatalf("index.html must not contain inline <script> code")
+		}
 	}
 }
 
@@ -84,6 +96,7 @@ func TestServeAssetAndPathTraversalProtection(t *testing.T) {
 		{"/api.js", "application/javascript"},
 		{"/topology.js", "application/javascript"},
 		{"/terminal.js", "application/javascript"},
+		{"/desktop.js", "application/javascript"},
 		{"/app.js", "application/javascript"},
 		{"/xterm.min.js", "application/javascript"},
 		{"/xterm-addon-fit.min.js", "application/javascript"},
@@ -164,6 +177,7 @@ func TestNoDashedLinesOrForbiddenTerms(t *testing.T) {
 		"api.js":      true,
 		"topology.js": true,
 		"terminal.js": true,
+		"desktop.js":  true,
 	}
 
 	err := fs.WalkDir(webui.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
@@ -183,6 +197,13 @@ func TestNoDashedLinesOrForbiddenTerms(t *testing.T) {
 		}
 		if authored[p] && strings.Contains(strings.ToLower(text), "dashed") {
 			t.Errorf("authored asset %q contains forbidden dashed style", p)
+		}
+		if authored[p] && strings.HasSuffix(p, ".js") {
+			for _, badDOM := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML"} {
+				if strings.Contains(text, badDOM) {
+					t.Errorf("authored js %q contains forbidden DOM sink %q", p, badDOM)
+				}
+			}
 		}
 		return nil
 	})

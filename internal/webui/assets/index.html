@@ -150,27 +150,27 @@
     <nav id="sidebarNav" class="nav" aria-label="主导航">
       <button type="button" class="nav-btn active" data-tab="overview">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        <span>总览与隧道</span>
+        <span data-i18n="nav_overview">总览与隧道</span>
       </button>
       <button type="button" class="nav-btn" data-tab="topology">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><line x1="10.7" y1="7.2" x2="6.3" y2="15.8"/><line x1="13.3" y1="7.2" x2="17.7" y2="15.8"/><line x1="7.5" y1="18" x2="16.5" y2="18"/></svg>
-        <span>设备与拓扑</span>
+        <span data-i18n="nav_topology">设备与拓扑</span>
       </button>
       <button type="button" class="nav-btn" data-tab="console">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        <span>终端与命令</span>
+        <span data-i18n="nav_console">终端与命令</span>
       </button>
       <button type="button" class="nav-btn" data-tab="desktop" data-cap="remote_desktop">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-        <span>远程桌面</span>
+        <span data-i18n="nav_desktop">远程桌面</span>
       </button>
       <button type="button" class="nav-btn" data-tab="chat" data-cap="chat">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        <span>端到端聊天</span>
+        <span data-i18n="nav_chat">端到端聊天</span>
       </button>
       <button type="button" class="nav-btn" data-tab="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span>账号与设置</span>
+        <span data-i18n="nav_settings">账号与设置</span>
       </button>
     </nav>
   </aside>
@@ -205,6 +205,8 @@
         <span id="agentBadge" class="pill pill-muted desktop-only" data-cap="tun_desktop">Agent未开</span>
         <button id="agentTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="tun_desktop">Agent</button>
         <button id="dockReplayTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="dock_replay" title="重播 Dock 破狱动画">重播动效</button>
+        <button id="topbarThemeBtn" type="button" class="btn btn-sm btn-ghost topbar-icon-btn" title="切换外观主题">◐</button>
+        <button id="topbarLangBtn" type="button" class="btn btn-sm btn-ghost topbar-icon-btn" title="切换语言 / Language">中</button>
         <button id="connBtnTopNarrow" type="button" class="btn btn-sm btn-primary narrow-only desktop-profile-only">连接</button>
       </div>
     </header>
@@ -519,34 +521,55 @@
         </div>
       </section>
 
-      <!-- VIEW 4: Remote Desktop (Desktop Capability) -->
+      <!-- VIEW 4: UU Remote Desktop Hub -->
       <section id="view-desktop" class="view" data-cap="remote_desktop">
         <div id="desktopRemoteSwitch" class="narrow-subswitch">
-          <button id="btnSwitchBackToTerminal" type="button" class="subswitch-btn">交互终端</button>
-          <button id="btnSwitchStayDesktop" type="button" class="subswitch-btn active">远程桌面</button>
+          <button id="btnSwitchBackToTerminal" type="button" class="subswitch-btn" data-i18n="sub_terminal">交互终端</button>
+          <button id="btnSwitchStayDesktop" type="button" class="subswitch-btn active" data-i18n="sub_desktop">远程桌面</button>
         </div>
-        <div class="term-wrap">
-          <div class="term-bar">
+        <div class="card uu-hub-card">
+          <div class="term-bar uu-hub-bar">
             <div class="term-bar-group">
-              <span class="topbar-label">目标：<strong id="desktopTargetName">未选择</strong></span>
+              <span class="topbar-label"><span data-i18n="lbl_target">目标</span>：<strong id="desktopTargetName">未选择</strong></span>
+              <select id="desktopTargetSelect" class="input input-compact" aria-label="目标设备"></select>
               <select id="desktopFPS" class="input input-compact">
-                <option value="5">5 FPS</option>
-                <option value="8" selected>8 FPS</option>
-                <option value="15">15 FPS</option>
+                <option value="10">10 FPS</option>
+                <option value="15" selected>15 FPS</option>
+                <option value="20">20 FPS</option>
+                <option value="30">30 FPS</option>
               </select>
               <select id="desktopQuality" class="input input-compact">
-                <option value="45">流畅画质</option>
-                <option value="65" selected>均衡画质</option>
-                <option value="85">高清画质</option>
+                <option value="72" selected>自动 (72)</option>
+                <option value="90">原画 (90)</option>
+                <option value="78">超清 (78)</option>
+                <option value="60">高清 (60)</option>
+                <option value="42">流畅 (42)</option>
               </select>
-              <button id="desktopToggleBtn" type="button" class="btn btn-sm btn-primary">开始控制</button>
+              <select id="desktopMaxWidth" class="input input-compact">
+                <option value="2560">原始 (2560)</option>
+                <option value="1920">1920px</option>
+                <option value="1440">1440px</option>
+                <option value="1280" selected>1280px</option>
+                <option value="960">960px</option>
+              </select>
             </div>
             <div class="term-bar-group">
-              <span id="desktopDimLabel" class="muted-note no-margin">未连接画面</span>
-              <button id="desktopFullscreenBtn" type="button" class="btn btn-sm btn-ghost">全屏</button>
+              <button id="desktopToggleBtn" type="button" class="btn btn-sm btn-primary" data-i18n="btn_start_control">开始控制</button>
+              <button id="desktopViewOnlyBtn" type="button" class="btn btn-sm btn-ghost" data-i18n="btn_view_only">只看模式</button>
+              <button id="desktopOpenFilesBtn" type="button" class="btn btn-sm btn-ghost" data-i18n="btn_file_transfer">文件传输</button>
+              <button id="desktopFullscreenBtn" type="button" class="btn btn-sm btn-ghost" data-i18n="btn_fullscreen">全屏</button>
             </div>
           </div>
-          <div id="desktopStage" class="desktop-stage">
+          <div class="uu-hub-meta">
+            <span id="desktopDimLabel" class="muted-note no-margin">支持高帧低延迟远程控制、触控板虚拟光标、批注画笔与文件传输</span>
+            <div class="uu-hotkey-strip">
+              <span class="pill pill-muted mono">Ctrl+Alt+M 控制中心</span>
+              <span class="pill pill-muted mono">Ctrl+Alt+G 网络 HUD</span>
+              <span class="pill pill-muted mono">Ctrl+Alt+F 文件传输</span>
+            </div>
+          </div>
+          <div id="desktopLauncherGrid" class="device-cards-grid uu-launcher-grid"></div>
+          <div id="desktopStage" class="desktop-stage uu-inline-stage is-hidden">
             <canvas id="desktopCanvas" tabindex="0"></canvas>
           </div>
         </div>
@@ -594,8 +617,30 @@
       <!-- VIEW 6: Account & Settings -->
       <section id="view-settings" class="view">
         <div class="narrow-subswitch chat-settings-switch">
-          <button type="button" class="subswitch-btn" data-cs-tab="chat">加密消息</button>
-          <button type="button" class="subswitch-btn active" data-cs-tab="settings">账号与设置</button>
+          <button type="button" class="subswitch-btn" data-cs-tab="chat" data-i18n="sub_chat">加密消息</button>
+          <button type="button" class="subswitch-btn active" data-cs-tab="settings" data-i18n="sub_settings">账号与设置</button>
+        </div>
+
+        <!-- Appearance Theme & Language Preferences -->
+        <div id="appearanceSettingsCard" class="card">
+          <div class="card-title" data-i18n="pref_title">外观主题与界面语言</div>
+          <div class="pref-grid">
+            <div class="pref-group">
+              <div class="card-label" data-i18n="pref_theme">外观模式</div>
+              <div id="themeModeGroup" class="pill-switch" role="group" aria-label="外观模式">
+                <button id="themeOptAuto" type="button" class="pill-switch-btn active" data-theme-opt="auto">跟随系统</button>
+                <button id="themeOptLight" type="button" class="pill-switch-btn" data-theme-opt="light">浅色</button>
+                <button id="themeOptDark" type="button" class="pill-switch-btn" data-theme-opt="dark">深色</button>
+              </div>
+            </div>
+            <div class="pref-group">
+              <div class="card-label" data-i18n="pref_lang">界面语言</div>
+              <div id="langModeGroup" class="pill-switch" role="group" aria-label="界面语言">
+                <button id="langOptZh" type="button" class="pill-switch-btn active" data-lang-opt="zh">中文</button>
+                <button id="langOptEn" type="button" class="pill-switch-btn" data-lang-opt="en">English</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Account Identity & 12-Word Mnemonic -->
@@ -740,19 +785,19 @@
     <nav id="bottomNav" class="bottom-nav" aria-label="移动导航">
       <button type="button" class="bottom-nav-item active" data-mobile-tab="overview">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <span>总览/VPN</span>
+        <span data-i18n="mob_overview">总览/VPN</span>
       </button>
       <button type="button" class="bottom-nav-item" data-mobile-tab="topology">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-        <span>设备与拓扑</span>
+        <span data-i18n="mob_topology">设备与拓扑</span>
       </button>
       <button type="button" class="bottom-nav-item" data-mobile-tab="console">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        <span>终端与命令</span>
+        <span data-i18n="mob_console">终端与命令</span>
       </button>
       <button type="button" class="bottom-nav-item" data-mobile-tab="chat-settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        <span>消息与设置</span>
+        <span data-i18n="mob_chat_settings">消息与设置</span>
       </button>
     </nav>
   </main>
@@ -832,9 +877,11 @@
     <div id="toolSheetMeta" class="mono muted-note no-margin"></div>
     <div id="toolSheetBadges" class="topo-detail-badges"></div>
     <div class="row-actions wrap">
-      <button id="btnToolTerminal" type="button" class="btn btn-primary btn-sm flex-1">交互式终端</button>
+      <button id="btnToolDesktop" type="button" class="btn btn-primary btn-sm flex-1" data-cap="remote_desktop">远程桌面</button>
+      <button id="btnToolViewOnly" type="button" class="btn btn-ghost btn-sm flex-1" data-cap="remote_desktop">只看模式</button>
+      <button id="btnToolFiles" type="button" class="btn btn-ghost btn-sm flex-1" data-cap="file_transfer">文件传输</button>
+      <button id="btnToolTerminal" type="button" class="btn btn-ghost btn-sm flex-1">交互式终端</button>
       <button id="btnToolChat" type="button" class="btn btn-ghost btn-sm flex-1">加密聊天</button>
-      <button id="btnToolDesktop" type="button" class="btn btn-ghost btn-sm flex-1 is-hidden" data-cap="remote_desktop">远控桌面</button>
       <button id="btnToolSysinfo" type="button" class="btn btn-ghost btn-sm flex-1">系统详情</button>
     </div>
     <div class="inline-form-row">
@@ -845,6 +892,272 @@
   </div>
 </div>
 
+<!-- Immersive Full-Screen UU Remote Desktop Viewport -->
+<div id="uuDesktopOverlay" class="uu-overlay is-hidden" aria-hidden="true" tabindex="-1">
+  <div id="uuDesktopStage" class="uu-stage">
+    <div id="uuDesktopFrameBox" class="uu-frame-box">
+      <canvas id="uuDesktopCanvas" class="uu-canvas"></canvas>
+      <canvas id="uuAnnotCanvas" class="uu-annot-canvas"></canvas>
+      <div id="uuVirtualCursor" class="uu-virtual-cursor is-hidden" aria-hidden="true">
+        <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+          <path d="M4 3L22 13L13.5 15.6L10.2 24L4 3Z" fill="#0F172A" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"/>
+          <circle cx="13.5" cy="15.6" r="2.2" fill="#00F782"/>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <!-- Connecting Overlay -->
+  <div id="uuConnectMask" class="uu-connect-mask uu-ignore-stage-touch is-hidden">
+    <div class="uu-connect-card">
+      <div class="uu-spinner"></div>
+      <div id="uuConnectTarget" class="uu-connect-target">—</div>
+      <div id="uuConnectLabel" class="muted-note no-margin">正在建立加密桌面画面...</div>
+      <button id="uuCancelConnectBtn" type="button" class="btn btn-sm btn-ghost">取消</button>
+    </div>
+  </div>
+
+  <!-- Network Telemetry HUD Capsule (Ctrl+Alt+G) -->
+  <div id="uuHudCapsule" class="uu-hud uu-ignore-stage-touch" aria-live="off">
+    <span id="uuHudMode" class="uu-hud-mode is-ctrl">操控中</span>
+    <span class="uu-hud-sep">·</span>
+    <span id="uuHudProto" class="mono">VisionTCP</span>
+    <span class="uu-hud-sep">·</span>
+    <span id="uuHudFps" class="mono">0 FPS</span>
+    <span class="uu-hud-sep">·</span>
+    <span id="uuHudRtt" class="mono">— ms</span>
+    <span class="uu-hud-sep">·</span>
+    <span id="uuHudBitrate" class="mono">0 KB/s</span>
+    <span class="uu-hud-sep">·</span>
+    <span id="uuHudRes" class="mono">--×--</span>
+  </div>
+
+  <!-- Top-Right Quick Bar -->
+  <div id="uuTopMiniBar" class="uu-top-minibar uu-ignore-stage-touch">
+    <span id="uuMiniTarget" class="uu-mini-target mono">—</span>
+    <button id="uuMiniClearAnnotBtn" type="button" class="uu-mini-btn is-hidden">清除批注</button>
+    <button id="uuMiniExitAnnotBtn" type="button" class="uu-mini-btn uu-mini-accent is-hidden">退出画笔</button>
+    <button id="uuMiniResetZoomBtn" type="button" class="uu-mini-btn is-hidden">重置缩放</button>
+    <button id="uuMiniKeyBtn" type="button" class="uu-mini-btn">键盘</button>
+    <button id="uuMiniFilesBtn" type="button" class="uu-mini-btn">文件</button>
+    <button id="uuQuickFsBtn" type="button" class="uu-mini-btn">全屏</button>
+    <button id="uuQuickDisconnectBtn" type="button" class="uu-mini-btn uu-mini-danger">断开</button>
+  </div>
+
+  <!-- Mobile Bottom-Right Quick Mouse Buttons (Trackpad Mode) -->
+  <div id="uuQuickMouseBtns" class="uu-quick-mouse uu-ignore-stage-touch is-hidden">
+    <button id="uuBtnLeftClick" type="button" class="uu-mouse-btn">左键</button>
+    <button id="uuBtnDragLock" type="button" class="uu-mouse-btn">拖拽</button>
+    <button id="uuBtnRightClick" type="button" class="uu-mouse-btn">右键</button>
+  </div>
+
+  <!-- Signature Draggable Floating Control Ball (Ctrl+Alt+M) -->
+  <button id="uuFloatBall" type="button" class="uu-float-ball uu-ignore-stage-touch" title="控制中心 (Ctrl+Alt+M)" aria-label="控制中心">
+    <svg viewBox="0 0 36 36" width="22" height="22" fill="none" aria-hidden="true">
+      <circle cx="18" cy="18" r="14" stroke="currentColor" stroke-width="2"/>
+      <polygon points="18,8 26,25 21.5,25 18,17.2 14.5,25 10,25" fill="currentColor"/>
+      <circle cx="18" cy="18" r="2.5" fill="#00F782"/>
+    </svg>
+  </button>
+
+  <!-- Expandable UU Control Center -->
+  <div id="uuControlPanel" class="uu-ctrl-panel uu-ignore-stage-touch is-hidden">
+    <div class="uu-ctrl-head">
+      <div>
+        <div id="uuCtrlTitle" class="uu-ctrl-title">控制中心</div>
+        <span id="uuCtrlProto" class="pill pill-green">VisionTCP</span>
+      </div>
+      <div class="uu-ctrl-head-actions">
+        <button id="uuCtrlDisconnectBtn" type="button" class="btn btn-xs btn-danger">断开</button>
+        <button id="uuCtrlCloseBtn" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </div>
+    </div>
+
+    <div class="uu-ctrl-body">
+      <div class="uu-ctrl-sec">
+        <div id="uuLblQuality" class="uu-ctrl-lbl">画质档位</div>
+        <div id="uuQualityGroup" class="uu-opt-grid">
+          <button type="button" class="uu-opt-btn active" data-quality="72">自动 (72)</button>
+          <button type="button" class="uu-opt-btn" data-quality="90">原画 (90)</button>
+          <button type="button" class="uu-opt-btn" data-quality="78">超清 (78)</button>
+          <button type="button" class="uu-opt-btn" data-quality="60">高清 (60)</button>
+          <button type="button" class="uu-opt-btn" data-quality="42">流畅 (42)</button>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblFps" class="uu-ctrl-lbl">帧率上限</div>
+        <div id="uuFpsGroup" class="uu-opt-grid">
+          <button type="button" class="uu-opt-btn" data-fps="10">10 FPS</button>
+          <button type="button" class="uu-opt-btn active" data-fps="15">15 FPS</button>
+          <button type="button" class="uu-opt-btn" data-fps="20">20 FPS</button>
+          <button type="button" class="uu-opt-btn" data-fps="30">30 FPS</button>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblWidth" class="uu-ctrl-lbl">分辨率上限</div>
+        <div id="uuWidthGroup" class="uu-opt-grid">
+          <button type="button" class="uu-opt-btn" data-max-width="2560">原始 (2560)</button>
+          <button type="button" class="uu-opt-btn" data-max-width="1920">1920</button>
+          <button type="button" class="uu-opt-btn" data-max-width="1440">1440</button>
+          <button type="button" class="uu-opt-btn active" data-max-width="1280">1280</button>
+          <button type="button" class="uu-opt-btn" data-max-width="960">960</button>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblScale" class="uu-ctrl-lbl">视口适配</div>
+        <div id="uuScaleGroup" class="uu-opt-grid">
+          <button type="button" class="uu-opt-btn active" data-scale="fit">适应屏幕</button>
+          <button type="button" class="uu-opt-btn" data-scale="actual">1:1 原比例</button>
+          <button type="button" class="uu-opt-btn" data-scale="fill">铺满屏幕</button>
+          <button id="uuCtrlFullscreenBtn" type="button" class="uu-opt-btn">全屏</button>
+          <button id="uuCtrlResetZoomBtn" type="button" class="uu-opt-btn">重置缩放</button>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblMode" class="uu-ctrl-lbl">会话模式</div>
+        <div class="uu-opt-grid">
+          <button id="uuModeControlBtn" type="button" class="uu-opt-btn active">操控模式</button>
+          <button id="uuModeViewOnlyBtn" type="button" class="uu-opt-btn">只看模式</button>
+          <button id="uuModeAnnotateBtn" type="button" class="uu-opt-btn">批注画笔</button>
+          <button id="uuCtrlClearAnnotBtn" type="button" class="uu-opt-btn is-hidden">清除批注</button>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblTouch" class="uu-ctrl-lbl">触控操作方式</div>
+        <div id="uuTouchGroup" class="uu-opt-grid">
+          <button id="uuTouchTrackpadBtn" type="button" class="uu-opt-btn" data-touch-mode="trackpad">触控板虚拟光标</button>
+          <button id="uuTouchDirectBtn" type="button" class="uu-opt-btn" data-touch-mode="direct">触控直点</button>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblPeriph" class="uu-ctrl-lbl">外设与显示选项</div>
+        <div class="uu-switch-list">
+          <label class="uu-switch-item">
+            <input id="uuChkNaturalScroll" type="checkbox" checked />
+            <span id="uuTxtNaturalScroll">跟随自然滚动</span>
+          </label>
+          <label class="uu-switch-item">
+            <input id="uuChkMacShortcuts" type="checkbox" />
+            <span id="uuTxtMacShortcuts">使用 macOS 快捷键</span>
+          </label>
+          <label class="uu-switch-item">
+            <input id="uuChkShowCursor" type="checkbox" checked />
+            <span id="uuTxtShowCursor">显示远端光标</span>
+          </label>
+          <label class="uu-switch-item">
+            <input id="uuChkShowHud" type="checkbox" checked />
+            <span id="uuTxtShowHud">显示网络状态 HUD</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblClip" class="uu-ctrl-lbl">双向剪贴板同步</div>
+        <textarea id="uuClipInput" class="textarea uu-clip-input" rows="2" placeholder="在此查看拉取的远端剪贴板内容，或输入要推送到远端电脑的文本..."></textarea>
+        <div class="uu-opt-grid">
+          <button id="uuClipPullBtn" type="button" class="uu-opt-btn">拉取电脑剪贴板</button>
+          <button id="uuClipPushBtn" type="button" class="uu-opt-btn">推送到电脑剪贴板</button>
+        </div>
+      </div>
+
+      <div class="uu-ctrl-sec">
+        <div id="uuLblTools" class="uu-ctrl-lbl">快捷工具与系统操作</div>
+        <div class="uu-opt-grid">
+          <button id="uuCtrlKeyboardBtn" type="button" class="uu-opt-btn">虚拟键盘</button>
+          <button id="uuCtrlFilesBtn" type="button" class="uu-opt-btn">文件传输</button>
+          <button id="uuCtrlScreenshotBtn" type="button" class="uu-opt-btn">截屏保存 PNG</button>
+          <button id="uuCtrlShowDesktopBtn" type="button" class="uu-opt-btn">显示桌面</button>
+          <button id="uuCtrlTaskMgrBtn" type="button" class="uu-opt-btn">活动监视器/任务管理器</button>
+          <button id="uuCtrlLockBtn" type="button" class="uu-opt-btn">锁屏</button>
+          <button id="uuCtrlRebootBtn" type="button" class="uu-opt-btn uu-opt-danger">重启电脑</button>
+          <button id="uuCtrlShutdownBtn" type="button" class="uu-opt-btn uu-opt-danger">关闭电源</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Virtual Keyboard + Shortcuts + Safe Text Input Drawer -->
+  <div id="uuKeyDrawer" class="uu-key-drawer uu-ignore-stage-touch is-hidden">
+    <div class="uu-text-bar">
+      <input id="uuTextInput" class="input input-mono" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="安全文本直输（支持中文/粘贴密码，发送即清空）..." />
+      <button id="uuSendTextBtn" type="button" class="btn btn-sm btn-primary">发送文本</button>
+      <button id="uuSendTextEnterBtn" type="button" class="btn btn-sm btn-ghost">发送+回车</button>
+      <button id="uuKeyDrawerCloseBtn" type="button" class="icon-btn" aria-label="收起键盘">×</button>
+    </div>
+    <div id="uuModRow" class="uu-key-row">
+      <button type="button" class="uu-key-chip" data-mod="ctrl">Ctrl</button>
+      <button type="button" class="uu-key-chip" data-mod="alt">Alt</button>
+      <button type="button" class="uu-key-chip" data-mod="shift">Shift</button>
+      <button type="button" class="uu-key-chip" data-mod="meta">⌘ Cmd</button>
+    </div>
+    <div id="uuComboRow" class="uu-key-row">
+      <button type="button" class="uu-key-chip" data-combo-id="copy">Cmd+C</button>
+      <button type="button" class="uu-key-chip" data-combo-id="paste">Cmd+V</button>
+      <button type="button" class="uu-key-chip" data-combo-id="select_all">Cmd+A</button>
+      <button type="button" class="uu-key-chip" data-combo-id="undo">Cmd+Z</button>
+      <button type="button" class="uu-key-chip" data-combo-id="spotlight">Cmd+Space</button>
+      <button type="button" class="uu-key-chip" data-combo-id="alt_tab">Alt+Tab</button>
+      <button type="button" class="uu-key-chip" data-combo-id="ctrl_alt_del">Ctrl+Alt+Del</button>
+    </div>
+    <div id="uuNavKeysRow" class="uu-key-row">
+      <button type="button" class="uu-key-chip" data-key="Escape">Esc</button>
+      <button type="button" class="uu-key-chip" data-key="Tab">Tab</button>
+      <button type="button" class="uu-key-chip" data-key="Enter">Enter</button>
+      <button type="button" class="uu-key-chip" data-key="Backspace">Backspace</button>
+      <button type="button" class="uu-key-chip" data-key="ArrowUp">↑</button>
+      <button type="button" class="uu-key-chip" data-key="ArrowDown">↓</button>
+      <button type="button" class="uu-key-chip" data-key="ArrowLeft">←</button>
+      <button type="button" class="uu-key-chip" data-key="ArrowRight">→</button>
+      <button type="button" class="uu-key-chip" data-key="Delete">Del</button>
+    </div>
+  </div>
+</div>
+
+<!-- Built-in Remote File Transfer Window (Ctrl+Alt+F) -->
+<div id="uuFileModal" class="modal-backdrop uu-file-backdrop">
+  <div class="sheet sheet-scrollable uu-file-sheet">
+    <div class="sheet-handle"></div>
+    <div class="card-head-row">
+      <div>
+        <div id="uuFileModalTitle" class="sheet-title">远端文件传输</div>
+        <div id="uuFileTargetLabel" class="muted-note mono no-margin">—</div>
+      </div>
+      <button id="uuFileCloseBtn" type="button" class="icon-btn" aria-label="关闭">×</button>
+    </div>
+    <div class="inline-form-row">
+      <button id="uuFileUpBtn" type="button" class="btn btn-sm btn-ghost">上级目录</button>
+      <input id="uuFilePathInput" class="input input-mono" placeholder="/" />
+      <button id="uuFileGoBtn" type="button" class="btn btn-sm btn-ghost">前往</button>
+      <button id="uuFileRefreshBtn" type="button" class="btn btn-sm btn-ghost">刷新</button>
+    </div>
+    <div id="uuFileBreadcrumbs" class="uu-breadcrumbs"></div>
+    <div class="card-head-row">
+      <input id="uuFileUploadInput" type="file" multiple class="is-hidden" />
+      <button id="uuFileUploadBtn" type="button" class="btn btn-sm btn-primary">上传本地文件</button>
+      <span id="uuFileStatusText" class="muted-note mono no-margin"></span>
+    </div>
+    <div id="uuFileList" class="uu-file-list"></div>
+  </div>
+</div>
+
+<!-- Explicit Confirmation Modal for Reboot / Shutdown -->
+<div id="uuConfirmModal" class="modal-backdrop uu-confirm-backdrop">
+  <div class="sheet uu-confirm-sheet">
+    <div id="uuConfirmTitle" class="sheet-title">确认操作</div>
+    <div id="uuConfirmDesc" class="sheet-desc"></div>
+    <div class="row-actions">
+      <button id="uuConfirmCancelBtn" type="button" class="btn btn-ghost flex-1">取消</button>
+      <button id="uuConfirmOkBtn" type="button" class="btn btn-danger flex-1">确认</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script src="/xterm.min.js"></script>
@@ -852,6 +1165,7 @@
 <script src="/api.js"></script>
 <script src="/topology.js"></script>
 <script src="/terminal.js"></script>
+<script src="/desktop.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
