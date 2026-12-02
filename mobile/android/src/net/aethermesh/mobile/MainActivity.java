@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -39,15 +40,26 @@ import java.net.URL;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
     private static final String TAG = "AetherMeshMobile";
     private static final String ENGINE_PORT = "18089";
     private static final String BASE_URL = "http://127.0.0.1:" + ENGINE_PORT;
     private static final int REQ_VPN_PREPARE = 1001;
+    private static final String PREFS_NAME = "aether_prefs";
+    private static final String KEY_PREFER_ROOT = "prefer_root";
+    private static final String KEY_ROOT_GRANTED_ONCE = "root_granted_once";
+
+    private static final int SU_NONE = 0;
+    private static final int SU_DASH_C = 1;
+    private static final int SU_ZERO_SH = 2;
 
     private static Process engineProcess;
     private static String sessionToken;
+    private static volatile boolean engineRunningAsRoot = false;
+    private static volatile boolean engineVisionTcpSupported = false;
+    private static volatile int detectedSuMode = SU_NONE;
     private static WeakReference<MainActivity> currentActivity = new WeakReference<>(null);
 
     private WebView webView;
@@ -165,7 +177,212 @@ public class MainActivity extends Activity {
         }
     }
 
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    }
+
+    private static String shellQuote(String s) {
+        if (s == null) {
+            return "''";
+        }
+        return "'" + s.replace("'", "'\"'\"'") + "'";
+    }
+
+    private boolean isSuBinaryPresent() {
+        String[] paths = new String[]{
+                "/system/bin/su", "/system/xbin/su", "/sbin/su",
+                "/debug_ramdisk/su", "/data/adb/magisk", "/data/adb/ksu", "/data/adb/ap"
+        };
+        for (String p : paths) {
+            if (new File(p).exists()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Process startSuShell(int mode, String script) throws Exception {
+        ProcessBuilder pb;
+        if (mode == SU_ZERO_SH) {
+            pb = new ProcessBuilder("/system/bin/su", "0", "/system/bin/sh", "-c", script);
+        } else {
+            pb = new ProcessBuilder("su", "-c", script);
+        }
+        pb.redirectErrorStream(true);
+        return pb.start();
+    }
+
+    private int probeRootAccess(int timeoutSeconds) {
+        int[] modes = new int[]{SU_DASH_C, SU_ZERO_SH};
+        for (int mode : modes) {
+            Process p = null;
+            try {
+                p = startSuShell(mode, "id");
+                StringBuilder out = new StringBuilder();
+                Process ref = p;
+                Thread reader = new Thread(() -> {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(ref.getInputStream()))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            out.append(line).append('\n');
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }, "aether-su-probe");
+                reader.start();
+                boolean finished = p.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+                if (!finished) {
+                    p.destroyForcibly();
+                    continue;
+                }
+                reader.join(500);
+                if (p.exitValue() == 0 && out.toString().contains("uid=0")) {
+                    detectedSuMode = mode;
+                    return mode;
+                }
+            } catch (Exception ignored) {
+                if (p != null) {
+                    try {
+                        p.destroyForcibly();
+                    } catch (Exception ignored2) {
+                    }
+                }
+            }
+        }
+        return SU_NONE;
+    }
+
+    private void runSuQuick(int mode, String script) {
+        if (mode == SU_NONE) {
+            return;
+        }
+        Process p = null;
+        try {
+            p = startSuShell(mode, script);
+            p.waitFor(4, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        } finally {
+            if (p != null) {
+                try {
+                    p.destroyForcibly();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void requestEngineHttpShutdown() {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(BASE_URL + "/api/engine/shutdown").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(600);
+            conn.setReadTimeout(800);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            if (sessionToken != null) {
+                conn.setRequestProperty("X-Aether-Token", sessionToken);
+            }
+            conn.getOutputStream().write("{}".getBytes());
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private void stopRunningEngine(File dataDir) {
+        requestEngineHttpShutdown();
+        try {
+            Thread.sleep(160);
+        } catch (InterruptedException ignored) {
+        }
+        if (engineProcess != null) {
+            try {
+                engineProcess.destroyForcibly();
+            } catch (Exception ignored) {
+            }
+            engineProcess = null;
+        }
+        if (engineRunningAsRoot && detectedSuMode != SU_NONE) {
+            int appUid = android.os.Process.myUid();
+            String cleanup = "pkill -9 -f aethermesh_engine 2>/dev/null || killall -9 libaethermesh_engine.so aethermesh_engine 2>/dev/null || true; "
+                    + "chown -R " + appUid + ":" + appUid + " " + shellQuote(dataDir.getAbsolutePath()) + " 2>/dev/null || true";
+            runSuQuick(detectedSuMode, cleanup);
+        }
+        engineRunningAsRoot = false;
+        engineVisionTcpSupported = false;
+    }
+
+    private void attachEngineLogReader(Process procRef) {
+        new Thread(() -> {
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(procRef.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    Log.i(TAG, "[engine] " + line);
+                }
+            } catch (Exception ignored) {
+            }
+        }, "aethermesh-engine-log").start();
+    }
+
+    private boolean waitEngineReady(Process procRef, int maxAttempts) throws InterruptedException {
+        for (int i = 0; i < maxAttempts; i++) {
+            if (checkHealthz()) {
+                return true;
+            }
+            if (!procRef.isAlive()) {
+                return false;
+            }
+            Thread.sleep(100);
+        }
+        return checkHealthz();
+    }
+
+    private boolean startEngineWithSu(int suMode, File engineBin, File dataDir, String dnsList) {
+        StringBuilder args = new StringBuilder();
+        args.append(" --listen ").append(shellQuote("127.0.0.1:" + ENGINE_PORT));
+        args.append(" --data-dir ").append(shellQuote(dataDir.getAbsolutePath()));
+        args.append(" --token ").append(shellQuote(sessionToken));
+        if (!dnsList.isEmpty()) {
+            args.append(" --dns ").append(shellQuote(dnsList));
+        }
+        String envPrefix = "export HOME=" + shellQuote(dataDir.getAbsolutePath())
+                + " AETHERMESH_DATA_DIR=" + shellQuote(dataDir.getAbsolutePath())
+                + " PATH='/system/bin:/system/xbin:/sbin:/debug_ramdisk:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin'; ";
+
+        // Attempt 1: direct exec from nativeLibraryDir
+        String[] scripts = new String[]{
+                envPrefix + "exec " + shellQuote(engineBin.getAbsolutePath()) + args,
+                envPrefix + "cp " + shellQuote(engineBin.getAbsolutePath()) + " /data/local/tmp/aethermesh_engine && chmod 700 /data/local/tmp/aethermesh_engine && exec /data/local/tmp/aethermesh_engine" + args
+        };
+        for (String script : scripts) {
+            try {
+                Process p = startSuShell(suMode, script);
+                engineProcess = p;
+                attachEngineLogReader(p);
+                if (waitEngineReady(p, 50) && engineRunningAsRoot) {
+                    Log.i(TAG, "AetherMesh engine started with Root (visiontcp=" + engineVisionTcpSupported + ")");
+                    return true;
+                }
+                try {
+                    p.destroyForcibly();
+                } catch (Exception ignored) {
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "startEngineWithSu attempt failed: " + e.getMessage());
+            }
+        }
+        return false;
+    }
+
     private synchronized void ensureEngineStarted() throws Exception {
+        ensureEngineStarted(false, false);
+    }
+
+    private synchronized void ensureEngineStarted(boolean forceRestart, boolean requestRoot) throws Exception {
         if (sessionToken == null || sessionToken.isEmpty()) {
             byte[] buf = new byte[24];
             new SecureRandom().nextBytes(buf);
@@ -175,15 +392,8 @@ public class MainActivity extends Activity {
             }
             sessionToken = sb.toString();
         }
-        if (engineProcess != null && engineProcess.isAlive() && checkHealthz()) {
+        if (!forceRestart && engineProcess != null && engineProcess.isAlive() && checkHealthz()) {
             return;
-        }
-        if (engineProcess != null) {
-            try {
-                engineProcess.destroyForcibly();
-            } catch (Exception ignored) {
-            }
-            engineProcess = null;
         }
 
         File nativeDir = new File(getApplicationInfo().nativeLibraryDir);
@@ -198,7 +408,24 @@ public class MainActivity extends Activity {
             dataDir.mkdirs();
         }
 
+        if (forceRestart || engineProcess != null || checkHealthz()) {
+            stopRunningEngine(dataDir);
+        }
+
         String dnsList = collectActiveDnsServers();
+        boolean autoRoot = prefs().getBoolean(KEY_PREFER_ROOT, false) && prefs().getBoolean(KEY_ROOT_GRANTED_ONCE, false);
+        if (requestRoot || autoRoot) {
+            int suMode = probeRootAccess(requestRoot ? 20 : 3);
+            if (suMode != SU_NONE && startEngineWithSu(suMode, engineBin, dataDir, dnsList)) {
+                prefs().edit().putBoolean(KEY_PREFER_ROOT, true).putBoolean(KEY_ROOT_GRANTED_ONCE, true).apply();
+                return;
+            }
+            if (requestRoot) {
+                // Fall back to unprivileged engine so UI remains alive, then caller reports failure.
+                Log.w(TAG, "Root request was not granted; falling back to unprivileged engine");
+            }
+        }
+
         List<String> cmd = new ArrayList<>();
         cmd.add(engineBin.getAbsolutePath());
         cmd.add("--listen");
@@ -214,28 +441,16 @@ public class MainActivity extends Activity {
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.environment().put("HOME", dataDir.getAbsolutePath());
+        pb.environment().put("AETHERMESH_DATA_DIR", dataDir.getAbsolutePath());
         pb.redirectErrorStream(true);
         engineProcess = pb.start();
+        attachEngineLogReader(engineProcess);
 
-        Process procRef = engineProcess;
-        new Thread(() -> {
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(procRef.getInputStream()))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    Log.i(TAG, "[engine] " + line);
-                }
-            } catch (Exception ignored) {
-            }
-        }, "aethermesh-engine-log").start();
-
-        for (int i = 0; i < 60; i++) {
-            if (checkHealthz()) {
-                return;
-            }
-            if (!engineProcess.isAlive()) {
-                throw new IllegalStateException("Engine exited early with code " + engineProcess.exitValue());
-            }
-            Thread.sleep(100);
+        if (waitEngineReady(engineProcess, 60)) {
+            return;
+        }
+        if (!engineProcess.isAlive()) {
+            throw new IllegalStateException("Engine exited early with code " + engineProcess.exitValue());
         }
         throw new IllegalStateException("Engine health check timed out");
     }
@@ -297,7 +512,20 @@ public class MainActivity extends Activity {
             conn = (HttpURLConnection) new URL(BASE_URL + "/healthz").openConnection();
             conn.setConnectTimeout(500);
             conn.setReadTimeout(500);
-            return conn.getResponseCode() == 200;
+            if (conn.getResponseCode() != 200) {
+                return false;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+            }
+            JSONObject obj = new JSONObject(sb.toString());
+            engineRunningAsRoot = obj.optBoolean("running_as_root", false);
+            engineVisionTcpSupported = obj.optBoolean("visiontcp_supported", false);
+            return obj.optBoolean("ok", false);
         } catch (Exception ignored) {
             return false;
         } finally {
@@ -417,6 +645,69 @@ public class MainActivity extends Activity {
                 Log.w(TAG, "launchTermux failed: " + e.getMessage());
                 return false;
             }
+        }
+
+        @JavascriptInterface
+        public String getRootInfoJson() {
+            JSONObject obj = new JSONObject();
+            try {
+                obj.put("su_present", isSuBinaryPresent());
+                obj.put("prefer_root", prefs().getBoolean(KEY_PREFER_ROOT, false));
+                obj.put("running_as_root", engineRunningAsRoot);
+                obj.put("visiontcp_supported", engineVisionTcpSupported);
+            } catch (Exception ignored) {
+            }
+            return obj.toString();
+        }
+
+        @JavascriptInterface
+        public String requestRootAndEnableVisionTcp() {
+            JSONObject out = new JSONObject();
+            try {
+                int suMode = probeRootAccess(20);
+                if (suMode == SU_NONE) {
+                    out.put("ok", false);
+                    out.put("su_present", isSuBinaryPresent());
+                    out.put("running_as_root", engineRunningAsRoot);
+                    out.put("visiontcp_supported", engineVisionTcpSupported);
+                    out.put("error", "未获得 Root 授权：若使用 Magisk 请点击弹窗允许；若使用 KernelSU / APatch 请先在管理器中为 AetherMesh 开启超级用户权限后重试。");
+                    return out.toString();
+                }
+                ensureEngineStarted(true, true);
+                out.put("ok", engineRunningAsRoot);
+                out.put("su_present", true);
+                out.put("running_as_root", engineRunningAsRoot);
+                out.put("visiontcp_supported", engineVisionTcpSupported);
+                if (!engineRunningAsRoot) {
+                    out.put("error", "Root 引擎重启失败，已自动回退普通模式。");
+                }
+            } catch (Exception e) {
+                try {
+                    out.put("ok", false);
+                    out.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
+                } catch (Exception ignored) {
+                }
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String disableRootMode() {
+            JSONObject out = new JSONObject();
+            try {
+                prefs().edit().putBoolean(KEY_PREFER_ROOT, false).apply();
+                ensureEngineStarted(true, false);
+                out.put("ok", true);
+                out.put("running_as_root", engineRunningAsRoot);
+                out.put("visiontcp_supported", engineVisionTcpSupported);
+            } catch (Exception e) {
+                try {
+                    out.put("ok", false);
+                    out.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
+                } catch (Exception ignored) {
+                }
+            }
+            return out.toString();
         }
 
         @JavascriptInterface

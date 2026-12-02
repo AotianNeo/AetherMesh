@@ -52,13 +52,17 @@ func VisionTCPPrivilegeHint() string {
 }
 
 type linuxRawSocketIO struct {
-	fd        int
-	isV6      bool
-	manageRST bool
-	localIP   net.IP
-	localPort uint16
-	rstTag    string
-	nftTable  string
+	fd              int
+	isV6            bool
+	manageRST       bool
+	localIP         net.IP
+	localPort       uint16
+	rstTag          string
+	nftTable        string
+	rstUsedComment4 bool
+	rstUsedComment6 bool
+	rstUsedWait4    bool
+	rstUsedWait6    bool
 
 	mu        sync.Mutex
 	sessions  map[string]*VisionTCPConn
@@ -75,7 +79,13 @@ func isLinuxVirtualTunnelInterface(name string) bool {
 		strings.HasPrefix(lower, "wg") ||
 		strings.HasPrefix(lower, "tailscale") ||
 		strings.HasPrefix(lower, "ppp") ||
-		strings.HasPrefix(lower, "docker")
+		strings.HasPrefix(lower, "docker") ||
+		strings.HasPrefix(lower, "dummy") ||
+		strings.HasPrefix(lower, "ifb") ||
+		strings.HasPrefix(lower, "sit") ||
+		strings.HasPrefix(lower, "ip6tnl") ||
+		strings.HasPrefix(lower, "ip6gre") ||
+		lower == "lo"
 }
 
 func isLinuxBenchmarkTUNIP(ip net.IP) bool {
@@ -174,6 +184,51 @@ func linuxDefaultPhysicalIPv4Interface() string {
 	return ""
 }
 
+func linuxPhysicalIfacePriority(name string) int {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasPrefix(lower, "wlan") || strings.HasPrefix(lower, "wifi"):
+		return 100
+	case strings.HasPrefix(lower, "eth") || strings.HasPrefix(lower, "en"):
+		return 90
+	case strings.HasPrefix(lower, "rmnet") || strings.HasPrefix(lower, "ccmni") || strings.HasPrefix(lower, "wwan"):
+		return 80
+	case strings.HasPrefix(lower, "v4-"):
+		return 70
+	default:
+		return 50
+	}
+}
+
+func linuxFallbackPhysicalInterface(isV6 bool) (net.IP, string) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, ""
+	}
+	bestPrio := -1
+	var bestIP net.IP
+	var bestName string
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isLinuxVirtualTunnelInterface(ifc.Name) {
+			continue
+		}
+		ip := pickLinuxUsableAddrOnInterface(ifc.Name, isV6)
+		if ip == nil {
+			continue
+		}
+		prio := linuxPhysicalIfacePriority(ifc.Name)
+		if prio > bestPrio {
+			bestPrio = prio
+			bestIP = ip
+			bestName = ifc.Name
+		}
+	}
+	return bestIP, bestName
+}
+
 func selectLinuxPhysicalEgress(dst net.IP, isV6 bool) (net.IP, string) {
 	if dst != nil && dst.IsLoopback() {
 		if isV6 {
@@ -193,6 +248,9 @@ func selectLinuxPhysicalEgress(dst net.IP, isV6 bool) (net.IP, string) {
 				return physIP, defIf
 			}
 		}
+	}
+	if physIP, physIf := linuxFallbackPhysicalInterface(isV6); physIP != nil {
+		return physIP, physIf
 	}
 	return candIP, ""
 }
@@ -398,9 +456,71 @@ func (l *linuxRawSocketIO) readLoop() {
 	}
 }
 
+func findLinuxFirewallBin(name string) string {
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	for _, dir := range []string{"/system/bin", "/system/xbin", "/sbin", "/usr/sbin", "/usr/bin"} {
+		cand := dir + "/" + name
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func installIptablesRSTRule(bin, portStr, tag string) (usedComment bool, usedWait bool) {
+	if bin == "" {
+		return false, false
+	}
+	attempts := []struct {
+		args    []string
+		comment bool
+		wait    bool
+	}{
+		{
+			args:    []string{"-w", "-I", "OUTPUT", "1", "-p", "tcp", "--sport", portStr, "--tcp-flags", "RST", "RST", "-m", "comment", "--comment", tag, "-j", "DROP"},
+			comment: true,
+			wait:    true,
+		},
+		{
+			args:    []string{"-w", "-I", "OUTPUT", "1", "-p", "tcp", "--sport", portStr, "--tcp-flags", "RST", "RST", "-j", "DROP"},
+			comment: false,
+			wait:    true,
+		},
+		{
+			args:    []string{"-I", "OUTPUT", "1", "-p", "tcp", "--sport", portStr, "--tcp-flags", "RST", "RST", "-j", "DROP"},
+			comment: false,
+			wait:    false,
+		},
+	}
+	for _, a := range attempts {
+		if exec.Command(bin, a.args...).Run() == nil {
+			return a.comment, a.wait
+		}
+	}
+	return false, false
+}
+
+func removeIptablesRSTRule(bin, portStr, tag string, usedComment, usedWait bool) {
+	if bin == "" {
+		return
+	}
+	var args []string
+	if usedWait {
+		args = append(args, "-w")
+	}
+	args = append(args, "-D", "OUTPUT", "-p", "tcp", "--sport", portStr, "--tcp-flags", "RST", "RST")
+	if usedComment {
+		args = append(args, "-m", "comment", "--comment", tag)
+	}
+	args = append(args, "-j", "DROP")
+	_ = exec.Command(bin, args...).Run()
+}
+
 func (l *linuxRawSocketIO) installRSTSuppression() {
 	portStr := strconv.Itoa(int(l.localPort))
-	if path, err := exec.LookPath("nft"); err == nil && l.nftTable != "" {
+	if path := findLinuxFirewallBin("nft"); path != "" && l.nftTable != "" {
 		script := fmt.Sprintf(
 			"table inet %s {\n\tchain prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n\t\ttcp dport %s notrack\n\t}\n\tchain output_raw {\n\t\ttype filter hook output priority raw; policy accept;\n\t\ttcp sport %s notrack\n\t}\n\tchain output {\n\t\ttype filter hook output priority 0; policy accept;\n\t\ttcp sport %s tcp flags & rst == rst drop\n\t}\n}\n",
 			l.nftTable, portStr, portStr, portStr,
@@ -411,28 +531,24 @@ func (l *linuxRawSocketIO) installRSTSuppression() {
 			return
 		}
 	}
-	if path, err := exec.LookPath("iptables"); err == nil {
-		_ = exec.Command(path, "-I", "OUTPUT", "1", "-p", "tcp", "--sport", portStr,
-			"--tcp-flags", "RST", "RST", "-m", "comment", "--comment", l.rstTag, "-j", "DROP").Run()
+	if path := findLinuxFirewallBin("iptables"); path != "" {
+		l.rstUsedComment4, l.rstUsedWait4 = installIptablesRSTRule(path, portStr, l.rstTag)
 	}
-	if path, err := exec.LookPath("ip6tables"); err == nil {
-		_ = exec.Command(path, "-I", "OUTPUT", "1", "-p", "tcp", "--sport", portStr,
-			"--tcp-flags", "RST", "RST", "-m", "comment", "--comment", l.rstTag, "-j", "DROP").Run()
+	if path := findLinuxFirewallBin("ip6tables"); path != "" {
+		l.rstUsedComment6, l.rstUsedWait6 = installIptablesRSTRule(path, portStr, l.rstTag)
 	}
 }
 
 func (l *linuxRawSocketIO) removeRSTSuppression() {
 	portStr := strconv.Itoa(int(l.localPort))
-	if path, err := exec.LookPath("nft"); err == nil && l.nftTable != "" {
+	if path := findLinuxFirewallBin("nft"); path != "" && l.nftTable != "" {
 		_ = exec.Command(path, "delete", "table", "inet", l.nftTable).Run()
 	}
-	if path, err := exec.LookPath("iptables"); err == nil {
-		_ = exec.Command(path, "-D", "OUTPUT", "-p", "tcp", "--sport", portStr,
-			"--tcp-flags", "RST", "RST", "-m", "comment", "--comment", l.rstTag, "-j", "DROP").Run()
+	if path := findLinuxFirewallBin("iptables"); path != "" {
+		removeIptablesRSTRule(path, portStr, l.rstTag, l.rstUsedComment4, l.rstUsedWait4)
 	}
-	if path, err := exec.LookPath("ip6tables"); err == nil {
-		_ = exec.Command(path, "-D", "OUTPUT", "-p", "tcp", "--sport", portStr,
-			"--tcp-flags", "RST", "RST", "-m", "comment", "--comment", l.rstTag, "-j", "DROP").Run()
+	if path := findLinuxFirewallBin("ip6tables"); path != "" {
+		removeIptablesRSTRule(path, portStr, l.rstTag, l.rstUsedComment6, l.rstUsedWait6)
 	}
 }
 

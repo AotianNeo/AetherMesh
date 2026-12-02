@@ -1,0 +1,267 @@
+package mesh
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"aethermesh/internal/config"
+	"aethermesh/internal/transport"
+)
+
+type cachedPeerEndpoint struct {
+	RouteID       string   `json:"route_id"`
+	RealNodeID    string   `json:"real_node_id,omitempty"`
+	DirectAddrs   []string `json:"direct_addrs"`
+	VisionTCPPort int      `json:"vision_tcp_port,omitempty"`
+	EncMeta       string   `json:"enc_meta,omitempty"`
+	UpdatedAt     int64    `json:"updated_at"`
+}
+
+func (n *Node) peerCachePath() string {
+	if p := strings.TrimSpace(n.cfg.PeerCachePath); p != "" {
+		return p
+	}
+	if testing.Testing() {
+		return ""
+	}
+	if d := strings.TrimSpace(os.Getenv("AETHERMESH_DATA_DIR")); d != "" {
+		return filepath.Join(d, "known_peers.json")
+	}
+	return filepath.Join(config.DefaultConfigDir(), "known_peers.json")
+}
+
+func filterPublicDirectAddrs(addrs []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(addrs))
+	for _, raw := range addrs {
+		a := strings.TrimSpace(raw)
+		if a == "" {
+			continue
+		}
+		host, portStr, err := net.SplitHostPort(a)
+		if err != nil || portStr == "" {
+			continue
+		}
+		h := strings.Trim(host, "[]")
+		ip := net.ParseIP(h)
+		if ip == nil {
+			// Domain name endpoint is routable across networks.
+			if _, ok := seen[a]; !ok {
+				seen[a] = struct{}{}
+				out = append(out, a)
+			}
+			continue
+		}
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			continue
+		}
+		if isMeshOverlayIP(ip) {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			if !isPublicRoutableIP(v4) {
+				continue
+			}
+		} else if ip.IsPrivate() {
+			continue
+		}
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (n *Node) savePeerCacheSnapshot() {
+	path := n.peerCachePath()
+	if path == "" || !n.hasE2E() {
+		return
+	}
+	n.mu.RLock()
+	entries := make([]cachedPeerEndpoint, 0, len(n.peers))
+	for routeID, rec := range n.peers {
+		if routeID == "" || routeID == n.cfg.NodeID || rec == nil || rec.hidden || rec.friend {
+			continue
+		}
+		pubAddrs := filterPublicDirectAddrs(rec.directAddrs)
+		if len(pubAddrs) == 0 {
+			continue
+		}
+		entries = append(entries, cachedPeerEndpoint{
+			RouteID:       routeID,
+			RealNodeID:    n.routeToReal[routeID],
+			DirectAddrs:   pubAddrs,
+			VisionTCPPort: rec.visionTCPPort,
+			EncMeta:       rec.encMeta,
+			UpdatedAt:     time.Now().Unix(),
+		})
+		if len(entries) >= 32 {
+			break
+		}
+	}
+	n.mu.RUnlock()
+	if len(entries) == 0 {
+		return
+	}
+	raw, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+func (n *Node) preloadPeerCache() []string {
+	path := n.peerCachePath()
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var entries []cachedPeerEndpoint
+	if json.Unmarshal(raw, &entries) != nil || len(entries) == 0 {
+		return nil
+	}
+	var dialTargets []string
+	seen := make(map[string]struct{})
+	n.mu.Lock()
+	for _, ent := range entries {
+		if ent.RouteID == "" || ent.RouteID == n.cfg.NodeID || len(ent.DirectAddrs) == 0 {
+			continue
+		}
+		if n.hasE2E() {
+			if ent.EncMeta == "" {
+				continue
+			}
+			if _, _, _, _, ok := n.tryOpenLeaseSet(ent.RouteID, ent.EncMeta); !ok {
+				// Belongs to a different mnemonic/UserKey: ignore safely.
+				continue
+			}
+			n.recordPeerMetaWithHiddenLocked(ent.RouteID, "", "", false, true, false, ent.EncMeta, nil)
+		}
+		for _, a := range ent.DirectAddrs {
+			if _, ok := seen[a]; !ok {
+				seen[a] = struct{}{}
+				dialTargets = append(dialTargets, a)
+			}
+		}
+	}
+	n.mu.Unlock()
+	return dialTargets
+}
+
+// DirectTCPPort returns the active TCP direct listener port (0 if disabled).
+func (n *Node) DirectTCPPort() int {
+	if n.directSrv == nil {
+		return 0
+	}
+	return n.directSrv.TCPPort()
+}
+
+// DirectVisionTCPPort returns the active VisionTCP direct listener port (0 if unavailable).
+func (n *Node) DirectVisionTCPPort() int {
+	if n.directSrv == nil {
+		return 0
+	}
+	return n.directSrv.VisionTCPPort()
+}
+
+// DialDirectBootstrap dials a public host:port seed endpoint directly using the shared
+// stealth LinkKey without needing prior UDP DHT signaling or knowing the peer's RouteID.
+func (n *Node) DialDirectBootstrap(ctx context.Context, rawAddr string) (string, error) {
+	addr := strings.TrimSpace(rawAddr)
+	if addr == "" {
+		return "", fmt.Errorf("empty bootstrap address")
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid bootstrap address %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return "", fmt.Errorf("invalid bootstrap port in %q", addr)
+	}
+
+	var linkKey []byte
+	if keys := n.collectStealthLinkKeys(); len(keys) > 0 {
+		linkKey = keys[0]
+	}
+
+	visionAddr := ""
+	visionPort := 0
+	if port < 65535 {
+		visionPort = port + 1
+		visionAddr = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(visionPort))
+	}
+
+	fc, remoteID, err := transport.DialAuto(ctx, addr, visionAddr, transport.DialOptions{
+		Mode:          n.transportMode,
+		LocalRouteID:  n.cfg.NodeID,
+		LinkKey:       linkKey,
+		VisionTCPPort: visionPort,
+		Timeout:       3 * time.Second,
+	})
+	if err != nil {
+		return "", err
+	}
+	if !isValidNodeID(remoteID) || remoteID == n.cfg.NodeID {
+		_ = fc.Close()
+		return "", fmt.Errorf("invalid remote route id %q", remoteID)
+	}
+	n.mu.RLock()
+	_, already := n.neighbors[remoteID]
+	n.mu.RUnlock()
+	if already {
+		_ = fc.Close()
+		return remoteID, nil
+	}
+	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
+	n.registerNeighbor(remoteID, tunnel)
+	log.Printf("[mesh:%s] direct bootstrap %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), remoteID, addr)
+	return remoteID, nil
+}
+
+func (n *Node) dialSeedAddresses(addrs []string) {
+	if len(addrs) == 0 {
+		return
+	}
+	baseCtx := n.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	seen := make(map[string]struct{}, len(addrs))
+	for _, raw := range addrs {
+		a := strings.TrimSpace(raw)
+		if a == "" {
+			continue
+		}
+		if _, ok := seen[a]; ok {
+			continue
+		}
+		seen[a] = struct{}{}
+		go func(targetAddr string) {
+			ctx, cancel := context.WithTimeout(baseCtx, 6*time.Second)
+			defer cancel()
+			if _, err := n.DialDirectBootstrap(ctx, targetAddr); err != nil {
+				log.Printf("[mesh:%s] bootstrap dial %s failed: %v", n.cfg.NodeID, targetAddr, err)
+			}
+		}(a)
+	}
+}

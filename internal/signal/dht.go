@@ -28,6 +28,7 @@ var defaultDHTRouters = []string{
 	"router.bittorrent.com:6881",
 	"dht.transmissionbt.com:6881",
 	"router.utorrent.com:6881",
+	"router.silotis.us:6881",
 	"dht.aelitis.com:6881",
 	"dht.libtorrent.org:25401",
 }
@@ -311,11 +312,36 @@ func (d *dhtChannel) Close() error {
 	return d.conn.Close()
 }
 
+func (d *dhtChannel) refreshBootstrapRouters() {
+	var targets []string
+	if d.explicitBootstrap != "" {
+		targets = []string{d.explicitBootstrap}
+	} else {
+		targets = append([]string(nil), defaultDHTRouters...)
+	}
+	var resolved []*net.UDPAddr
+	for _, hostPort := range targets {
+		resolved = append(resolved, resolveBootstrapAddrs(hostPort)...)
+	}
+	if len(resolved) == 0 {
+		return
+	}
+	d.mu.Lock()
+	for _, ua := range resolved {
+		k := ua.String()
+		if _, ok := d.routingNodes[k]; !ok {
+			d.routingNodes[k] = dhtNode{addr: ua}
+		}
+	}
+	d.mu.Unlock()
+}
+
 func (d *dhtChannel) crawlLoop() {
 	d.queryAllHashes()
 	fastTicker := time.NewTicker(5 * time.Second)
 	defer fastTicker.Stop()
 	lastQuery := time.Now()
+	lastRefresh := time.Now()
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -323,7 +349,12 @@ func (d *dhtChannel) crawlLoop() {
 		case <-fastTicker.C:
 			d.mu.RLock()
 			discCount := len(d.discovered)
+			nodeCount := len(d.routingNodes)
 			d.mu.RUnlock()
+			if (discCount == 0 || nodeCount < 6) && time.Since(lastRefresh) >= 20*time.Second {
+				lastRefresh = time.Now()
+				go d.refreshBootstrapRouters()
+			}
 			interval := 15 * time.Second
 			if discCount == 0 && time.Since(d.startedAt) < 60*time.Second {
 				interval = 5 * time.Second

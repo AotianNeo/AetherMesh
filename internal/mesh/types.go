@@ -56,10 +56,11 @@ type PeerInfo struct {
 	Transport  string    `json:"transport,omitempty"`
 	RemoteAddr string    `json:"remote_addr,omitempty"`
 	NextHop    string    `json:"next_hop,omitempty"`
-	Route     []string  `json:"route,omitempty"`
-	Hops      int       `json:"hops"`
-	Neighbors []string  `json:"neighbors,omitempty"`
-	LastSeen  time.Time `json:"last_seen"`
+	Route            []string  `json:"route,omitempty"`
+	Hops             int       `json:"hops"`
+	Neighbors        []string  `json:"neighbors,omitempty"`
+	DisplayNeighbors []string  `json:"display_neighbors,omitempty"`
+	LastSeen         time.Time `json:"last_seen"`
 }
 
 // Config configures a Mesh node.
@@ -85,6 +86,8 @@ type Config struct {
 	TransportMode    string   // "auto" (VisionTCP -> Real TCP -> WebRTC), "visiontcp", "tcp", or "webrtc"
 	DirectListenAddr string   // Optional listen addr for direct VisionTCP/TCP transport (e.g. ":0", ":9528")
 	DirectAddrs      []string // Optional explicitly advertised direct host:port addresses
+	BootstrapAddrs   []string // Optional direct host:port seed endpoints for cellular networks where UDP DHT is blocked
+	PeerCachePath    string   // Optional override path for persistent known public peer endpoints cache
 	// Optional filter for testing isolated topologies (e.g. blocking direct A<->C dial).
 	AllowDirectPeer func(remoteNodeID string) bool
 }

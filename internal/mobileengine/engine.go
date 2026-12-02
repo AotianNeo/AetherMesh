@@ -27,6 +27,7 @@ import (
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
+	"aethermesh/internal/transport"
 )
 
 //go:embed web/*
@@ -41,8 +42,9 @@ type MobileContact struct {
 }
 
 type vpnSettings struct {
-	Mode     string `json:"mode"`
-	ExitPeer string `json:"exit_peer"`
+	Mode           string   `json:"mode"`
+	ExitPeer       string   `json:"exit_peer"`
+	BootstrapAddrs []string `json:"bootstrap_addrs,omitempty"`
 }
 
 // Engine is the shared mobile core embedded identically in Android
@@ -61,6 +63,7 @@ type Engine struct {
 	vpnNativeActive bool
 	vpnMode         string
 	vpnExitPeer     string
+	bootstrapAddrs  []string
 	vpnRouter       *UserspaceTUNRouter
 	vpnPipeLn       net.Listener
 	vpnPipeAddr     string
@@ -232,13 +235,17 @@ func (e *Engine) loadVPNSettingsLocked() {
 		if strings.TrimSpace(st.ExitPeer) != "" {
 			e.vpnExitPeer = strings.TrimSpace(st.ExitPeer)
 		}
+		if len(st.BootstrapAddrs) > 0 {
+			e.bootstrapAddrs = append([]string(nil), st.BootstrapAddrs...)
+		}
 	}
 }
 
 func (e *Engine) saveVPNSettingsLocked() {
 	raw, err := json.MarshalIndent(vpnSettings{
-		Mode:     e.vpnMode,
-		ExitPeer: e.vpnExitPeer,
+		Mode:           e.vpnMode,
+		ExitPeer:       e.vpnExitPeer,
+		BootstrapAddrs: e.bootstrapAddrs,
 	}, "", "  ")
 	if err != nil {
 		return
@@ -508,6 +515,7 @@ func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
 		displayName = "mobile-" + acc.AccountID[2:8]
 	}
 	e.statusText = "正在接入去中心化 Mesh..."
+	bootstrapAddrs := append([]string(nil), e.bootstrapAddrs...)
 	e.mu.Unlock()
 
 	urls := append([]string(nil), config.DefaultSignalURLs...)
@@ -526,6 +534,8 @@ func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
 		CanRelay:         false,
 		TransportMode:    "auto",
 		DirectListenAddr: ":0",
+		BootstrapAddrs:   bootstrapAddrs,
+		PeerCachePath:    filepath.Join(e.dataDir, "known_peers.json"),
 	}, p2p.ICEOptions{})
 
 	e.mu.Lock()
@@ -661,7 +671,26 @@ func (e *Engine) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeMobileJSON(w, 200, map[string]any{"ok": true, "os": runtime.GOOS, "arch": runtime.GOARCH})
+		writeMobileJSON(w, 200, map[string]any{
+			"ok":                  true,
+			"os":                  runtime.GOOS,
+			"arch":                runtime.GOARCH,
+			"running_as_root":     os.Geteuid() == 0,
+			"visiontcp_supported": transport.VisionTCPSupported(),
+		})
+	})
+
+	mux.HandleFunc("/api/engine/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		writeMobileJSON(w, 200, map[string]any{"ok": true})
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			_ = e.Close()
+			os.Exit(0)
+		}()
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -691,18 +720,22 @@ func (e *Engine) Handler() http.Handler {
 		contacts := append([]MobileContact(nil), e.contacts...)
 		status := e.statusText
 		vpnSnap := e.vpnSnapshotLocked()
+		bootstrapSnap := append([]string(nil), e.bootstrapAddrs...)
 		e.mu.Unlock()
 
 		resp := map[string]any{
-			"has_account": acc != nil,
-			"connected":   node != nil,
-			"status":      status,
-			"platform":    runtime.GOOS,
-			"contacts":    contacts,
-			"peers":       []mesh.PeerInfo{},
-			"chats":       []protocol.ChatMessage{},
-			"vpn":         vpnSnap,
-			"termux":      e.getTermuxStatus(false),
+			"has_account":         acc != nil,
+			"connected":           node != nil,
+			"status":              status,
+			"platform":            runtime.GOOS,
+			"running_as_root":     os.Geteuid() == 0,
+			"visiontcp_supported": transport.VisionTCPSupported(),
+			"bootstrap_addrs":     bootstrapSnap,
+			"contacts":            contacts,
+			"peers":               []mesh.PeerInfo{},
+			"chats":               []protocol.ChatMessage{},
+			"vpn":                 vpnSnap,
+			"termux":              e.getTermuxStatus(false),
 		}
 		if acc != nil {
 			resp["account_id"] = acc.AccountID
@@ -1162,6 +1195,76 @@ func (e *Engine) Handler() http.Handler {
 			return
 		}
 		writeMobileJSON(w, 200, map[string]any{"result": out, "via": via})
+	})
+
+	mux.HandleFunc("/api/bootstrap/configure", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Addrs []string `json:"bootstrap_addrs"`
+			Raw   string   `json:"raw"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		var merged []string
+		seen := make(map[string]struct{})
+		addOne := func(s string) {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return
+			}
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				merged = append(merged, s)
+			}
+		}
+		for _, a := range req.Addrs {
+			addOne(a)
+		}
+		if strings.TrimSpace(req.Raw) != "" {
+			for _, part := range strings.FieldsFunc(req.Raw, func(r rune) bool {
+				return r == ',' || r == '\n' || r == '\r' || r == ';' || r == ' ' || r == '\t'
+			}) {
+				addOne(part)
+			}
+		}
+		for _, a := range merged {
+			if _, _, err := net.SplitHostPort(a); err != nil {
+				writeMobileJSON(w, 400, map[string]any{"error": fmt.Sprintf("地址格式无效：%s（示例：198.23.244.163:9528）", a)})
+				return
+			}
+		}
+
+		e.mu.Lock()
+		e.bootstrapAddrs = merged
+		e.saveVPNSettingsLocked()
+		node := e.node
+		e.mu.Unlock()
+
+		var dialed []string
+		var dialErrors []string
+		if node != nil {
+			for _, addr := range merged {
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				rid, err := node.DialDirectBootstrap(ctx, addr)
+				cancel()
+				if err != nil {
+					dialErrors = append(dialErrors, addr+": "+err.Error())
+				} else {
+					dialed = append(dialed, addr+" ("+rid+")")
+				}
+			}
+		}
+		writeMobileJSON(w, 200, map[string]any{
+			"ok":              true,
+			"bootstrap_addrs": merged,
+			"connected":       dialed,
+			"errors":          dialErrors,
+		})
 	})
 
 	mux.HandleFunc("/api/termux/status", func(w http.ResponseWriter, r *http.Request) {

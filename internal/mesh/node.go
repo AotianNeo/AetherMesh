@@ -480,6 +480,13 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 	n.sigCh = sigCh
 
+	cachedSeeds := n.preloadPeerCache()
+	allSeeds := append([]string(nil), n.cfg.BootstrapAddrs...)
+	allSeeds = append(allSeeds, cachedSeeds...)
+	if len(allSeeds) > 0 {
+		n.dialSeedAddresses(allSeeds)
+	}
+
 	go n.signalLoop()
 	go n.announceLoop()
 	go n.relayLoop()
@@ -550,6 +557,12 @@ func (n *Node) announceLoop() {
 		case <-timer.C:
 			n.broadcastAnnounce()
 			n.probeRelayedPeersForDirectUpgrade()
+			n.mu.RLock()
+			noNeighbors := len(n.neighbors) == 0
+			n.mu.RUnlock()
+			if noNeighbors && len(n.cfg.BootstrapAddrs) > 0 {
+				n.dialSeedAddresses(n.cfg.BootstrapAddrs)
+			}
 			timer.Reset(randomAnnounceInterval())
 		}
 	}
@@ -569,7 +582,8 @@ func (n *Node) probeRelayedPeersForDirectUpgrade() {
 		if !n.canDirectPeerLocked(routeID) || len(rec.directAddrs) == 0 {
 			continue
 		}
-		if !rec.lastSeen.IsZero() && now.Sub(rec.lastSeen) > 90*time.Second {
+		hasPublic := len(filterPublicDirectAddrs(rec.directAddrs)) > 0
+		if !hasPublic && !rec.lastSeen.IsZero() && now.Sub(rec.lastSeen) > 90*time.Second {
 			continue
 		}
 		minRetry := 10 * time.Second
@@ -882,6 +896,9 @@ func (n *Node) recordPeerMetaWithHiddenLocked(routeID, osName, archName string, 
 				rec.isAdmin = meta.IsAdmin
 				if len(meta.DirectAddrs) > 0 {
 					rec.directAddrs = append([]string(nil), meta.DirectAddrs...)
+					if !isFriend && len(filterPublicDirectAddrs(meta.DirectAddrs)) > 0 {
+						go n.savePeerCacheSnapshot()
+					}
 				}
 				if meta.VisionTCPPort > 0 {
 					rec.visionTCPPort = meta.VisionTCPPort
@@ -1287,15 +1304,25 @@ func (n *Node) wrapFrameConnAsTunnel(remoteID string, fc transport.FrameConn) *p
 }
 
 func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameConn) {
-	if !isValidNodeID(remoteID) || remoteID == n.cfg.NodeID || !n.canDirectPeer(remoteID) {
+	if !isValidNodeID(remoteID) || remoteID == n.cfg.NodeID {
 		_ = fc.Close()
 		return
 	}
-	if n.cfg.PrivateOnly && n.hasE2E() {
+	if n.cfg.AllowDirectPeer != nil && !n.cfg.AllowDirectPeer(remoteID) {
+		_ = fc.Close()
+		return
+	}
+	needsLeaseSetWatchdog := false
+	if !n.canDirectPeer(remoteID) {
+		// Allow direct LinkKey-authenticated bootstrap connections (e.g. cellular 5G clients
+		// where UDP DHT is blocked by CGNAT) because transport.Server already verified the
+		// shared LinkKey HMAC-SHA256 handshake. Enforce signed LeaseSet exchange within 6s.
 		n.mu.RLock()
-		_, known := n.peers[remoteID]
+		guardOK := n.isAllowedByGuardPeersLocked(remoteID)
 		n.mu.RUnlock()
-		if !known {
+		if len(n.collectStealthLinkKeys()) > 0 && n.cfg.PrivateOnly && n.hasE2E() && guardOK {
+			needsLeaseSetWatchdog = true
+		} else {
 			_ = fc.Close()
 			return
 		}
@@ -1314,6 +1341,19 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 	}
 	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
 	n.registerNeighbor(remoteID, tunnel)
+	if needsLeaseSetWatchdog {
+		go func(rid string, t *p2p.Tunnel) {
+			select {
+			case <-t.Done():
+				return
+			case <-time.After(6 * time.Second):
+				if !n.isAuthorizedPeer(rid) {
+					log.Printf("[mesh:%s] closing unverified direct bootstrap link %s (no valid LeaseSet)", n.cfg.NodeID, rid)
+					_ = t.Close()
+				}
+			}
+		}(remoteID, tunnel)
+	}
 	log.Printf("[mesh:%s] inbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), remoteID, fc.RemoteAddr())
 }
 
@@ -1718,6 +1758,30 @@ func (n *Node) Peers() []PeerInfo {
 			info.Friend = rec.friend
 			info.Scope = rec.scope
 			info.Neighbors = append([]string(nil), rec.neighbors...)
+			dispSet := make(map[string]struct{}, len(rec.neighbors))
+			dispNbrs := make([]string, 0, len(rec.neighbors))
+			for _, nb := range rec.neighbors {
+				var name string
+				if nb == n.cfg.NodeID {
+					name = n.realNodeID
+				} else if nbRec := n.peers[nb]; nbRec != nil && nbRec.hidden && nbRec.canRelay {
+					name = "hidden-relay"
+				} else if n.hasE2E() {
+					if rn, ok := n.routeToReal[nb]; ok {
+						name = rn
+					}
+				} else {
+					name = nb
+				}
+				if name != "" && name != displayID {
+					if _, exists := dispSet[name]; !exists {
+						dispSet[name] = struct{}{}
+						dispNbrs = append(dispNbrs, name)
+					}
+				}
+			}
+			sort.Strings(dispNbrs)
+			info.DisplayNeighbors = dispNbrs
 			info.LastSeen = rec.lastSeen
 		}
 		out = append(out, info)
