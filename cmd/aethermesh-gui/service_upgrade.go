@@ -18,7 +18,8 @@ import (
 // currentDaemonFeatureVersion tracks privileged daemon protocol/network
 // capability revisions so UI-only rebuilds of aethermesh-gui do not falsely
 // prompt the user to re-authorize root LaunchDaemon installation.
-const currentDaemonFeatureVersion = 3
+// v4: bidirectional EventTCPAck sliding window + 2048-packet PFS anti-replay window.
+const currentDaemonFeatureVersion = 4
 
 // releaseOTAPubKeyHex can be injected at build time via:
 // -ldflags "-X main.releaseOTAPubKeyHex=<64-hex-char-ed25519-pubkey>"
