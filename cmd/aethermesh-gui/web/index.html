@@ -331,9 +331,6 @@
   .topo-swatch {
     width: 16px; height: 3px; border-radius: 99px; display: inline-block;
   }
-  .topo-swatch-dash {
-    width: 16px; height: 0; border-top: 2px dashed #64748b; display: inline-block;
-  }
   .topo-body {
     flex: 1; min-height: 0;
     display: flex; gap: 14px;
@@ -621,7 +618,7 @@
               <span class="topo-legend-item"><span class="topo-swatch" style="background:#10b981;"></span>VisionTCP</span>
               <span class="topo-legend-item"><span class="topo-swatch" style="background:#3b82f6;"></span>Real TCP</span>
               <span class="topo-legend-item"><span class="topo-swatch" style="background:#f59e0b;"></span>WebRTC</span>
-              <span class="topo-legend-item"><span class="topo-swatch-dash"></span>跨设备互联</span>
+              <span class="topo-legend-item"><span class="topo-swatch" style="background:#94a3b8;"></span>多跳中继</span>
             </div>
             <button class="btn btn-sm" onclick="resetTopologyLayout()">重置布局</button>
           </div>
@@ -2322,26 +2319,12 @@ function renderDesktopTopology(nowTs) {
   const cx = w / 2;
   const cy = h / 2;
   const minDim = Math.min(w, h);
-  const innerR = Math.max(78, Math.min(minDim * (relayPeers.length > 0 ? 0.27 : 0.34), Math.min(w, h) * 0.36));
-  const outerR = Math.max(innerR + 54, Math.min(minDim * 0.42, Math.min(w, h) * 0.44));
-
-  // Subtle concentric orbit guides around center
-  ctx.save();
-  ctx.setLineDash([4, 6]);
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.26)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
-  ctx.stroke();
-  if (relayPeers.length > 0) {
-    ctx.beginPath();
-    ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-  ctx.restore();
+  const innerR = Math.max(78, Math.min(minDim * (relayPeers.length > 0 ? 0.26 : 0.34), minDim * 0.36));
+  const outerR = Math.max(innerR + 62, Math.min(minDim * 0.42, minDim * 0.45));
 
   // Compute coordinates (custom dragged positions take precedence)
   const posByKey = new Map();
+  const directAngleMap = new Map();
   const drawnItems = [];
 
   let selfPos = { x: cx, y: cy };
@@ -2368,6 +2351,7 @@ function renderDesktopTopology(nowTs) {
       const cp = topoCustomPos.get(p.node_id);
       pt = clampTopoCoord(cp.nx * w, cp.ny * h, w, h);
     }
+    directAngleMap.set(p.node_id, Math.atan2(pt.y - selfPos.y, pt.x - selfPos.x));
     posByKey.set(p.node_id, pt);
     drawnItems.push({
       id: p.node_id,
@@ -2381,10 +2365,35 @@ function renderDesktopTopology(nowTs) {
     });
   });
 
-  const relayOffset = directPeers.length > 0 ? Math.PI / Math.max(2, directPeers.length) : Math.PI / 4;
-  relayPeers.forEach((p, idx) => {
-    const ang = -Math.PI / 2 + relayOffset + (idx * 2 * Math.PI) / Math.max(1, relayPeers.length);
-    let pt = clampTopoCoord(cx + Math.cos(ang) * outerR, cy + Math.sin(ang) * outerR, w, h);
+  // Group multi-hop relay peers by their upstream direct hop so they fan out cleanly outward
+  const normId = id => (id === state.node_id ? TOPO_SELF_KEY : id);
+  const findRelayAnchor = p => {
+    if (p.next_hop && directAngleMap.has(p.next_hop)) return p.next_hop;
+    const chain = Array.isArray(p.route) ? p.route : [];
+    for (let i = 0; i < chain.length; i++) {
+      const hop = chain[i];
+      if (hop && hop !== state.node_id && hop !== p.node_id && directAngleMap.has(hop)) {
+        return hop;
+      }
+    }
+    return '';
+  };
+
+  const relayGroups = new Map();
+  const orphanRelays = [];
+  relayPeers.forEach(p => {
+    const anchor = findRelayAnchor(p);
+    if (anchor) {
+      if (!relayGroups.has(anchor)) relayGroups.set(anchor, []);
+      relayGroups.get(anchor).push(p);
+    } else {
+      orphanRelays.push(p);
+    }
+  });
+
+  const placeRelayPeer = (p, ang, extraR) => {
+    const rad = Math.min(outerR + extraR, minDim * 0.46);
+    let pt = clampTopoCoord(cx + Math.cos(ang) * rad, cy + Math.sin(ang) * rad, w, h);
     if (topoCustomPos.has(p.node_id)) {
       const cp = topoCustomPos.get(p.node_id);
       pt = clampTopoCoord(cp.nx * w, cp.ny * h, w, h);
@@ -2400,66 +2409,64 @@ function renderDesktopTopology(nowTs) {
       vip: p.virtual_ip || '',
       peer: p
     });
+  };
+
+  const maxSector = Math.min(Math.PI * 0.72, (2 * Math.PI) / Math.max(2, directPeers.length) * 0.82);
+  relayGroups.forEach((group, anchorId) => {
+    const baseAng = directAngleMap.get(anchorId);
+    const cnt = group.length;
+    const step = cnt > 1 ? Math.min(0.42, maxSector / (cnt - 1)) : 0;
+    group.forEach((p, idx) => {
+      const offset = cnt > 1 ? (idx - (cnt - 1) / 2) * step : 0;
+      const extraR = p.hops > 2 ? Math.min(36, (p.hops - 2) * 18) : 0;
+      placeRelayPeer(p, baseAng + offset, extraR);
+    });
+  });
+
+  const orphanOffset = directPeers.length > 0 ? Math.PI / Math.max(2, directPeers.length) : Math.PI / 4;
+  orphanRelays.forEach((p, idx) => {
+    const ang = -Math.PI / 2 + orphanOffset + (idx * 2 * Math.PI) / Math.max(1, orphanRelays.length);
+    placeRelayPeer(p, ang, 0);
   });
 
   topoDrawnItems = drawnItems;
 
   const canonicalKey = (a, b) => [a, b].sort().join('\0');
-  const normId = id => (id === state.node_id ? TOPO_SELF_KEY : id);
   const edgeSeen = new Set();
-  const connectedPeerSet = new Set();
 
-  // Reserve local direct edges so dashed edges do not draw underneath them
+  // Reserve local direct edges so relay tree edges never draw duplicate lines over direct links
   directPeers.forEach(p => {
     edgeSeen.add(canonicalKey(TOPO_SELF_KEY, p.node_id));
-    connectedPeerSet.add(p.node_id);
   });
 
-  // 1. Cross-device interconnect dashed edges (display_neighbors)
-  peers.forEach(p => {
-    const fromPos = posByKey.get(p.node_id);
-    if (!fromPos) return;
-    const nbrs = Array.isArray(p.display_neighbors) ? p.display_neighbors : [];
-    nbrs.forEach(nb => {
-      const nbId = normId(nb);
-      if (!nbId || nbId === TOPO_SELF_KEY || nbId === p.node_id) return;
-      const toPos = posByKey.get(nbId);
-      if (!toPos) return;
-      const key = canonicalKey(p.node_id, nbId);
-      if (edgeSeen.has(key)) return;
-      edgeSeen.add(key);
-      connectedPeerSet.add(p.node_id);
-      connectedPeerSet.add(nbId);
+  // 1. Multi-hop solid tree fan-out edges (from upstream hop / route to multi-hop device)
+  const drawRelaySolidEdge = (aPos, bPos, isSel, hopLbl) => {
+    ctx.save();
+    ctx.beginPath();
+    ctx.strokeStyle = isSel ? '#475569' : '#94a3b8';
+    ctx.lineWidth = isSel ? 2.4 : 1.8;
+    ctx.lineCap = 'round';
+    ctx.moveTo(aPos.x, aPos.y);
+    ctx.lineTo(bPos.x, bPos.y);
+    ctx.stroke();
+    ctx.restore();
 
-      const isHi = topoSelectedId === p.node_id || topoSelectedId === nbId;
-      ctx.save();
-      ctx.beginPath();
-      ctx.setLineDash([6, 4]);
-      ctx.strokeStyle = isHi ? 'rgba(71, 85, 105, 0.85)' : 'rgba(100, 116, 139, 0.45)';
-      ctx.lineWidth = isHi ? 2.1 : 1.5;
-      ctx.moveTo(fromPos.x, fromPos.y);
-      ctx.lineTo(toPos.x, toPos.y);
-      ctx.stroke();
-      ctx.restore();
+    const dist = Math.hypot(bPos.x - aPos.x, bPos.y - aPos.y);
+    if (dist >= 72 && hopLbl) {
+      topoDrawEdgeLabel(
+        ctx,
+        (aPos.x + bPos.x) / 2,
+        (aPos.y + bPos.y) / 2,
+        hopLbl,
+        isSel ? '#334155' : '#64748b',
+        isSel ? '#64748b' : '#cbd5e1',
+        'rgba(255, 255, 255, 0.96)'
+      );
+    }
+  };
 
-      const dist = Math.hypot(toPos.x - fromPos.x, toPos.y - fromPos.y);
-      if (dist >= 92) {
-        topoDrawEdgeLabel(
-          ctx,
-          (fromPos.x + toPos.x) / 2,
-          (fromPos.y + toPos.y) / 2,
-          '互联',
-          isHi ? '#334155' : '#64748b',
-          isHi ? 'rgba(100, 116, 139, 0.55)' : 'rgba(203, 213, 225, 0.8)',
-          'rgba(248, 250, 252, 0.94)'
-        );
-      }
-    });
-  });
-
-  // 2. Multi-hop route dashed edges (route / next_hop fallback)
   relayPeers.forEach(p => {
-    const isSel = topoSelectedId === p.node_id;
+    const isSel = topoSelectedId === p.node_id || topoHoverId === p.node_id;
     const chain = Array.isArray(p.route) && p.route.length >= 2 ? p.route : [];
     let drewForPeer = false;
 
@@ -2477,63 +2484,33 @@ function renderDesktopTopology(nowTs) {
       if (!edgeSeen.has(key) || isSel) {
         edgeSeen.add(key);
         drewForPeer = true;
-        connectedPeerSet.add(p.node_id);
-        ctx.save();
-        ctx.beginPath();
-        ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = isSel ? '#d97706' : 'rgba(245, 158, 11, 0.68)';
-        ctx.lineWidth = isSel ? 2.3 : 1.7;
-        ctx.moveTo(aPos.x, aPos.y);
-        ctx.lineTo(bPos.x, bPos.y);
-        ctx.stroke();
-        ctx.restore();
-
-        const dist = Math.hypot(bPos.x - aPos.x, bPos.y - aPos.y);
-        if (dist >= 78) {
-          const hopLbl = (bId === p.node_id && p.hops > 0) ? (p.hops + '跳中继') : '中继';
-          topoDrawEdgeLabel(
-            ctx,
-            (aPos.x + bPos.x) / 2,
-            (aPos.y + bPos.y) / 2,
-            hopLbl,
-            '#b45309',
-            'rgba(245, 158, 11, 0.5)',
-            'rgba(255, 251, 235, 0.96)'
-          );
-        }
+        const hopLbl = (bId === p.node_id && p.hops > 0) ? (p.hops + '跳中继') : '中继';
+        drawRelaySolidEdge(aPos, bPos, isSel, hopLbl);
       }
     }
 
-    if (!drewForPeer && !connectedPeerSet.has(p.node_id)) {
-      const viaId = p.next_hop && posByKey.has(normId(p.next_hop)) ? normId(p.next_hop) : TOPO_SELF_KEY;
+    if (!drewForPeer) {
+      let viaId = TOPO_SELF_KEY;
+      if (p.next_hop && posByKey.has(normId(p.next_hop)) && normId(p.next_hop) !== p.node_id) {
+        viaId = normId(p.next_hop);
+      } else {
+        const anchor = findRelayAnchor(p);
+        if (anchor && posByKey.has(anchor)) viaId = anchor;
+      }
       const fromPos = posByKey.get(viaId);
       const toPos = posByKey.get(p.node_id);
       if (fromPos && toPos) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = isSel ? '#d97706' : 'rgba(148, 163, 184, 0.58)';
-        ctx.lineWidth = isSel ? 2.1 : 1.5;
-        ctx.moveTo(fromPos.x, fromPos.y);
-        ctx.lineTo(toPos.x, toPos.y);
-        ctx.stroke();
-        ctx.restore();
-
-        const lbl = p.hops > 0 ? (p.hops + '跳中继') : '等待打洞';
-        topoDrawEdgeLabel(
-          ctx,
-          (fromPos.x + toPos.x) / 2,
-          (fromPos.y + toPos.y) / 2,
-          lbl,
-          p.hops > 0 ? '#b45309' : '#64748b',
-          p.hops > 0 ? 'rgba(245, 158, 11, 0.45)' : 'rgba(203, 213, 225, 0.85)',
-          'rgba(255, 255, 255, 0.94)'
-        );
+        const key = canonicalKey(viaId, p.node_id);
+        if (!edgeSeen.has(key) || isSel) {
+          edgeSeen.add(key);
+          const lbl = p.hops > 0 ? (p.hops + '跳中继') : '等待打洞';
+          drawRelaySolidEdge(fromPos, toPos, isSel, lbl);
+        }
       }
     }
   });
 
-  // 3. Direct solid lines from center local endpoint
+  // 2. Direct solid lines from center local endpoint
   directPeers.forEach((p, idx) => {
     const pt = posByKey.get(p.node_id);
     if (!pt) return;

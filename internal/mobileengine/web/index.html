@@ -582,7 +582,7 @@
           <span class="topo-legend-item"><span class="topo-swatch" style="background:#00f782;"></span>VisionTCP</span>
           <span class="topo-legend-item"><span class="topo-swatch" style="background:#4da3ff;"></span>Real TCP</span>
           <span class="topo-legend-item"><span class="topo-swatch" style="background:#ffb020;"></span>WebRTC</span>
-          <span class="topo-legend-item"><span class="topo-swatch" style="background:#8b93a7;border-top:1px dashed #8b93a7;height:0;"></span>跨设备互联</span>
+          <span class="topo-legend-item"><span class="topo-swatch" style="background:#94a3b8;"></span>多跳中继</span>
         </div>
       </div>
 
@@ -1505,72 +1505,138 @@ function renderMobileTopology() {
   posMap.set(selfName, { x: cx, y: cy, self: true, label: selfName, vip: appState.virtual_ip || '' });
   drawnNodes.push({ x: cx, y: cy, r: 21, self: true, label: selfName, vip: appState.virtual_ip || '' });
 
-  const innerRx = Math.min(w * 0.34, 128);
-  const innerRy = Math.min(h * 0.30, 68);
-  const outerRx = Math.min(w * 0.43, 154);
-  const outerRy = Math.min(h * 0.35, 76);
+  const hasRelay = relayPeers.length > 0;
+  const innerRx = hasRelay ? Math.min(w * 0.23, 80) : Math.min(w * 0.34, 128);
+  const innerRy = hasRelay ? Math.min(h * 0.21, 48) : Math.min(h * 0.30, 68);
+  const outerRx = Math.min(w * 0.43, 150);
+  const outerRy = Math.min(h * 0.39, 86);
   const directBaseAng = (directPeers.length % 2 === 0) ? (-Math.PI * 0.75) : (-Math.PI / 2);
 
   directPeers.forEach((p, idx) => {
     const ang = directBaseAng + (idx * 2 * Math.PI) / Math.max(1, directPeers.length);
     const x = cx + Math.cos(ang) * innerRx;
     const y = cy + Math.sin(ang) * innerRy;
-    posMap.set(p.node_id, { x, y, peer: p });
+    posMap.set(p.node_id, { x, y, ang, peer: p });
     drawnNodes.push({ x, y, r: 16, peer: p, label: p.node_id });
   });
 
-  relayPeers.forEach((p, idx) => {
-    const ang = -Math.PI * 0.22 + (idx * 2 * Math.PI) / Math.max(1, relayPeers.length);
-    const x = cx + Math.cos(ang) * outerRx;
-    const y = cy + Math.sin(ang) * outerRy;
-    posMap.set(p.node_id, { x, y, peer: p });
-    drawnNodes.push({ x, y, r: 14, peer: p, label: p.node_id });
+  // Resolve each multi-hop peer's immediate upstream hop for clean radial tree fan-out
+  const relayParentMap = new Map();
+  const childrenByParent = new Map();
+  const peerIdSet = new Set(peers.map(p => p.node_id));
+
+  relayPeers.forEach(p => {
+    let parentId = '';
+    if (Array.isArray(p.route) && p.route.length >= 2) {
+      const cand = p.route[p.route.length - 2];
+      if (cand && cand !== p.node_id && (cand === selfName || peerIdSet.has(cand))) {
+        parentId = cand;
+      }
+    }
+    if (!parentId && p.next_hop && p.next_hop !== p.node_id && peerIdSet.has(p.next_hop)) {
+      parentId = p.next_hop;
+    }
+    if (!parentId) {
+      parentId = selfName;
+    }
+    relayParentMap.set(p.node_id, parentId);
+    if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+    childrenByParent.get(parentId).push(p);
   });
+
+  const clampX = v => Math.max(38, Math.min(w - 38, v));
+  const clampY = v => Math.max(28, Math.min(h - 28, v));
+
+  // Place relay peers in BFS waves outward from their placed upstream hop
+  const unplaced = new Set(relayPeers.map(p => p.node_id));
+  const queue = directPeers.map(p => p.node_id);
+  const placeChildrenOf = (parentId, radiusScale, singleOffset = 0) => {
+    const kids = (childrenByParent.get(parentId) || []).filter(k => unplaced.has(k.node_id));
+    if (kids.length === 0) return;
+    const parentPos = posMap.get(parentId);
+    const baseAng = parentPos && typeof parentPos.ang === 'number' ? parentPos.ang : -Math.PI * 0.25;
+    const spread = Math.min(0.64, 1.15 / Math.max(1, kids.length));
+    kids.forEach((p, idx) => {
+      const delta = kids.length === 1 ? singleOffset : (idx - (kids.length - 1) / 2) * spread;
+      const ang = baseAng + delta;
+      const x = clampX(cx + Math.cos(ang) * outerRx * radiusScale);
+      const y = clampY(cy + Math.sin(ang) * outerRy * radiusScale);
+      posMap.set(p.node_id, { x, y, ang, peer: p });
+      drawnNodes.push({ x, y, r: 14, peer: p, label: p.node_id });
+      unplaced.delete(p.node_id);
+      queue.push(p.node_id);
+    });
+  };
+
+  while (queue.length > 0) {
+    const pid = queue.shift();
+    placeChildrenOf(pid, 1.0);
+  }
+
+  // Place any remaining peers whose upstream hop is self or unresolved at open outer-ring slots
+  const remaining = relayPeers.filter(p => unplaced.has(p.node_id));
+  if (remaining.length > 0) {
+    const usedAngles = Array.from(posMap.values())
+      .filter(v => !v.self && typeof v.ang === 'number')
+      .map(v => v.ang);
+    const pickOpenAngle = idx => {
+      let bestAng = -Math.PI * 0.25 + (idx * 2 * Math.PI) / Math.max(1, remaining.length);
+      let bestDist = -1;
+      for (let s = 0; s < 24; s++) {
+        const cand = -Math.PI + (s * 2 * Math.PI) / 24;
+        let minD = Math.PI;
+        usedAngles.forEach(ua => {
+          let d = Math.abs(cand - ua) % (2 * Math.PI);
+          if (d > Math.PI) d = 2 * Math.PI - d;
+          if (d < minD) minD = d;
+        });
+        if (minD > bestDist) {
+          bestDist = minD;
+          bestAng = cand;
+        }
+      }
+      usedAngles.push(bestAng);
+      return bestAng;
+    };
+    remaining.forEach((p, idx) => {
+      if (!unplaced.has(p.node_id)) return;
+      const ang = pickOpenAngle(idx);
+      const x = clampX(cx + Math.cos(ang) * outerRx);
+      const y = clampY(cy + Math.sin(ang) * outerRy);
+      posMap.set(p.node_id, { x, y, ang, peer: p });
+      drawnNodes.push({ x, y, r: 14, peer: p, label: p.node_id });
+      unplaced.delete(p.node_id);
+      // Fan out any descendants of this peer nearby so edges stay local and never cross center
+      placeChildrenOf(p.node_id, 1.0, 0.42);
+    });
+  }
 
   mobileTopoNodes = drawnNodes;
 
-  // Draw cross-peer mesh edges first (dashed)
+  // Draw multi-hop relay tree edges with clean solid lines
   const edgeSeen = new Set();
-  peers.forEach(p => {
-    const fromPos = posMap.get(p.node_id);
-    if (!fromPos) return;
-    const nbrs = p.display_neighbors || [];
-    nbrs.forEach(nb => {
-      if (nb === selfName) return;
-      const toPos = posMap.get(nb);
-      if (!toPos) return;
-      const key = [p.node_id, nb].sort().join('|');
-      if (edgeSeen.has(key)) return;
-      edgeSeen.add(key);
-      ctx.save();
-      ctx.beginPath();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.42)';
-      ctx.lineWidth = 1.4;
-      ctx.moveTo(fromPos.x, fromPos.y);
-      ctx.lineTo(toPos.x, toPos.y);
-      ctx.stroke();
-      ctx.restore();
-    });
-    // Also connect multi-hop route edges if display_neighbors is missing
-    if (!p.direct && Array.isArray(p.route) && p.route.length >= 2) {
-      for (let i = 0; i < p.route.length - 1; i++) {
-        const a = posMap.get(p.route[i]);
-        const b = posMap.get(p.route[i + 1]);
-        if (!a || !b) continue;
-        const key = [p.route[i], p.route[i + 1]].sort().join('|');
-        if (edgeSeen.has(key)) continue;
-        edgeSeen.add(key);
-        ctx.save();
-        ctx.beginPath();
-        ctx.setLineDash([4, 4]);
-        ctx.strokeStyle = 'rgba(255, 176, 32, 0.55)';
-        ctx.lineWidth = 1.6;
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-        ctx.restore();
-      }
+  const drawRelaySolidEdge = (fromId, toId) => {
+    if (!fromId || !toId || fromId === toId) return;
+    const a = posMap.get(fromId);
+    const b = posMap.get(toId);
+    if (!a || !b) return;
+    const key = [fromId, toId].sort().join('|');
+    if (edgeSeen.has(key)) return;
+    edgeSeen.add(key);
+    ctx.save();
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.78)';
+    ctx.lineWidth = 1.6;
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  relayPeers.forEach(p => {
+    const parentId = relayParentMap.get(p.node_id) || selfName;
+    if (posMap.has(parentId)) {
+      drawRelaySolidEdge(parentId, p.node_id);
     }
   });
 
