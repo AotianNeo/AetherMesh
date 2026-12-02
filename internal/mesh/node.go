@@ -672,51 +672,7 @@ func (n *Node) announceLoop() {
 }
 
 func (n *Node) probeRelayedPeersForDirectUpgrade() {
-	var targets []string
-	now := time.Now()
-	n.mu.Lock()
-	for routeID, rec := range n.peers {
-		if routeID == "" || routeID == n.cfg.NodeID {
-			continue
-		}
-		if _, direct := n.neighbors[routeID]; direct {
-			continue
-		}
-		if !n.canDirectPeerLocked(routeID) || len(rec.directAddrs) == 0 {
-			continue
-		}
-		hasPublic := len(filterPublicDirectAddrs(rec.directAddrs)) > 0
-		if !hasPublic && !rec.lastSeen.IsZero() && now.Sub(rec.lastSeen) > 90*time.Second {
-			continue
-		}
-		minRetry := 10 * time.Second
-		if n.cfg.NodeID < routeID {
-			minRetry = 14 * time.Second
-		}
-		if now.Sub(n.reverseDialAt[routeID]) >= minRetry {
-			n.reverseDialAt[routeID] = now
-			targets = append(targets, routeID)
-		}
-	}
-	n.mu.Unlock()
-
-	baseCtx := n.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	for _, target := range targets {
-		go func(id string) {
-			ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
-			defer cancel()
-			tun, err := n.dialDirectNeighbor(ctx, id)
-			if err != nil {
-				log.Printf("[mesh:%s] relayed->direct reverse upgrade %s failed: %v", n.cfg.NodeID, id, err)
-				return
-			}
-			n.registerNeighbor(id, tun)
-			log.Printf("[mesh:%s] relayed->direct reverse upgrade UP: %s", n.cfg.NodeID, id)
-		}(target)
-	}
+	n.runRelayedDirectUpgradeProbe()
 }
 
 func (n *Node) broadcastAnnounce() {
@@ -1336,7 +1292,7 @@ func filterAdvertisedInterfaceIPs(ifAddrs []net.Addr, tcpPort int) []string {
 			}
 			continue
 		}
-		if len(ip) == net.IPv6len && ip.IsGlobalUnicast() {
+		if len(ip) == net.IPv6len && ip.IsGlobalUnicast() && !isDeprecatedSiteLocalIPv6(ip) {
 			if ip.IsPrivate() {
 				push(&ulaV6, ip)
 			} else {
@@ -1444,7 +1400,7 @@ func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
 			}
 		}
 	}
-	return addrs, fakePort
+	return sanitizeAdvertisedDirectAddrs(addrs), fakePort
 }
 
 func hostOfAddr(addr net.Addr) string {
@@ -1720,47 +1676,9 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 		return nil, fmt.Errorf("no direct addresses advertised")
 	}
 
-	ownTCPPort := 0
-	if n.directSrv != nil {
-		ownTCPPort = n.directSrv.TCPPort()
-	}
-	seenPorts := make(map[string]struct{})
-	var uniquePorts []string
-	for _, a := range rawAddrs {
-		if _, pStr, err := net.SplitHostPort(a); err == nil && pStr != "" {
-			if _, ok := seenPorts[pStr]; !ok {
-				seenPorts[pStr] = struct{}{}
-				uniquePorts = append(uniquePorts, pStr)
-			}
-		}
-	}
-
-	seenCand := make(map[string]struct{}, len(rawAddrs)+4)
-	addrs := make([]string, 0, len(rawAddrs)+4)
-	pushCand := func(a string) {
-		if a == "" {
-			return
-		}
-		if _, ok := seenCand[a]; !ok {
-			seenCand[a] = struct{}{}
-			addrs = append(addrs, a)
-		}
-	}
-	// Inside Android QEMU Emulator (10.0.2.15/24), host services are reachable via 10.0.2.2:<port>.
-	if localHasQEMUGuestSubnet() {
-		for _, pStr := range uniquePorts {
-			pushCand(net.JoinHostPort("10.0.2.2", pStr))
-		}
-	}
-	for _, a := range rawAddrs {
-		pushCand(a)
-	}
-	// Co-hosted processes (e.g. Desktop <-> iOS Simulator) can always reach each other via 127.0.0.1.
-	for _, pStr := range uniquePorts {
-		if ownTCPPort > 0 && pStr == fmt.Sprintf("%d", ownTCPPort) {
-			continue
-		}
-		pushCand(net.JoinHostPort("127.0.0.1", pStr))
+	addrs := n.buildDirectDialCandidates(rawAddrs)
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no reachable direct addresses")
 	}
 
 	limit := len(addrs)
