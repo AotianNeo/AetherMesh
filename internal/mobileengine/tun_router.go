@@ -27,10 +27,13 @@ const (
 	tcpFlagPSH = 0x08
 	tcpFlagACK = 0x10
 
-	tcpMaxSegment   = 1240
-	tcpMaxInflight  = 65536
-	tcpMaxOOOBuffer = 16
-	tcpIdleTimeout  = 90 * time.Second
+	tcpMaxSegment        = 1240
+	tcpMaxInflight       = 65536
+	tcpMaxOOOBuffer      = 16
+	tcpIdleTimeout       = 90 * time.Second
+	tcpUplinkBufCap      = 64 * 1024
+	tcpLowWindowThresh   = 8 * 1024
+	tcpWindowUpdateReady = 32 * 1024
 )
 
 // TunnelStats captures live userspace L3 tunnel telemetry.
@@ -84,23 +87,30 @@ type userspaceTCPFlow struct {
 	targetPeer string
 	targetAddr string
 
-	mu          sync.Mutex
-	state       tcpFlowState
-	remote      io.ReadWriteCloser
-	iss         uint32
-	sndUna      uint32
-	sndNxt      uint32
-	rcvNxt      uint32
-	remoteFin   bool
-	localFin    bool
-	lastActive  time.Time
-	ooo          map[uint32][]byte
-	unacked      []*tcpUnackedSeg
-	winCond      chan struct{}
-	uplinkCh     chan []byte
-	uplinkClosed bool
-	doneCh       chan struct{}
-	closedOnce   sync.Once
+	mu            sync.Mutex
+	state         tcpFlowState
+	remote        io.ReadWriteCloser
+	dialCancel    context.CancelFunc
+	iss           uint32
+	sndUna        uint32
+	sndNxt        uint32
+	rcvNxt        uint32
+	remoteFin     bool
+	localFin      bool
+	lastActive    time.Time
+	ooo           map[uint32][]byte
+	unacked       []*tcpUnackedSeg
+	winCond       chan struct{}
+	uplinkBuf     []byte
+	uplinkHead    int
+	uplinkLen     int
+	uplinkWriting bool
+	uplinkClosed  bool
+	uplinkDrained bool
+	uplinkWake    chan struct{}
+	needWinUpdate bool
+	doneCh        chan struct{}
+	closedOnce    sync.Once
 }
 
 // UserspaceTUNRouter translates raw IPv4 packets from Android VpnService or
@@ -806,18 +816,15 @@ func (r *UserspaceTUNRouter) handleTCP(pkt []byte, ihl int) {
 		if flow != nil {
 			// Duplicate SYN while dialing or established: resend SYN|ACK if already established.
 			flow.mu.Lock()
-			st := flow.state
-			iss := flow.iss
-			rcv := flow.rcvNxt
-			flow.mu.Unlock()
-			if st == tcpStateEstablished {
-				r.sendTCPPacket(key, iss, rcv, tcpFlagSYN|tcpFlagACK, nil, true)
+			if flow.state == tcpStateEstablished {
+				flow.sendPacketLocked(flow.iss, flow.rcvNxt, tcpFlagSYN|tcpFlagACK, nil, true)
 			}
+			flow.mu.Unlock()
 			return
 		}
 		targetPeer, targetAddr := r.resolveTCPTarget(key.dstIP, key.dstPort)
 		if targetPeer == "" {
-			r.sendTCPPacket(key, 0, seqNum+1, tcpFlagRST|tcpFlagACK, nil, false)
+			r.sendTCPPacket(key, 0, seqNum+1, tcpFlagRST|tcpFlagACK, nil, false, 0)
 			return
 		}
 		r.startTCPFlow(key, targetPeer, targetAddr, seqNum)
@@ -827,7 +834,7 @@ func (r *UserspaceTUNRouter) handleTCP(pkt []byte, ihl int) {
 	if flow == nil {
 		if (flags & tcpFlagRST) == 0 {
 			rstSeq := ackNum
-			r.sendTCPPacket(key, rstSeq, seqNum+uint32(len(payload)), tcpFlagRST|tcpFlagACK, nil, false)
+			r.sendTCPPacket(key, rstSeq, seqNum+uint32(len(payload)), tcpFlagRST|tcpFlagACK, nil, false, 0)
 		}
 		return
 	}
@@ -875,7 +882,7 @@ func (r *UserspaceTUNRouter) startTCPFlow(key tcpFlowKey, targetPeer, targetAddr
 		lastActive: time.Now(),
 		ooo:        make(map[uint32][]byte),
 		winCond:    make(chan struct{}, 1),
-		uplinkCh:   make(chan []byte, 512),
+		uplinkWake: make(chan struct{}, 1),
 		doneCh:     make(chan struct{}),
 	}
 
@@ -889,20 +896,33 @@ func (r *UserspaceTUNRouter) startTCPFlow(key tcpFlowKey, targetPeer, targetAddr
 		dialFn := r.dialMeshTCP
 		r.mu.RUnlock()
 		if dialFn == nil {
-			r.sendTCPPacket(key, 0, clientISN+1, tcpFlagRST|tcpFlagACK, nil, false)
+			r.sendTCPPacket(key, 0, clientISN+1, tcpFlagRST|tcpFlagACK, nil, false, 0)
 			flow.closeFlow(false)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.ctx, 12*time.Second)
-		conn, err := dialFn(ctx, targetPeer, targetAddr)
-		cancel()
-		if err != nil {
-			r.sendTCPPacket(key, 0, clientISN+1, tcpFlagRST|tcpFlagACK, nil, false)
-			flow.closeFlow(false)
+		flow.mu.Lock()
+		if flow.state == tcpStateClosed {
+			flow.mu.Unlock()
+			cancel()
 			return
 		}
+		flow.dialCancel = cancel
+		flow.mu.Unlock()
 
+		conn, err := dialFn(ctx, targetPeer, targetAddr)
+		cancel()
 		flow.mu.Lock()
+		flow.dialCancel = nil
+		if err != nil {
+			closed := flow.state == tcpStateClosed
+			flow.mu.Unlock()
+			if !closed {
+				r.sendTCPPacket(key, 0, clientISN+1, tcpFlagRST|tcpFlagACK, nil, false, 0)
+				flow.closeFlow(false)
+			}
+			return
+		}
 		if flow.state == tcpStateClosed {
 			flow.mu.Unlock()
 			_ = conn.Close()
@@ -918,67 +938,229 @@ func (r *UserspaceTUNRouter) startTCPFlow(key tcpFlowKey, targetPeer, targetAddr
 			rto:    300 * time.Millisecond,
 		}
 		flow.unacked = append(flow.unacked, synSeg)
-		rcv := flow.rcvNxt
+		flow.sendPacketLocked(iss, flow.rcvNxt, tcpFlagSYN|tcpFlagACK, nil, true)
 		flow.mu.Unlock()
 
-		r.sendTCPPacket(key, iss, rcv, tcpFlagSYN|tcpFlagACK, nil, true)
 		go flow.retransmitLoop()
 		go flow.uplinkLoop(conn)
 		go flow.downlinkLoop(conn)
 	}()
 }
 
+func (f *userspaceTCPFlow) uplinkAvailLocked() int {
+	if f.state == tcpStateClosed || f.uplinkClosed {
+		return 0
+	}
+	avail := tcpUplinkBufCap - f.uplinkLen
+	if avail < 0 {
+		return 0
+	}
+	return avail
+}
+
+func (f *userspaceTCPFlow) rcvWndLocked() uint16 {
+	avail := f.uplinkAvailLocked()
+	if avail > 65535 {
+		return 65535
+	}
+	return uint16(avail)
+}
+
+func (f *userspaceTCPFlow) sendPacketLocked(seq, ack uint32, flags byte, payload []byte, withMSS bool) {
+	win := f.rcvWndLocked()
+	if !f.remoteFin && !f.uplinkClosed && f.state != tcpStateClosed {
+		if int(win) < tcpLowWindowThresh {
+			f.needWinUpdate = true
+		} else if int(win) >= tcpWindowUpdateReady {
+			f.needWinUpdate = false
+		}
+	}
+	f.router.sendTCPPacket(f.key, seq, ack, flags, payload, withMSS, win)
+}
+
+func (f *userspaceTCPFlow) signalUplinkLocked() {
+	select {
+	case f.uplinkWake <- struct{}{}:
+	default:
+	}
+}
+
 func (f *userspaceTCPFlow) closeUplinkLocked() {
 	if !f.uplinkClosed {
 		f.uplinkClosed = true
-		close(f.uplinkCh)
+		f.signalUplinkLocked()
+	}
+}
+
+func (f *userspaceTCPFlow) uplinkPushLocked(data []byte) int {
+	if len(data) == 0 || f.uplinkClosed || f.state == tcpStateClosed {
+		return 0
+	}
+	avail := tcpUplinkBufCap - f.uplinkLen
+	if avail <= 0 {
+		return 0
+	}
+	if len(data) > avail {
+		data = data[:avail]
+	}
+	if f.uplinkBuf == nil {
+		f.uplinkBuf = make([]byte, tcpUplinkBufCap)
+	}
+	tail := (f.uplinkHead + f.uplinkLen) % tcpUplinkBufCap
+	first := tcpUplinkBufCap - tail
+	if first >= len(data) {
+		copy(f.uplinkBuf[tail:], data)
+	} else {
+		copy(f.uplinkBuf[tail:], data[:first])
+		copy(f.uplinkBuf[0:], data[first:])
+	}
+	f.uplinkLen += len(data)
+	return len(data)
+}
+
+func (f *userspaceTCPFlow) uplinkPopLocked(dst []byte) int {
+	if f.uplinkLen == 0 || len(dst) == 0 || f.uplinkBuf == nil {
+		return 0
+	}
+	n := f.uplinkLen
+	if n > len(dst) {
+		n = len(dst)
+	}
+	first := tcpUplinkBufCap - f.uplinkHead
+	if first >= n {
+		copy(dst[:n], f.uplinkBuf[f.uplinkHead:f.uplinkHead+n])
+	} else {
+		copy(dst[:first], f.uplinkBuf[f.uplinkHead:])
+		copy(dst[first:n], f.uplinkBuf[:n-first])
+	}
+	f.uplinkHead = (f.uplinkHead + n) % tcpUplinkBufCap
+	f.uplinkLen -= n
+	if f.uplinkLen == 0 {
+		f.uplinkHead = 0
+	}
+	return n
+}
+
+func (f *userspaceTCPFlow) pushOOOChunkLocked(chunk []byte) bool {
+	written := f.uplinkPushLocked(chunk)
+	if written > 0 {
+		f.rcvNxt += uint32(written)
+	}
+	if written < len(chunk) {
+		f.ooo[f.rcvNxt] = chunk[written:]
+		return false
+	}
+	return true
+}
+
+func (f *userspaceTCPFlow) drainOOOLocked() {
+	for len(f.ooo) > 0 {
+		if f.uplinkAvailLocked() <= 0 {
+			return
+		}
+		if chunk, ok := f.ooo[f.rcvNxt]; ok {
+			delete(f.ooo, f.rcvNxt)
+			if !f.pushOOOChunkLocked(chunk) {
+				return
+			}
+			continue
+		}
+		progressed := false
+		for seq, chunk := range f.ooo {
+			if seqBefore(seq, f.rcvNxt) {
+				delete(f.ooo, seq)
+				overlap := f.rcvNxt - seq
+				if overlap < uint32(len(chunk)) {
+					tail := chunk[int(overlap):]
+					before := f.rcvNxt
+					done := f.pushOOOChunkLocked(tail)
+					if f.rcvNxt != before {
+						progressed = true
+					}
+					if !done {
+						return
+					}
+				}
+			}
+		}
+		if !progressed {
+			return
+		}
+	}
+}
+
+func (f *userspaceTCPFlow) finishUplinkDrainLocked(remote io.ReadWriteCloser) (drained bool, closeFn func()) {
+	if !f.uplinkClosed || f.uplinkLen > 0 {
+		return false, nil
+	}
+	f.uplinkDrained = true
+	shouldClose := f.localFin && f.remoteFin && len(f.unacked) == 0
+	return true, func() {
+		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		if shouldClose {
+			f.closeFlow(false)
+		}
 	}
 }
 
 func (f *userspaceTCPFlow) uplinkLoop(remote io.ReadWriteCloser) {
-	const coalesceLimit = 10 * 1024
-	batch := make([]byte, 0, coalesceLimit)
+	const coalesceLimit = 8 * 1024
+	batch := make([]byte, coalesceLimit)
 	for {
-		select {
-		case <-f.doneCh:
+		f.mu.Lock()
+		if f.state == tcpStateClosed {
+			f.mu.Unlock()
 			return
-		case <-f.router.ctx.Done():
-			return
-		case chunk, ok := <-f.uplinkCh:
-			if !ok {
-				// Client FIN drained all queued uplink bytes cleanly.
+		}
+		n := f.uplinkPopLocked(batch)
+		if n == 0 {
+			if drained, finish := f.finishUplinkDrainLocked(remote); drained {
+				f.mu.Unlock()
+				finish()
 				return
 			}
-			if len(chunk) == 0 {
+			f.mu.Unlock()
+
+			select {
+			case <-f.doneCh:
+				return
+			case <-f.router.ctx.Done():
+				return
+			case <-f.uplinkWake:
 				continue
 			}
-			batch = append(batch[:0], chunk...)
-			// Coalesce consecutive queued segments (up to 10KB) so we emit fewer, larger
-			// encrypted MeshPackets and avoid inflating TCP reorder sequence counts.
-			closedAfter := false
-			for len(batch) < coalesceLimit {
-				select {
-				case next, nok := <-f.uplinkCh:
-					if !nok {
-						closedAfter = true
-						goto flushBatch
-					}
-					if len(next) > 0 {
-						batch = append(batch, next...)
-					}
-				default:
-					goto flushBatch
-				}
-			}
-		flushBatch:
-			if _, err := remote.Write(batch); err != nil {
-				f.closeFlow(true)
-				return
-			}
-			if closedAfter {
-				return
-			}
 		}
+		f.uplinkWriting = true
+		f.mu.Unlock()
+
+		// Coalesced write runs outside f.mu so PushPacket/onClientSegment and
+		// downlinkLoop never stall on remote.Write.
+		if _, err := remote.Write(batch[:n]); err != nil {
+			f.mu.Lock()
+			f.uplinkWriting = false
+			f.mu.Unlock()
+			f.closeFlow(true)
+			return
+		}
+
+		f.mu.Lock()
+		f.uplinkWriting = false
+		if f.state == tcpStateClosed {
+			f.mu.Unlock()
+			return
+		}
+		avail := f.uplinkAvailLocked()
+		if f.needWinUpdate && avail >= tcpWindowUpdateReady {
+			f.sendPacketLocked(f.sndNxt, f.rcvNxt, tcpFlagACK, nil, false)
+		}
+		if drained, finish := f.finishUplinkDrainLocked(remote); drained {
+			f.mu.Unlock()
+			finish()
+			return
+		}
+		f.mu.Unlock()
 	}
 }
 
@@ -991,10 +1173,8 @@ func seqBeforeOrEqual(a, b uint32) bool {
 }
 
 func (f *userspaceTCPFlow) onClientSegment(seqNum, ackNum uint32, flags byte, payload []byte) {
-	var toWrite [][]byte
 	needAck := false
 	sendFinAck := false
-	var ackVal, seqVal uint32
 
 	f.mu.Lock()
 	if f.state == tcpStateClosed {
@@ -1021,55 +1201,55 @@ func (f *userspaceTCPFlow) onClientSegment(seqNum, ackNum uint32, flags byte, pa
 			case f.winCond <- struct{}{}:
 			default:
 			}
-			if f.localFin && f.remoteFin && len(f.unacked) == 0 {
-				f.mu.Unlock()
-				f.closeFlow(false)
-				return
-			}
 		}
 	}
 
 	if len(payload) > 0 {
-		// Apply non-blocking backpressure when the async uplink queue is saturated so
-		// PushPacket NEVER stalls on remote.Write (keeping downlink TCP ACKs flowing!).
-		if len(f.uplinkCh) >= cap(f.uplinkCh)-4 {
-			needAck = true
-		} else {
-			segSeq := seqNum
-			segData := payload
-			if seqBefore(segSeq, f.rcvNxt) {
-				trim := int(f.rcvNxt - segSeq)
-				if trim >= len(segData) {
-					segData = nil
-					needAck = true
-				} else {
-					segData = segData[trim:]
-					segSeq = f.rcvNxt
-				}
+		segSeq := seqNum
+		segData := payload
+		if seqBefore(segSeq, f.rcvNxt) {
+			diff := f.rcvNxt - segSeq
+			if diff >= uint32(len(segData)) {
+				segData = nil
+				needAck = true
+			} else {
+				segData = segData[int(diff):]
+				segSeq = f.rcvNxt
 			}
-			if len(segData) > 0 {
+		}
+		if len(segData) > 0 {
+			avail := f.uplinkAvailLocked()
+			relOff := segSeq - f.rcvNxt
+			if avail <= 0 || relOff >= uint32(avail) {
+				// Queue is full or segment lies completely beyond current receive window:
+				// reject payload without advancing rcvNxt and immediately advertise remaining window (0 when full).
+				needAck = true
+			} else {
+				maxAccept := avail - int(relOff)
+				if len(segData) > maxAccept {
+					segData = segData[:maxAccept]
+				}
 				if segSeq == f.rcvNxt {
-					cp := append([]byte(nil), segData...)
-					toWrite = append(toWrite, cp)
-					f.rcvNxt += uint32(len(cp))
-					needAck = true
-					for {
-						nextChunk, ok := f.ooo[f.rcvNxt]
-						if !ok {
-							break
-						}
-						delete(f.ooo, f.rcvNxt)
-						toWrite = append(toWrite, nextChunk)
-						f.rcvNxt += uint32(len(nextChunk))
+					written := f.uplinkPushLocked(segData)
+					if written > 0 {
+						f.rcvNxt += uint32(written)
+						f.drainOOOLocked()
+						f.signalUplinkLocked()
 					}
+					needAck = true
 				} else if len(f.ooo) < tcpMaxOOOBuffer {
-					if _, exists := f.ooo[segSeq]; !exists {
+					if existing, exists := f.ooo[segSeq]; !exists || len(segData) > len(existing) {
 						f.ooo[segSeq] = append([]byte(nil), segData...)
 					}
+					needAck = true
+				} else {
 					needAck = true
 				}
 			}
 		}
+	} else if (flags&tcpFlagACK) != 0 && (flags&(tcpFlagSYN|tcpFlagFIN|tcpFlagRST)) == 0 && seqBefore(seqNum, f.rcvNxt) {
+		// Respond to zero-window probe / keepalive ACKs with current rcvNxt and receive window.
+		needAck = true
 	}
 
 	if (flags & tcpFlagFIN) != 0 {
@@ -1078,16 +1258,18 @@ func (f *userspaceTCPFlow) onClientSegment(seqNum, ackNum uint32, flags byte, pa
 			f.rcvNxt++
 			f.remoteFin = true
 			needAck = true
+			f.closeUplinkLocked()
 			if !f.localFin {
 				f.localFin = true
 				sendFinAck = true
 			}
+		} else if f.remoteFin && seqBeforeOrEqual(finSeq+1, f.rcvNxt) {
+			needAck = true
 		}
 	}
 
-	ackVal = f.rcvNxt
-	seqVal = f.sndNxt
 	if sendFinAck {
+		seqVal := f.sndNxt
 		f.sndNxt++
 		f.unacked = append(f.unacked, &tcpUnackedSeg{
 			seq:    seqVal,
@@ -1095,26 +1277,19 @@ func (f *userspaceTCPFlow) onClientSegment(seqNum, ackNum uint32, flags byte, pa
 			sentAt: time.Now(),
 			rto:    300 * time.Millisecond,
 		})
+		f.sendPacketLocked(seqVal, f.rcvNxt, tcpFlagFIN|tcpFlagACK, nil, false)
+	} else if needAck {
+		f.sendPacketLocked(f.sndNxt, f.rcvNxt, tcpFlagACK, nil, false)
 	}
-	if !f.uplinkClosed {
-		for _, chunk := range toWrite {
-			select {
-			case f.uplinkCh <- chunk:
-			default:
-			}
-		}
-	}
-	if sendFinAck {
-		f.closeUplinkLocked()
+
+	shouldClose := f.localFin && f.remoteFin && len(f.unacked) == 0 && (f.uplinkDrained || (f.uplinkClosed && f.uplinkLen == 0 && !f.uplinkWriting))
+	if shouldClose {
+		f.uplinkDrained = true
 	}
 	f.mu.Unlock()
 
-	if sendFinAck {
-		f.router.sendTCPPacket(f.key, seqVal, ackVal, tcpFlagFIN|tcpFlagACK, nil, false)
-		return
-	}
-	if needAck {
-		f.router.sendTCPPacket(f.key, seqVal, ackVal, tcpFlagACK, nil, false)
+	if shouldClose {
+		f.closeFlow(false)
 	}
 }
 
@@ -1155,8 +1330,8 @@ func (f *userspaceTCPFlow) sendDownlinkChunk(chunk []byte) bool {
 				sentAt:  time.Now(),
 				rto:     250 * time.Millisecond,
 			})
+			f.sendPacketLocked(seq, ack, tcpFlagPSH|tcpFlagACK, chunk, false)
 			f.mu.Unlock()
-			f.router.sendTCPPacket(f.key, seq, ack, tcpFlagPSH|tcpFlagACK, chunk, false)
 			return true
 		}
 		f.mu.Unlock()
@@ -1189,8 +1364,8 @@ func (f *userspaceTCPFlow) sendDownlinkFIN() {
 		sentAt: time.Now(),
 		rto:    300 * time.Millisecond,
 	})
+	f.sendPacketLocked(seq, ack, tcpFlagFIN|tcpFlagACK, nil, false)
 	f.mu.Unlock()
-	f.router.sendTCPPacket(f.key, seq, ack, tcpFlagFIN|tcpFlagACK, nil, false)
 }
 
 func (f *userspaceTCPFlow) retransmitLoop() {
@@ -1203,8 +1378,6 @@ func (f *userspaceTCPFlow) retransmitLoop() {
 		case <-f.router.ctx.Done():
 			return
 		case now := <-ticker.C:
-			var resend *tcpUnackedSeg
-			var ack uint32
 			tooMany := false
 
 			f.mu.Lock()
@@ -1221,8 +1394,7 @@ func (f *userspaceTCPFlow) retransmitLoop() {
 					} else {
 						seg.sentAt = now
 						seg.rto = min(seg.rto*2, 2*time.Second)
-						resend = seg
-						ack = f.rcvNxt
+						f.sendPacketLocked(seg.seq, f.rcvNxt, seg.flags, seg.payload, (seg.flags&tcpFlagSYN) != 0)
 					}
 				}
 			}
@@ -1231,9 +1403,6 @@ func (f *userspaceTCPFlow) retransmitLoop() {
 			if tooMany {
 				f.closeFlow(true)
 				return
-			}
-			if resend != nil {
-				f.router.sendTCPPacket(f.key, resend.seq, ack, resend.flags, resend.payload, (resend.flags&tcpFlagSYN) != 0)
 			}
 		}
 	}
@@ -1245,16 +1414,27 @@ func (f *userspaceTCPFlow) closeFlow(sendRST bool) {
 		f.state = tcpStateClosed
 		remote := f.remote
 		f.remote = nil
+		dialCancel := f.dialCancel
+		f.dialCancel = nil
+		f.uplinkClosed = true
+		f.uplinkBuf = nil
+		f.uplinkHead = 0
+		f.uplinkLen = 0
+		f.ooo = nil
+		f.unacked = nil
 		seq := f.sndNxt
 		ack := f.rcvNxt
 		f.mu.Unlock()
 
+		if dialCancel != nil {
+			dialCancel()
+		}
 		close(f.doneCh)
 		if remote != nil {
 			_ = remote.Close()
 		}
 		if sendRST {
-			f.router.sendTCPPacket(f.key, seq, ack, tcpFlagRST|tcpFlagACK, nil, false)
+			f.router.sendTCPPacket(f.key, seq, ack, tcpFlagRST|tcpFlagACK, nil, false, 0)
 		}
 
 		f.router.flowsMu.Lock()
@@ -1292,7 +1472,7 @@ func (r *UserspaceTUNRouter) reaperLoop() {
 	}
 }
 
-func (r *UserspaceTUNRouter) sendTCPPacket(key tcpFlowKey, seq, ack uint32, flags byte, payload []byte, withMSS bool) {
+func (r *UserspaceTUNRouter) sendTCPPacket(key tcpFlowKey, seq, ack uint32, flags byte, payload []byte, withMSS bool, rcvWnd uint16) {
 	optLen := 0
 	if withMSS {
 		optLen = 4
@@ -1319,7 +1499,7 @@ func (r *UserspaceTUNRouter) sendTCPPacket(key tcpFlowKey, seq, ack uint32, flag
 	binary.BigEndian.PutUint32(tcp[8:12], ack)
 	tcp[12] = byte(((20 + optLen) / 4) << 4)
 	tcp[13] = flags
-	binary.BigEndian.PutUint16(tcp[14:16], 65535) // Window
+	binary.BigEndian.PutUint16(tcp[14:16], rcvWnd) // Dynamic receive window
 	if withMSS {
 		tcp[20] = 2 // MSS kind
 		tcp[21] = 4 // MSS len
