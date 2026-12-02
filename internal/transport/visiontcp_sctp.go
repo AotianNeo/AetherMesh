@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -34,6 +35,13 @@ var silentSCTPLogger = func() logging.LoggerFactory {
 	return f
 }()
 
+var visionDgramBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, VisionTCPMaxDatagram)
+		return &b
+	},
+}
+
 func deriveVisionDatagramAEAD(linkKey []byte) (cipher.AEAD, error) {
 	if len(linkKey) == 0 {
 		return nil, errors.New("empty visiontcp datagram link key")
@@ -43,9 +51,36 @@ func deriveVisionDatagramAEAD(linkKey []byte) (cipher.AEAD, error) {
 	return chacha20poly1305.NewX(mac.Sum(nil))
 }
 
+func sealPooledDatagram(conn net.Conn, aead cipher.AEAD, prefix *[stealthNonceLen]byte, counter *atomic.Uint64, p []byte) (int, error) {
+	need := chacha20poly1305.NonceSizeX + len(p) + chacha20poly1305.Overhead
+	bp := visionDgramBufPool.Get().(*[]byte)
+	buf := *bp
+	pooled := cap(buf) >= need
+	if !pooled {
+		buf = make([]byte, chacha20poly1305.NonceSizeX, need)
+	} else {
+		buf = buf[:chacha20poly1305.NonceSizeX]
+	}
+
+	copy(buf[:stealthNonceLen], prefix[:])
+	binary.BigEndian.PutUint64(buf[stealthNonceLen:chacha20poly1305.NonceSizeX], counter.Add(1))
+
+	pkt := aead.Seal(buf, buf, p, nil)
+	_, err := conn.Write(pkt)
+	if pooled {
+		visionDgramBufPool.Put(bp)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 type clientStealthDatagramConn struct {
 	net.Conn
-	aead cipher.AEAD
+	aead         cipher.AEAD
+	noncePrefix  [stealthNonceLen]byte
+	writeCounter atomic.Uint64
 }
 
 func newClientStealthDatagramConn(raw net.Conn, linkKey []byte) (net.Conn, error) {
@@ -53,36 +88,39 @@ func newClientStealthDatagramConn(raw net.Conn, linkKey []byte) (net.Conn, error
 	if err != nil {
 		return nil, err
 	}
-	return &clientStealthDatagramConn{
+	c := &clientStealthDatagramConn{
 		Conn: raw,
 		aead: aead,
-	}, nil
+	}
+	if _, err := rand.Read(c.noncePrefix[:]); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 func (c *clientStealthDatagramConn) Write(p []byte) (int, error) {
-	nonce := make([]byte, chacha20poly1305.NonceSizeX, chacha20poly1305.NonceSizeX+len(p)+chacha20poly1305.Overhead)
-	if _, err := rand.Read(nonce); err != nil {
-		return 0, err
-	}
-	pkt := c.aead.Seal(nonce, nonce, p, nil)
-	if _, err := c.Conn.Write(pkt); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return sealPooledDatagram(c.Conn, c.aead, &c.noncePrefix, &c.writeCounter, p)
 }
 
 func (c *clientStealthDatagramConn) Read(b []byte) (int, error) {
-	var tmp [VisionTCPMaxDatagram]byte
+	tmpPtr := visionDgramBufPool.Get().(*[]byte)
+	defer visionDgramBufPool.Put(tmpPtr)
+	tmp := (*tmpPtr)[:cap(*tmpPtr)]
+
+	plainPtr := visionDgramBufPool.Get().(*[]byte)
+	defer visionDgramBufPool.Put(plainPtr)
+	plainDst := (*plainPtr)[:0]
+
 	minLen := chacha20poly1305.NonceSizeX + chacha20poly1305.Overhead
 	for {
-		n, err := c.Conn.Read(tmp[:])
+		n, err := c.Conn.Read(tmp)
 		if err != nil {
 			return 0, err
 		}
 		if n < minLen {
 			continue
 		}
-		plain, oerr := c.aead.Open(nil, tmp[:chacha20poly1305.NonceSizeX], tmp[chacha20poly1305.NonceSizeX:n], nil)
+		plain, oerr := c.aead.Open(plainDst, tmp[:chacha20poly1305.NonceSizeX], tmp[chacha20poly1305.NonceSizeX:n], nil)
 		if oerr != nil {
 			continue
 		}
@@ -92,8 +130,10 @@ func (c *clientStealthDatagramConn) Read(b []byte) (int, error) {
 
 type serverStealthDatagramConn struct {
 	net.Conn
-	candidates []cipher.AEAD
-	replay     *nonceReplayCache
+	candidates   []cipher.AEAD
+	replay       *nonceReplayCache
+	noncePrefix  [stealthNonceLen]byte
+	writeCounter atomic.Uint64
 
 	mu         sync.RWMutex
 	pinned     cipher.AEAD
@@ -115,18 +155,29 @@ func newServerStealthDatagramConn(raw net.Conn, linkKeys [][]byte, replay *nonce
 	if len(cands) == 0 {
 		return nil, errors.New("no stealth datagram link keys configured")
 	}
-	return &serverStealthDatagramConn{
+	s := &serverStealthDatagramConn{
 		Conn:       raw,
 		candidates: cands,
 		replay:     replay,
-	}, nil
+	}
+	if _, err := rand.Read(s.noncePrefix[:]); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 func (c *serverStealthDatagramConn) Read(b []byte) (int, error) {
-	var tmp [VisionTCPMaxDatagram]byte
+	tmpPtr := visionDgramBufPool.Get().(*[]byte)
+	defer visionDgramBufPool.Put(tmpPtr)
+	tmp := (*tmpPtr)[:cap(*tmpPtr)]
+
+	plainPtr := visionDgramBufPool.Get().(*[]byte)
+	defer visionDgramBufPool.Put(plainPtr)
+	plainDst := (*plainPtr)[:0]
+
 	minLen := chacha20poly1305.NonceSizeX + chacha20poly1305.Overhead
 	for {
-		n, err := c.Conn.Read(tmp[:])
+		n, err := c.Conn.Read(tmp)
 		if err != nil {
 			return 0, err
 		}
@@ -143,7 +194,7 @@ func (c *serverStealthDatagramConn) Read(b []byte) (int, error) {
 		ciphertext := tmp[chacha20poly1305.NonceSizeX:n]
 
 		if pinned != nil {
-			plain, oerr := pinned.Open(nil, nonce, ciphertext, nil)
+			plain, oerr := pinned.Open(plainDst, nonce, ciphertext, nil)
 			if oerr != nil {
 				c.sawInvalid.Store(true)
 				continue
@@ -153,7 +204,7 @@ func (c *serverStealthDatagramConn) Read(b []byte) (int, error) {
 
 		matched := false
 		for _, aead := range c.candidates {
-			plain, oerr := aead.Open(nil, nonce, ciphertext, nil)
+			plain, oerr := aead.Open(plainDst, nonce, ciphertext, nil)
 			if oerr != nil {
 				continue
 			}
@@ -186,20 +237,30 @@ func (c *serverStealthDatagramConn) Write(p []byte) (int, error) {
 	if pinned == nil {
 		return 0, errors.New("stealth datagram key not yet established")
 	}
-	nonce := make([]byte, chacha20poly1305.NonceSizeX, chacha20poly1305.NonceSizeX+len(p)+chacha20poly1305.Overhead)
-	if _, err := rand.Read(nonce); err != nil {
-		return 0, err
+	return sealPooledDatagram(c.Conn, pinned, &c.noncePrefix, &c.writeCounter, p)
+}
+
+type prependNetConn struct {
+	net.Conn
+	mu    sync.Mutex
+	first []byte
+}
+
+func (p *prependNetConn) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	first := p.first
+	p.first = nil
+	p.mu.Unlock()
+	if first != nil {
+		return copyDatagram(b, first)
 	}
-	pkt := pinned.Seal(nonce, nonce, p, nil)
-	if _, err := c.Conn.Write(pkt); err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return p.Conn.Read(b)
 }
 
 var _ FrameConn = (*sctpFrameConn)(nil)
 
 type sctpFrameConn struct {
+	arq        *visionARQConn
 	assoc      *sctp.Association
 	stream     *sctp.Stream
 	rawConn    net.Conn
@@ -225,6 +286,20 @@ func buildSCTPConfig(dgramConn net.Conn) sctp.Config {
 }
 
 func dialSCTPFrameConn(ctx context.Context, dgramConn net.Conn, localAddr, remoteAddr net.Addr) (*sctpFrameConn, error) {
+	arq, err := dialVisionARQConn(ctx, dgramConn, localAddr, remoteAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &sctpFrameConn{
+		arq:        arq,
+		rawConn:    dgramConn,
+		localAddr:  localAddr,
+		remoteAddr: remoteAddr,
+	}, nil
+}
+
+// dialSCTPFrameConnLegacy dials a legacy v1 SCTP association (used for v1 compatibility tests).
+func dialSCTPFrameConnLegacy(ctx context.Context, dgramConn net.Conn, localAddr, remoteAddr net.Addr) (*sctpFrameConn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -270,7 +345,44 @@ func acceptSCTPFrameConn(ctx context.Context, dgramConn net.Conn, localAddr, rem
 	stop := context.AfterFunc(ctx, func() {
 		_ = dgramConn.SetDeadline(time.Now())
 	})
-	assoc, err := sctp.Server(buildSCTPConfig(dgramConn))
+
+	firstBuf := make([]byte, VisionTCPMaxDatagram)
+	n, err := dgramConn.Read(firstBuf)
+	if err != nil {
+		stop()
+		_ = dgramConn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	firstPkt := firstBuf[:n]
+
+	if isVisionARQHello(firstPkt) {
+		stop()
+		if ctx.Err() != nil {
+			_ = dgramConn.Close()
+			return nil, ctx.Err()
+		}
+		arq, aerr := acceptVisionARQConn(dgramConn, localAddr, remoteAddr, firstPkt)
+		if aerr != nil {
+			_ = dgramConn.Close()
+			return nil, aerr
+		}
+		return &sctpFrameConn{
+			arq:        arq,
+			rawConn:    dgramConn,
+			localAddr:  localAddr,
+			remoteAddr: remoteAddr,
+		}, nil
+	}
+
+	// Backward compatibility: replay the initial datagram into legacy v1 pion/sctp server.
+	prependConn := &prependNetConn{
+		Conn:  dgramConn,
+		first: append([]byte(nil), firstPkt...),
+	}
+	assoc, err := sctp.Server(buildSCTPConfig(prependConn))
 	stop()
 	if err != nil {
 		_ = dgramConn.Close()
@@ -307,6 +419,9 @@ func (f *sctpFrameConn) LocalAddr() net.Addr   { return f.localAddr }
 func (f *sctpFrameConn) RemoteAddr() net.Addr  { return f.remoteAddr }
 
 func (f *sctpFrameConn) WriteFrame(data []byte) error {
+	if f.arq != nil {
+		return f.arq.WriteFrame(data)
+	}
 	if len(data) > MaxFrameBytes {
 		return fmt.Errorf("frame too large: %d > %d", len(data), MaxFrameBytes)
 	}
@@ -341,6 +456,9 @@ func (f *sctpFrameConn) WriteFrame(data []byte) error {
 }
 
 func (f *sctpFrameConn) ReadFrame() ([]byte, error) {
+	if f.arq != nil {
+		return f.arq.ReadFrame()
+	}
 	f.readMu.Lock()
 	defer f.readMu.Unlock()
 
@@ -376,6 +494,10 @@ func (f *sctpFrameConn) ReadFrame() ([]byte, error) {
 func (f *sctpFrameConn) Close() error {
 	var err error
 	f.closeOnce.Do(func() {
+		if f.arq != nil {
+			err = f.arq.Close()
+			return
+		}
 		if f.stream != nil {
 			_ = f.stream.SetDeadline(time.Now())
 		}
