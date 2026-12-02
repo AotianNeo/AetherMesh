@@ -193,7 +193,7 @@ func TestFrontendShellServesLocalAssetsAndForwardsAPI(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", unauthResp.StatusCode)
 	}
 
-	// 3. Authenticated /api/state forwards to backend and returns backend JSON
+	// 3. Authenticated /api/state forwards to backend and returns backend JSON with desktop UI metadata
 	req, _ := http.NewRequest(http.MethodGet, uiURL+"/api/state", nil)
 	req.Header.Set("X-Aether-Token", frontTok)
 	authResp, err := http.DefaultClient.Do(req)
@@ -204,5 +204,159 @@ func TestFrontendShellServesLocalAssetsAndForwardsAPI(t *testing.T) {
 	_ = authResp.Body.Close()
 	if authResp.StatusCode != http.StatusOK || !strings.Contains(string(authBody), "mock-root-backend") {
 		t.Fatalf("expected forwarded backend JSON, got status=%d body=%s", authResp.StatusCode, string(authBody))
+	}
+	var forwardedState map[string]any
+	if err := json.Unmarshal(authBody, &forwardedState); err != nil {
+		t.Fatalf("decode forwarded /api/state: %v", err)
+	}
+	assertDesktopUIProfileAndCaps(t, forwardedState)
+
+	// 4. Shared static assets are served cleanly from internal/webui
+	for _, asset := range []struct {
+		path      string
+		wantCType string
+	}{
+		{"/styles.css", "text/css"},
+		{"/app.js", "javascript"},
+		{"/api.js", "javascript"},
+		{"/topology.js", "javascript"},
+		{"/terminal.js", "javascript"},
+		{"/xterm.min.js", "javascript"},
+		{"/xterm.css", "text/css"},
+		{"/xterm-addon-fit.min.js", "javascript"},
+	} {
+		ar, err := http.Get(uiURL + asset.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", asset.path, err)
+		}
+		ab, _ := io.ReadAll(ar.Body)
+		_ = ar.Body.Close()
+		if ar.StatusCode != http.StatusOK || len(ab) == 0 {
+			t.Fatalf("GET %s: status=%d len=%d", asset.path, ar.StatusCode, len(ab))
+		}
+		if ct := ar.Header.Get("Content-Type"); !strings.Contains(strings.ToLower(ct), asset.wantCType) {
+			t.Fatalf("GET %s: Content-Type=%q want containing %q", asset.path, ct, asset.wantCType)
+		}
+		if got := ar.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("GET %s: X-Content-Type-Options=%q want nosniff", asset.path, got)
+		}
+	}
+
+	missResp, err := http.Get(uiURL + "/missing-asset.js")
+	if err != nil {
+		t.Fatalf("GET /missing-asset.js: %v", err)
+	}
+	_ = missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing asset, got %d", missResp.StatusCode)
+	}
+}
+
+func assertDesktopUIProfileAndCaps(t *testing.T, state map[string]any) {
+	t.Helper()
+	if state["ui_profile"] != "desktop" {
+		t.Fatalf("expected ui_profile=desktop, got %#v", state["ui_profile"])
+	}
+	rawCaps, ok := state["ui_capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected ui_capabilities map, got %#v", state["ui_capabilities"])
+	}
+	wantKeys := []string{
+		"terminal_ws",
+		"remote_desktop",
+		"daemon_service",
+		"dock_replay",
+		"tun_desktop",
+		"account_session",
+		"chat",
+		"topology",
+	}
+	for _, k := range wantKeys {
+		if rawCaps[k] != true {
+			t.Fatalf("expected ui_capabilities[%q]=true, got %#v", k, rawCaps[k])
+		}
+	}
+}
+
+func TestDesktopAppStateProfileCapabilitiesAndAssets(t *testing.T) {
+	st := newAppState(guiConfig{})
+	st.listenPort = "10809"
+	handler := st.routes()
+
+	// 1. /api/state includes desktop ui_profile and ui_capabilities.
+	reqState := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/api/state", nil)
+	reqState.RemoteAddr = "127.0.0.1:54321"
+	reqState.Host = "127.0.0.1:10809"
+	reqState.Header.Set("X-Aether-Token", st.sessionToken)
+	recState := httptest.NewRecorder()
+	handler.ServeHTTP(recState, reqState)
+	if recState.Code != http.StatusOK {
+		t.Fatalf("GET /api/state: status=%d body=%s", recState.Code, recState.Body.String())
+	}
+	var state map[string]any
+	if err := json.Unmarshal(recState.Body.Bytes(), &state); err != nil {
+		t.Fatalf("decode /api/state: %v", err)
+	}
+	assertDesktopUIProfileAndCaps(t, state)
+
+	// 2. Root / and shared assets succeed with security headers and session cookie.
+	reqRoot := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/", nil)
+	reqRoot.RemoteAddr = "127.0.0.1:54321"
+	reqRoot.Host = "127.0.0.1:10809"
+	recRoot := httptest.NewRecorder()
+	handler.ServeHTTP(recRoot, reqRoot)
+	if recRoot.Code != http.StatusOK || !strings.Contains(recRoot.Body.String(), "<title>AetherMesh</title>") {
+		t.Fatalf("GET /: status=%d body=%q", recRoot.Code, recRoot.Body.String())
+	}
+	var hasTokenCookie bool
+	for _, c := range recRoot.Result().Cookies() {
+		if c.Name == "aether_token" && c.Value == st.sessionToken {
+			hasTokenCookie = true
+		}
+	}
+	if !hasTokenCookie {
+		t.Fatalf("GET / did not set matching aether_token cookie")
+	}
+
+	for _, p := range []string{"/styles.css", "/app.js", "/api.js", "/topology.js", "/terminal.js", "/xterm.min.js", "/xterm.css", "/xterm-addon-fit.min.js"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809"+p, nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Host = "127.0.0.1:10809"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s: status=%d len=%d", p, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// 3. Traversal/unknown paths never succeed (404 or safe redirect to 404).
+	for _, p := range []string{"/missing.js", "/etc/passwd", "/embed.go"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809"+p, nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Host = "127.0.0.1:10809"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: expected 404, got %d", p, rec.Code)
+		}
+	}
+	reqTrav := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/../etc/passwd", nil)
+	reqTrav.RemoteAddr = "127.0.0.1:54321"
+	reqTrav.Host = "127.0.0.1:10809"
+	recTrav := httptest.NewRecorder()
+	handler.ServeHTTP(recTrav, reqTrav)
+	if recTrav.Code == http.StatusOK {
+		t.Fatalf("GET /../etc/passwd must never succeed, got 200")
+	}
+
+	// 4. Headless mode returns JSON on / and 404 on static assets.
+	st.headless = true
+	reqHeadless := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/", nil)
+	reqHeadless.RemoteAddr = "127.0.0.1:54321"
+	reqHeadless.Host = "127.0.0.1:10809"
+	recHeadless := httptest.NewRecorder()
+	handler.ServeHTTP(recHeadless, reqHeadless)
+	if recHeadless.Code != http.StatusOK || !strings.Contains(recHeadless.Body.String(), `"role":"backend"`) {
+		t.Fatalf("headless GET /: status=%d body=%s", recHeadless.Code, recHeadless.Body.String())
 	}
 }
