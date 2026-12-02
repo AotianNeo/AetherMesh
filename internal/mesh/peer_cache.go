@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"aethermesh/internal/config"
+	"aethermesh/internal/p2p"
 	"aethermesh/internal/signal"
 	"aethermesh/internal/transport"
 )
@@ -404,35 +405,40 @@ func (n *Node) OnNetworkChanged(preferredIface string) {
 	hasLiveOnActiveIf := false
 	if pref := strings.TrimSpace(preferredIface); pref != "" {
 		if activeIPs := collectInterfaceIPSet(pref); len(activeIPs) > 0 {
-			var stale []*neighborLink
+			var stale []*p2p.Tunnel
 			n.mu.RLock()
 			for _, l := range n.neighbors {
-				if l == nil || l.tunnel == nil {
+				if l == nil {
 					continue
 				}
-				loc := l.tunnel.ConnInfo().LocalCandidate
-				if idx := strings.Index(loc, " ("); idx > 0 {
-					loc = loc[:idx]
-				}
-				host, _, err := net.SplitHostPort(loc)
-				if err != nil {
-					continue
-				}
-				ip := net.ParseIP(strings.Trim(host, "[]"))
-				if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
-					continue
-				}
-				if _, ok := activeIPs[ip.String()]; ok {
-					hasLiveOnActiveIf = true
-				} else {
-					stale = append(stale, l)
+				for _, tun := range l.activeTunnels() {
+					if tun == nil {
+						continue
+					}
+					loc := tun.ConnInfo().LocalCandidate
+					if idx := strings.Index(loc, " ("); idx > 0 {
+						loc = loc[:idx]
+					}
+					host, _, err := net.SplitHostPort(loc)
+					if err != nil {
+						continue
+					}
+					ip := net.ParseIP(strings.Trim(host, "[]"))
+					if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+						continue
+					}
+					if _, ok := activeIPs[ip.String()]; ok {
+						hasLiveOnActiveIf = true
+					} else {
+						stale = append(stale, tun)
+					}
 				}
 			}
 			n.mu.RUnlock()
-			for _, l := range stale {
-				go func(link *neighborLink) {
-					_ = link.tunnel.Close()
-				}(l)
+			for _, tun := range stale {
+				go func(t *p2p.Tunnel) {
+					_ = t.Close()
+				}(tun)
 			}
 		}
 	}
