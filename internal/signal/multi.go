@@ -48,10 +48,11 @@ type multiChannel struct {
 	dedupMu sync.Mutex
 	seen    map[string]time.Time
 
-	recvCh  chan Message
-	readyCh chan struct{}
-	ready   sync.Once
-	wg      sync.WaitGroup
+	recvCh    chan Message
+	readyCh   chan struct{}
+	refreshCh chan struct{}
+	ready     sync.Once
+	wg        sync.WaitGroup
 }
 
 // ConnectMulti dials all signaling URLs concurrently (Happy Eyeballs).
@@ -73,9 +74,10 @@ func ConnectMulti(ctx context.Context, opts MultiOptions) (Channel, error) {
 		cancel:  cancel,
 		conns:   make(map[string]Channel),
 		errs:    make(map[string]string),
-		seen:    make(map[string]time.Time),
-		recvCh:  make(chan Message, 256),
-		readyCh: make(chan struct{}),
+		seen:      make(map[string]time.Time),
+		recvCh:    make(chan Message, 256),
+		readyCh:   make(chan struct{}),
+		refreshCh: make(chan struct{}, 1),
 	}
 
 	// Track whether all initial attempts failed before any succeeded.
@@ -173,6 +175,9 @@ func (m *multiChannel) runWorker(url string, initWg *sync.WaitGroup) {
 			select {
 			case <-m.ctx.Done():
 				return
+			case <-m.refreshCh:
+				backoff = 3 * time.Second
+				continue
 			case <-time.After(backoff):
 			}
 			backoff *= 2
@@ -218,6 +223,8 @@ func (m *multiChannel) runWorker(url string, initWg *sync.WaitGroup) {
 		select {
 		case <-m.ctx.Done():
 			return
+		case <-m.refreshCh:
+			backoff = 3 * time.Second
 		case <-time.After(backoff):
 		}
 	}
@@ -350,6 +357,26 @@ func (m *multiChannel) Send(ctx context.Context, msg Message) error {
 
 func (m *multiChannel) Receive() <-chan Message {
 	return m.recvCh
+}
+
+// RefreshNetwork wakes any disconnected signaling workers from retry backoff and
+// instructs all active sub-channels to rebind/re-probe after a network switch.
+func (m *multiChannel) RefreshNetwork() {
+	select {
+	case m.refreshCh <- struct{}{}:
+	default:
+	}
+	m.mu.RLock()
+	conns := make([]Channel, 0, len(m.conns))
+	for _, ch := range m.conns {
+		conns = append(conns, ch)
+	}
+	m.mu.RUnlock()
+	for _, ch := range conns {
+		if r, ok := ch.(NetworkRefresher); ok {
+			go r.RefreshNetwork()
+		}
+	}
 }
 
 func (m *multiChannel) Close() error {

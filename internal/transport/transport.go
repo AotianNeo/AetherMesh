@@ -28,9 +28,30 @@ const (
 	MaxFrameBytes       = 16 * 1024 * 1024
 	linkMagic           = "AEM1"
 	maxRouteIDLen       = 128
-	defaultDialTimeout  = 3 * time.Second
+	defaultDialTimeout    = 3 * time.Second
 	defaultVisionTCPDelay = 2500 * time.Millisecond
 )
+
+var (
+	preferredPhysIfMu sync.RWMutex
+	preferredPhysIf   string
+)
+
+// SetPreferredPhysicalInterface records the OS-reported active non-VPN physical
+// network interface (e.g., "rmnet_data3" on 5G or "wlan0" on Wi-Fi) so raw-socket
+// transports bypass VPN TUN overlays and Android's empty main routing table.
+func SetPreferredPhysicalInterface(name string) {
+	preferredPhysIfMu.Lock()
+	preferredPhysIf = strings.TrimSpace(name)
+	preferredPhysIfMu.Unlock()
+}
+
+// PreferredPhysicalInterface returns the last OS-reported active physical interface.
+func PreferredPhysicalInterface() string {
+	preferredPhysIfMu.RLock()
+	defer preferredPhysIfMu.RUnlock()
+	return preferredPhysIf
+}
 
 var ErrVisionTCPNotSupported = errors.New("visiontcp not supported on this platform or privilege level")
 

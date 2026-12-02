@@ -48,6 +48,13 @@ type Channel interface {
 	Close() error
 }
 
+// NetworkRefresher is optionally implemented by signaling channels that can
+// rebind sockets and refresh bootstrap discovery immediately on network switches
+// (e.g. mobile Wi-Fi <-> 5G handover).
+type NetworkRefresher interface {
+	RefreshNetwork()
+}
+
 // Options configures a signaling channel.
 type Options struct {
 	URL   string

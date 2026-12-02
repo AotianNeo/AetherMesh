@@ -912,6 +912,10 @@ func (l *lanChannel) Receive() <-chan Message {
 	return l.recvCh
 }
 
+func (l *lanChannel) RefreshNetwork() {
+	l.sendBeacon()
+}
+
 func (l *lanChannel) Close() error {
 	l.mu.Lock()
 	if l.closed {

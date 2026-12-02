@@ -11,10 +11,14 @@ import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -28,6 +32,7 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -35,11 +40,16 @@ import java.io.File;
 import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
@@ -66,6 +76,10 @@ public class MainActivity extends Activity {
     private String pendingVpnConfigJson;
     private boolean pageLoaded = false;
     private boolean pendingAutoSetupVpn = false;
+    private ConnectivityManager.NetworkCallback physicalNetCallback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingNetworkRefreshTask;
+    private volatile String lastNetworkSignature = "";
 
     public static void dispatchVpnEvent(boolean ok, String message) {
         MainActivity act = currentActivity.get();
@@ -145,7 +159,14 @@ public class MainActivity extends Activity {
                         + "<div style='color:#8b93a7;font-size:13px;margin-top:8px;'>正在启动加密传输与 VPN 引擎...</div></div></body></html>",
                 "text/html", "utf-8", null);
 
+        registerPhysicalNetworkMonitor();
         new Thread(this::startEngineAndLoadUI, "aethermesh-boot").start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        unregisterPhysicalNetworkMonitor();
+        super.onDestroy();
     }
 
     @Override
@@ -458,6 +479,7 @@ public class MainActivity extends Activity {
     private void startEngineAndLoadUI() {
         try {
             ensureEngineStarted();
+            scheduleNetworkRefresh(true);
             runOnUiThread(() -> {
                 CookieManager cm = CookieManager.getInstance();
                 cm.setAcceptCookie(true);
@@ -535,27 +557,294 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String collectActiveDnsServers() {
-        List<String> list = new ArrayList<>();
+    private static class NetworkSnapshot {
+        final List<String> dnsServers = new ArrayList<>();
+        String ifaceName = "";
+        String transport = "";
+
+        String signature() {
+            return ifaceName + "|" + transport + "|" + String.join(",", dnsServers);
+        }
+    }
+
+    private static boolean isVirtualTunnelIface(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        String lower = name.toLowerCase(Locale.US);
+        return lower.startsWith("tun")
+                || lower.startsWith("utun")
+                || lower.startsWith("wg")
+                || lower.startsWith("tailscale")
+                || lower.startsWith("meta")
+                || lower.startsWith("ppp")
+                || lower.startsWith("dummy")
+                || lower.equals("lo");
+    }
+
+    private static boolean isFilteredVpnOrFakeDns(InetAddress addr) {
+        if (addr == null || addr.isAnyLocalAddress() || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress() || addr.isMulticastAddress()) {
+            return true;
+        }
+        if (addr instanceof Inet4Address) {
+            byte[] b = addr.getAddress();
+            int b0 = b[0] & 0xff;
+            int b1 = b[1] & 0xff;
+            int b2 = b[2] & 0xff;
+            // Exclude RFC2544 / Fake-IP benchmark range (198.18.0.0/15)
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) {
+                return true;
+            }
+            // Exclude common third-party TUN virtual DNS (172.19.0.x) and internal Mesh DNS (10.24.0.x)
+            if (b0 == 172 && b1 == 19 && b2 == 0) {
+                return true;
+            }
+            if (b0 == 10 && b1 == 24 && b2 == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeDnsHost(InetAddress addr) {
+        String host = addr.getHostAddress();
+        if (host == null) {
+            return "";
+        }
+        int pct = host.indexOf('%');
+        if (pct > 0) {
+            host = host.substring(0, pct);
+        }
+        return host.trim();
+    }
+
+    private static String transportLabel(NetworkCapabilities nc) {
+        if (nc == null) {
+            return "";
+        }
+        if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            return "wifi";
+        }
+        if (nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+            return "cellular";
+        }
+        if (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            return "ethernet";
+        }
+        return "";
+    }
+
+    @SuppressWarnings("deprecation")
+    private NetworkSnapshot collectPhysicalNetworkSnapshot() {
+        NetworkSnapshot snap = new NetworkSnapshot();
+        Set<String> dnsOrdered = new LinkedHashSet<>();
         try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm != null) {
-                Network active = cm.getActiveNetwork();
-                if (active != null) {
-                    LinkProperties lp = cm.getLinkProperties(active);
-                    if (lp != null) {
-                        for (InetAddress addr : lp.getDnsServers()) {
-                            String host = addr.getHostAddress();
-                            if (host != null && !host.isEmpty()) {
-                                list.add(host);
-                            }
+            ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                return snap;
+            }
+            Network active = cm.getActiveNetwork();
+            Network[] all = cm.getAllNetworks();
+            List<Network> candidates = new ArrayList<>();
+            if (all != null) {
+                for (Network n : all) {
+                    if (n != null) {
+                        candidates.add(n);
+                    }
+                }
+            }
+            if (active != null && !candidates.contains(active)) {
+                candidates.add(active);
+            }
+
+            Network bestNet = null;
+            LinkProperties bestLp = null;
+            NetworkCapabilities bestNc = null;
+            int bestScore = -1;
+
+            List<LinkProperties> secondaryLps = new ArrayList<>();
+            for (Network n : candidates) {
+                NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                LinkProperties lp = cm.getLinkProperties(n);
+                if (nc == null || lp == null) {
+                    continue;
+                }
+                if (nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                        || !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        || !nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                String ifName = lp.getInterfaceName();
+                if (isVirtualTunnelIface(ifName)) {
+                    continue;
+                }
+                int score = 0;
+                if (nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    score += 50;
+                }
+                if (n.equals(active)) {
+                    score += 40;
+                }
+                if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    score += 30;
+                } else if (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    score += 25;
+                } else if (nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    score += 20;
+                }
+                if (score > bestScore) {
+                    if (bestLp != null) {
+                        secondaryLps.add(bestLp);
+                    }
+                    bestScore = score;
+                    bestNet = n;
+                    bestLp = lp;
+                    bestNc = nc;
+                } else {
+                    secondaryLps.add(lp);
+                }
+            }
+
+            if (bestNet != null && bestLp != null) {
+                if (bestLp.getInterfaceName() != null) {
+                    snap.ifaceName = bestLp.getInterfaceName();
+                }
+                snap.transport = transportLabel(bestNc);
+                for (InetAddress addr : bestLp.getDnsServers()) {
+                    if (!isFilteredVpnOrFakeDns(addr)) {
+                        String host = normalizeDnsHost(addr);
+                        if (!host.isEmpty()) {
+                            dnsOrdered.add(host);
                         }
                     }
                 }
             }
+            for (LinkProperties lp : secondaryLps) {
+                for (InetAddress addr : lp.getDnsServers()) {
+                    if (!isFilteredVpnOrFakeDns(addr)) {
+                        String host = normalizeDnsHost(addr);
+                        if (!host.isEmpty()) {
+                            dnsOrdered.add(host);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "collectPhysicalNetworkSnapshot failed: " + e.getMessage());
+        }
+        snap.dnsServers.addAll(dnsOrdered);
+        return snap;
+    }
+
+    private String collectActiveDnsServers() {
+        return String.join(",", collectPhysicalNetworkSnapshot().dnsServers);
+    }
+
+    private void registerPhysicalNetworkMonitor() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null || physicalNetCallback != null) {
+                return;
+            }
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            physicalNetCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    scheduleNetworkRefresh(true);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    scheduleNetworkRefresh(true);
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+                    scheduleNetworkRefresh(false);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
+                    scheduleNetworkRefresh(false);
+                }
+            };
+            cm.registerNetworkCallback(req, physicalNetCallback);
+        } catch (Exception e) {
+            Log.w(TAG, "registerPhysicalNetworkMonitor failed: " + e.getMessage());
+        }
+    }
+
+    private void unregisterPhysicalNetworkMonitor() {
+        try {
+            if (pendingNetworkRefreshTask != null) {
+                mainHandler.removeCallbacks(pendingNetworkRefreshTask);
+                pendingNetworkRefreshTask = null;
+            }
+            ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null && physicalNetCallback != null) {
+                cm.unregisterNetworkCallback(physicalNetCallback);
+                physicalNetCallback = null;
+            }
         } catch (Exception ignored) {
         }
-        return String.join(",", list);
+    }
+
+    private void scheduleNetworkRefresh(boolean force) {
+        mainHandler.post(() -> {
+            if (pendingNetworkRefreshTask != null) {
+                mainHandler.removeCallbacks(pendingNetworkRefreshTask);
+            }
+            pendingNetworkRefreshTask = () -> new Thread(() -> pushNetworkRefreshToEngine(force), "aether-net-refresh").start();
+            mainHandler.postDelayed(pendingNetworkRefreshTask, 650);
+        });
+    }
+
+    private void pushNetworkRefreshToEngine(boolean force) {
+        String tok = sessionToken;
+        if (tok == null || tok.isEmpty()) {
+            return;
+        }
+        NetworkSnapshot snap = collectPhysicalNetworkSnapshot();
+        String sig = snap.signature();
+        if (!force && sig.equals(lastNetworkSignature)) {
+            return;
+        }
+        HttpURLConnection conn = null;
+        try {
+            JSONObject body = new JSONObject();
+            JSONArray dnsArr = new JSONArray();
+            for (String s : snap.dnsServers) {
+                dnsArr.put(s);
+            }
+            body.put("dns", dnsArr);
+            body.put("interface", snap.ifaceName);
+            body.put("transport", snap.transport);
+
+            conn = (HttpURLConnection) new URL(BASE_URL + "/api/network/refresh").openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(1500);
+            conn.setReadTimeout(2500);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("X-Aether-Token", tok);
+            conn.getOutputStream().write(body.toString().getBytes(StandardCharsets.UTF_8));
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                lastNetworkSignature = sig;
+            }
+            Log.i(TAG, "network refresh sent: iface=" + snap.ifaceName + " transport=" + snap.transport
+                    + " dns_count=" + snap.dnsServers.size() + " http=" + code);
+        } catch (Exception e) {
+            Log.w(TAG, "network refresh failed: " + e.getMessage());
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 
     @Override
@@ -674,6 +963,7 @@ public class MainActivity extends Activity {
                     return out.toString();
                 }
                 ensureEngineStarted(true, true);
+                scheduleNetworkRefresh(true);
                 out.put("ok", engineRunningAsRoot);
                 out.put("su_present", true);
                 out.put("running_as_root", engineRunningAsRoot);
@@ -697,6 +987,7 @@ public class MainActivity extends Activity {
             try {
                 prefs().edit().putBoolean(KEY_PREFER_ROOT, false).apply();
                 ensureEngineStarted(true, false);
+                scheduleNetworkRefresh(true);
                 out.put("ok", true);
                 out.put("running_as_root", engineRunningAsRoot);
                 out.put("visiontcp_supported", engineVisionTcpSupported);

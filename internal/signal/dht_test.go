@@ -70,10 +70,61 @@ func TestParseDHTListenPortAndFixedBind(t *testing.T) {
 }
 
 func TestDHTCachePathTempFallback(t *testing.T) {
+	t.Setenv("AETHERMESH_DATA_DIR", "")
 	t.Setenv("HOME", "")
 	p := dhtCachePath()
 	wantPrefix := filepath.Clean(os.TempDir())
 	if !strings.HasPrefix(p, wantPrefix) || !strings.HasSuffix(p, "aethermesh-dht-cache.json") {
 		t.Fatalf("unexpected fallback dhtCachePath: %q (want under %q)", p, wantPrefix)
+	}
+
+	dataDir := t.TempDir()
+	t.Setenv("AETHERMESH_DATA_DIR", dataDir)
+	if got := dhtCachePath(); got != filepath.Join(dataDir, "dht-cache.json") {
+		t.Fatalf("expected dataDir dht-cache.json, got %q", got)
+	}
+}
+
+func TestDHTFiltersPoisonedFakeIPsAndRebindsOnRefresh(t *testing.T) {
+	poisoned := []string{"198.18.0.128", "198.19.1.5", "10.24.1.2", "172.19.0.2", "192.168.1.1", "100.64.0.1", "127.0.0.1"}
+	for _, s := range poisoned {
+		if isUsablePublicDHTIP(net.ParseIP(s), false) {
+			t.Fatalf("expected %s to be rejected as non-public/poisoned DHT IP", s)
+		}
+	}
+	if !isUsablePublicDHTIP(net.ParseIP("87.98.162.88"), false) {
+		t.Fatalf("expected public IPv4 to be accepted")
+	}
+	if !isUsablePublicDHTIP(net.ParseIP("2606:4700:4700::1111"), false) {
+		t.Fatalf("expected public IPv6 to be accepted")
+	}
+	if got := resolveBootstrapAddrs("198.18.0.128:6881"); len(got) != 0 {
+		t.Fatalf("expected Fake-IP literal to be rejected, got %+v", got)
+	}
+
+	t.Setenv("AETHER_DHT_PORT", "")
+	ch, err := connectDHT(context.Background(), Options{
+		URL:   "dht://127.0.0.1:6881",
+		Room:  "dht-refresh-room",
+		Token: "dht-refresh-token",
+	})
+	if err != nil {
+		t.Fatalf("connectDHT: %v", err)
+	}
+	defer ch.Close()
+
+	dc := ch.(*dhtChannel)
+	dc.registerPeer(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 9528})
+	oldConn := dc.getConn()
+	dc.RefreshNetwork()
+	newConn := dc.getConn()
+	if newConn == nil || newConn == oldConn {
+		t.Fatalf("expected RefreshNetwork to rebind ephemeral UDP socket")
+	}
+	dc.mu.RLock()
+	discLen := len(dc.discovered)
+	dc.mu.RUnlock()
+	if discLen != 0 {
+		t.Fatalf("expected stale discovered peers to be cleared on RefreshNetwork, got %d", discLen)
 	}
 }

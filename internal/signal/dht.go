@@ -48,12 +48,14 @@ type dhtNode struct {
 }
 
 type dhtChannel struct {
-	opts      Options
-	codec     *codec
-	conn      *net.UDPConn
-	myID      [20]byte
-	recvCh    chan Message
-	startedAt time.Time
+	opts       Options
+	codec      *codec
+	listenPort int
+	connMu     sync.RWMutex
+	conn       *net.UDPConn
+	myID       [20]byte
+	recvCh     chan Message
+	startedAt  time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -82,6 +84,9 @@ func activeDHTInfoHashes(room, token string) [][20]byte {
 }
 
 func dhtCachePath() string {
+	if dataDir := strings.TrimSpace(os.Getenv("AETHERMESH_DATA_DIR")); dataDir != "" {
+		return filepath.Join(dataDir, "dht-cache.json")
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return filepath.Join(os.TempDir(), "aethermesh-dht-cache.json")
@@ -89,8 +94,15 @@ func dhtCachePath() string {
 	return filepath.Join(home, ".aethermesh", "dht-cache.json")
 }
 
-func loadDHTCache() []string {
-	p := dhtCachePath()
+func legacyDHTCachePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".aethermesh", "dht-cache.json")
+}
+
+func loadDHTCacheFrom(p string) []string {
 	if p == "" {
 		return nil
 	}
@@ -103,6 +115,96 @@ func loadDHTCache() []string {
 		return nil
 	}
 	return addrs
+}
+
+func loadDHTCache() []string {
+	p := dhtCachePath()
+	addrs := loadDHTCacheFrom(p)
+	if len(addrs) == 0 {
+		if leg := legacyDHTCachePath(); leg != "" && leg != p {
+			addrs = loadDHTCacheFrom(leg)
+		}
+	}
+	return addrs
+}
+
+var cleanPublicDNSServers = []string{
+	"223.5.5.5:53",
+	"119.29.29.29:53",
+	"1.1.1.1:53",
+	"8.8.8.8:53",
+	"[2400:3200::1]:53",
+	"[2606:4700:4700::1111]:53",
+}
+
+func isBenchmarkOrOverlayIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Reject RFC 2544 benchmark / VPN Fake-IP (198.18.0.0/15) and mesh overlay (10.24.0.0/16).
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return true
+		}
+		if v4[0] == 10 && v4[1] == 24 {
+			return true
+		}
+	}
+	return false
+}
+
+func isUsablePublicDHTIP(ip net.IP, allowPrivate bool) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	if isBenchmarkOrOverlayIP(ip) {
+		return false
+	}
+	if allowPrivate {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Reject CGNAT 100.64.0.0/10 and reserved/zero ranges.
+		if v4[0] == 0 || (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) {
+			return false
+		}
+	}
+	return true
+}
+
+func filterCleanPublicIPs(ips []net.IP) []net.IP {
+	var out []net.IP
+	for _, ip := range ips {
+		if isUsablePublicDHTIP(ip, false) {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func resolveViaCleanPublicDNS(host string) []net.IP {
+	dialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
+	for _, srv := range cleanPublicDNSServers {
+		res := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, srv)
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ips, err := res.LookupIP(ctx, "ip", host)
+		cancel()
+		if err != nil || len(ips) == 0 {
+			continue
+		}
+		if clean := filterCleanPublicIPs(ips); len(clean) > 0 {
+			return clean
+		}
+	}
+	return nil
 }
 
 func saveDHTCache(addrs []string) {
@@ -126,7 +228,7 @@ func resolveBootstrapAddrs(hostPort string) []*net.UDPAddr {
 	}
 	host, portStr, err := net.SplitHostPort(hostPort)
 	if err != nil {
-		if ua, rErr := net.ResolveUDPAddr("udp", hostPort); rErr == nil {
+		if ua, rErr := net.ResolveUDPAddr("udp", hostPort); rErr == nil && isUsablePublicDHTIP(ua.IP, true) {
 			return []*net.UDPAddr{ua}
 		}
 		return nil
@@ -136,11 +238,23 @@ func resolveBootstrapAddrs(hostPort string) []*net.UDPAddr {
 		return nil
 	}
 	if ip := net.ParseIP(host); ip != nil {
+		if !isUsablePublicDHTIP(ip, true) {
+			return nil
+		}
 		return []*net.UDPAddr{{IP: ip, Port: port}}
 	}
-	ips, err := net.LookupIP(host)
-	if err != nil || len(ips) == 0 {
-		if ua, rErr := net.ResolveUDPAddr("udp", hostPort); rErr == nil {
+	rawIPs, err := net.LookupIP(host)
+	var ips []net.IP
+	if err == nil && len(rawIPs) > 0 {
+		ips = filterCleanPublicIPs(rawIPs)
+	}
+	if len(ips) == 0 {
+		// System/VPN DNS returned either an error or poisoned Fake-IPs (e.g. 198.18.x.x);
+		// fall back to direct public DNS lookup to bypass Fake-IP poisoning.
+		ips = resolveViaCleanPublicDNS(host)
+	}
+	if len(ips) == 0 {
+		if ua, rErr := net.ResolveUDPAddr("udp", hostPort); rErr == nil && isUsablePublicDHTIP(ua.IP, false) {
 			return []*net.UDPAddr{ua}
 		}
 		return nil
@@ -202,6 +316,7 @@ func connectDHT(ctx context.Context, opts Options) (Channel, error) {
 	d := &dhtChannel{
 		opts:         opts,
 		codec:        c,
+		listenPort:   listenPort,
 		conn:         udpConn,
 		myID:         myID,
 		recvCh:       make(chan Message, 128),
@@ -300,16 +415,79 @@ func (d *dhtChannel) Send(ctx context.Context, msg Message) error {
 
 	for _, tgt := range targets {
 		pkt := d.buildPutPacket(wrapped, tgt.token)
-		_, _ = d.conn.WriteToUDP(pkt, tgt.addr)
+		d.writeUDP(pkt, tgt.addr)
 	}
 	return nil
+}
+
+func (d *dhtChannel) getConn() *net.UDPConn {
+	d.connMu.RLock()
+	c := d.conn
+	d.connMu.RUnlock()
+	return c
+}
+
+func (d *dhtChannel) writeUDP(pkt []byte, addr *net.UDPAddr) {
+	if addr == nil {
+		return
+	}
+	if c := d.getConn(); c != nil {
+		_, _ = c.WriteToUDP(pkt, addr)
+	}
+}
+
+func (d *dhtChannel) rebindConn() {
+	if d.ctx.Err() != nil {
+		return
+	}
+	newConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: d.listenPort})
+	if err != nil {
+		newConn, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: d.listenPort})
+	}
+	if err != nil {
+		return
+	}
+	d.connMu.Lock()
+	if d.ctx.Err() != nil {
+		d.connMu.Unlock()
+		_ = newConn.Close()
+		return
+	}
+	old := d.conn
+	d.conn = newConn
+	d.connMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+}
+
+// RefreshNetwork rebinds the ephemeral DHT UDP socket on network switches,
+// clears stale NAT peer mappings, re-resolves bootstrap routers, and re-queries immediately.
+func (d *dhtChannel) RefreshNetwork() {
+	if d.ctx.Err() != nil {
+		return
+	}
+	if d.listenPort == 0 {
+		d.rebindConn()
+	}
+	d.mu.Lock()
+	d.discovered = make(map[string]*net.UDPAddr)
+	d.tokens = make(map[string][]byte)
+	d.startedAt = time.Now()
+	d.mu.Unlock()
+
+	d.refreshBootstrapRouters()
+	d.queryAllHashes()
 }
 
 func (d *dhtChannel) Receive() <-chan Message { return d.recvCh }
 
 func (d *dhtChannel) Close() error {
 	d.cancel()
-	return d.conn.Close()
+	if c := d.getConn(); c != nil {
+		return c.Close()
+	}
+	return nil
 }
 
 func (d *dhtChannel) refreshBootstrapRouters() {
@@ -350,13 +528,14 @@ func (d *dhtChannel) crawlLoop() {
 			d.mu.RLock()
 			discCount := len(d.discovered)
 			nodeCount := len(d.routingNodes)
+			startedAt := d.startedAt
 			d.mu.RUnlock()
 			if (discCount == 0 || nodeCount < 6) && time.Since(lastRefresh) >= 20*time.Second {
 				lastRefresh = time.Now()
 				go d.refreshBootstrapRouters()
 			}
 			interval := 15 * time.Second
-			if discCount == 0 && time.Since(d.startedAt) < 60*time.Second {
+			if discCount == 0 && time.Since(startedAt) < 60*time.Second {
 				interval = 5 * time.Second
 			}
 			if time.Since(lastQuery) >= interval-100*time.Millisecond {
@@ -412,7 +591,7 @@ func (d *dhtChannel) queryAllHashes() {
 			},
 		})
 		for _, nd := range nodes[:limit] {
-			_, _ = d.conn.WriteToUDP(pkt, nd.addr)
+			d.writeUDP(pkt, nd.addr)
 		}
 	}
 }
@@ -420,10 +599,22 @@ func (d *dhtChannel) queryAllHashes() {
 func (d *dhtChannel) readLoop() {
 	buf := make([]byte, 65535)
 	for {
-		n, remote, err := d.conn.ReadFromUDP(buf)
+		c := d.getConn()
+		if c == nil {
+			if d.ctx.Err() != nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		n, remote, err := c.ReadFromUDP(buf)
 		if err != nil {
 			if d.ctx.Err() != nil {
 				return
+			}
+			// Socket may have been rebound by RefreshNetwork(); loop onto new conn.
+			if d.getConn() == c {
+				time.Sleep(25 * time.Millisecond)
 			}
 			continue
 		}
@@ -469,7 +660,7 @@ func (d *dhtChannel) handlePacket(raw []byte, remote *net.UDPAddr) {
 				"id": string(d.myID[:]),
 			},
 		})
-		_, _ = d.conn.WriteToUDP(resp, remote)
+		d.writeUDP(resp, remote)
 
 	case "r":
 		r, _ := dict["r"].(map[string]any)
@@ -519,7 +710,7 @@ func (d *dhtChannel) announceToNode(remote *net.UDPAddr, token []byte) {
 				"token":        string(token),
 			},
 		})
-		_, _ = d.conn.WriteToUDP(pkt, remote)
+		d.writeUDP(pkt, remote)
 	}
 }
 
@@ -540,7 +731,7 @@ func (d *dhtChannel) registerPeer(ua *net.UDPAddr) {
 
 	if !exists && len(annEnc) > 0 {
 		pkt := d.buildPutPacket(string(annEnc), tok)
-		_, _ = d.conn.WriteToUDP(pkt, ua)
+		d.writeUDP(pkt, ua)
 	}
 }
 
@@ -563,6 +754,9 @@ func (d *dhtChannel) ingestCompactNodes(raw []byte, stride, ipLen int) {
 			continue
 		}
 		ip := net.IP(append([]byte(nil), ipBytes...))
+		if !isUsablePublicDHTIP(ip, d.explicitBootstrap != "") {
+			continue
+		}
 		ua := &net.UDPAddr{IP: ip, Port: port}
 		k := ua.String()
 		if _, exists := d.routingNodes[k]; !exists && len(d.routingNodes) < 192 {
@@ -580,9 +774,10 @@ func (d *dhtChannel) ingestCompactNodes(raw []byte, stride, ipLen int) {
 			cacheList = append(cacheList, k)
 		}
 	}
+	startedAt := d.startedAt
 	d.mu.Unlock()
 
-	if len(newlyAdded) > 0 && time.Since(d.startedAt) < 35*time.Second && (discCount == 0 || time.Since(d.startedAt) < 12*time.Second) {
+	if len(newlyAdded) > 0 && time.Since(startedAt) < 35*time.Second && (discCount == 0 || time.Since(startedAt) < 12*time.Second) {
 		hashes := activeDHTInfoHashes(d.opts.Room, d.opts.Token)
 		for _, ih := range hashes {
 			pkt := bencodeEncode(map[string]any{
@@ -596,7 +791,7 @@ func (d *dhtChannel) ingestCompactNodes(raw []byte, stride, ipLen int) {
 				},
 			})
 			for _, ua := range newlyAdded {
-				_, _ = d.conn.WriteToUDP(pkt, ua)
+				d.writeUDP(pkt, ua)
 			}
 		}
 	}
