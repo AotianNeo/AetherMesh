@@ -72,7 +72,7 @@ func filterPublicDirectAddrs(addrs []string) []string {
 			if !isPublicRoutableIP(v4) {
 				continue
 			}
-		} else if ip.IsPrivate() {
+		} else if ip.IsPrivate() || isDeprecatedSiteLocalIPv6(ip) {
 			continue
 		}
 		if _, ok := seen[a]; !ok {
@@ -140,6 +140,7 @@ func (n *Node) preloadPeerCache() []string {
 	if json.Unmarshal(raw, &entries) != nil || len(entries) == 0 {
 		return nil
 	}
+	hasGlobalV6 := hostHasGlobalIPv6()
 	var dialTargets []string
 	seen := make(map[string]struct{})
 	n.mu.Lock()
@@ -158,6 +159,9 @@ func (n *Node) preloadPeerCache() []string {
 			n.recordPeerMetaWithHiddenLocked(ent.RouteID, "", "", false, true, false, ent.EncMeta, nil)
 		}
 		for _, a := range ent.DirectAddrs {
+			if isUnreachableSeedIPv6(a, hasGlobalV6) {
+				continue
+			}
 			if _, ok := seen[a]; !ok {
 				seen[a] = struct{}{}
 				dialTargets = append(dialTargets, a)
@@ -209,15 +213,18 @@ func (n *Node) dialDirectBootstrap(ctx context.Context, rawAddr string, forceRep
 		linkKey = keys[0]
 	}
 
+	dialMode := n.transportMode
 	visionAddr := ""
 	visionPort := 0
-	if port < 65535 {
+	if dialMode == transport.ModeWebRTC {
+		dialMode = transport.ModeTCP
+	} else if port < 65535 {
 		visionPort = port + 1
 		visionAddr = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(visionPort))
 	}
 
 	fc, remoteID, err := transport.DialAuto(ctx, addr, visionAddr, transport.DialOptions{
-		Mode:          n.transportMode,
+		Mode:          dialMode,
 		LocalRouteID:  n.cfg.NodeID,
 		LinkKey:       linkKey,
 		VisionTCPPort: visionPort,
@@ -232,12 +239,17 @@ func (n *Node) dialDirectBootstrap(ctx context.Context, rawAddr string, forceRep
 	}
 	if !forceReplace {
 		n.mu.RLock()
-		_, already := n.neighbors[remoteID]
+		existing, already := n.neighbors[remoteID]
 		n.mu.RUnlock()
 		if already {
-			_ = fc.Close()
-			return remoteID, nil
+			if n.transportMode != transport.ModeWebRTC || (existing != nil && existing.tunnel != nil && existing.tunnel.ConnInfo().Transport == "webrtc") {
+				_ = fc.Close()
+				return remoteID, nil
+			}
 		}
+	}
+	if n.transportMode == transport.ModeWebRTC {
+		return n.bootstrapWebRTCViaSeed(ctx, fc, remoteID, addr, forceReplace)
 	}
 	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
 	n.registerNeighbor(remoteID, tunnel)
@@ -245,7 +257,19 @@ func (n *Node) dialDirectBootstrap(ctx context.Context, rawAddr string, forceRep
 	return remoteID, nil
 }
 
+func isUnreachableSeedIPv6(raw string, hasGlobalV6 bool) bool {
+	ip, _, _, ok := parseCandidateHostIP(raw)
+	if !ok || ip == nil || ip.To4() != nil {
+		return false
+	}
+	if isDeprecatedSiteLocalIPv6(ip) {
+		return true
+	}
+	return !hasGlobalV6 && !ip.IsLoopback()
+}
+
 func (n *Node) collectSeedAddresses() []string {
+	hasGlobalV6 := hostHasGlobalIPv6()
 	seen := make(map[string]struct{})
 	var out []string
 	push := func(raw string) {
@@ -267,12 +291,16 @@ func (n *Node) collectSeedAddresses() []string {
 			continue
 		}
 		for _, a := range filterPublicDirectAddrs(rec.directAddrs) {
-			push(a)
+			if !isUnreachableSeedIPv6(a, hasGlobalV6) {
+				push(a)
+			}
 		}
 	}
 	n.mu.RUnlock()
 	for _, a := range n.preloadPeerCache() {
-		push(a)
+		if !isUnreachableSeedIPv6(a, hasGlobalV6) {
+			push(a)
+		}
 	}
 	return out
 }
@@ -284,6 +312,9 @@ func (n *Node) dialSeedAddresses(addrs []string) {
 func (n *Node) dialSeedAddressesForce(addrs []string, forceReplace bool) {
 	if len(addrs) == 0 {
 		return
+	}
+	if forceReplace {
+		n.resetDialFilterBackoff()
 	}
 	baseCtx := n.ctx
 	if baseCtx == nil {
@@ -299,6 +330,9 @@ func (n *Node) dialSeedAddressesForce(addrs []string, forceReplace bool) {
 			continue
 		}
 		seen[a] = struct{}{}
+		if !forceReplace && n.transportMode == transport.ModeWebRTC && !n.shouldDialWebRTCSeed(a) {
+			continue
+		}
 		// Deduplicate concurrent bootstrap dials to the same seed address so rapid
 		// handover events never race and kick each other's newly established links.
 		dialKey := "seed:" + a
@@ -318,7 +352,11 @@ func (n *Node) dialSeedAddressesForce(addrs []string, forceReplace bool) {
 				n.mu.Unlock()
 				close(done)
 			}()
-			ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
+			timeout := 8 * time.Second
+			if n.transportMode == transport.ModeWebRTC {
+				timeout = webrtcBootstrapTimeout
+			}
+			ctx, cancel := context.WithTimeout(baseCtx, timeout)
 			defer cancel()
 			if _, err := n.dialDirectBootstrap(ctx, targetAddr, forceReplace); err != nil {
 				log.Printf("[mesh:%s] bootstrap dial %s failed: %v", n.cfg.NodeID, targetAddr, err)
@@ -362,6 +400,7 @@ func collectInterfaceIPSet(ifName string) map[string]struct{} {
 // known public seed endpoints only if not already connected on the active interface.
 func (n *Node) OnNetworkChanged(preferredIface string) {
 	transport.SetPreferredPhysicalInterface(preferredIface)
+	n.resetDialFilterBackoff()
 	hasLiveOnActiveIf := false
 	if pref := strings.TrimSpace(preferredIface); pref != "" {
 		if activeIPs := collectInterfaceIPSet(pref); len(activeIPs) > 0 {
@@ -372,6 +411,9 @@ func (n *Node) OnNetworkChanged(preferredIface string) {
 					continue
 				}
 				loc := l.tunnel.ConnInfo().LocalCandidate
+				if idx := strings.Index(loc, " ("); idx > 0 {
+					loc = loc[:idx]
+				}
 				host, _, err := net.SplitHostPort(loc)
 				if err != nil {
 					continue
