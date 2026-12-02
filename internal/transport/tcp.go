@@ -50,6 +50,7 @@ func DialTCP(ctx context.Context, addr string, opts DialOptions) (FrameConn, str
 	d := net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 15 * time.Second,
+		Control:   BindDialerToPreferredInterface,
 	}
 	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {

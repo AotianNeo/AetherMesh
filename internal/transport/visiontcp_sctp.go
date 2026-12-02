@@ -313,7 +313,7 @@ func (f *sctpFrameConn) WriteFrame(data []byte) error {
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
 
-	_ = f.stream.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	_ = f.stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	defer func() { _ = f.stream.SetWriteDeadline(time.Time{}) }()
 
 	if len(data) == 0 {

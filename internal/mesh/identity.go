@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/hkdf"
 	"aethermesh/internal/config"
@@ -38,6 +39,7 @@ var curve25519P = func() *big.Int {
 
 // DeviceIdentity holds the node's persistent Ed25519 identity keypair.
 type DeviceIdentity struct {
+	mu   sync.RWMutex
 	Priv ed25519.PrivateKey
 	Pub  ed25519.PublicKey
 }
@@ -192,13 +194,37 @@ func (id *DeviceIdentity) RouteID() string {
 	return DeriveIdentityRouteID(id.Pub)
 }
 
+// HasPrivateKey reports whether this identity holds an active Ed25519 private key.
+func (id *DeviceIdentity) HasPrivateKey() bool {
+	if id == nil {
+		return false
+	}
+	id.mu.RLock()
+	ok := len(id.Priv) == ed25519.PrivateKeySize
+	id.mu.RUnlock()
+	return ok
+}
+
+// SignTranscriptBase64 signs a domain-separated transcript while holding the
+// identity read lock so concurrent Wipe() during shutdown never data-races.
+func (id *DeviceIdentity) SignTranscriptBase64(domain string, parts ...[]byte) (string, error) {
+	if id == nil {
+		return "", errors.New("invalid ed25519 private key")
+	}
+	id.mu.RLock()
+	defer id.mu.RUnlock()
+	return SignTranscriptBase64(id.Priv, domain, parts...)
+}
+
 // Wipe zeroes the private key bytes held in memory.
 func (id *DeviceIdentity) Wipe() {
 	if id == nil {
 		return
 	}
+	id.mu.Lock()
 	clear(id.Priv)
 	id.Priv = nil
+	id.mu.Unlock()
 }
 
 // EncodeIdentityPublicKey formats an Ed25519 public key as aepk-<base64url>.

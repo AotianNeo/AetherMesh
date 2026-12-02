@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -95,10 +96,17 @@ type Node struct {
 	desktopMgr  *desktop.Manager
 	desktopMu   sync.Mutex
 	desktopSubs map[string]string // subscriber routeID -> active desktop sessionID
-	tcpMu       sync.Mutex
-	tcpMgrs     map[string]*meshTCPManager // keyed by remote Src NodeID
-	tcpResolver *net.Resolver              // optional test resolver for DNS rebinding tests
-	relayCh     chan Packet
+	tcpMu         sync.Mutex
+	tcpMgrs       map[string]*meshTCPManager // keyed by remote Src NodeID
+	clientStreams map[string]*meshTCPStream  // keyed by streamID
+	tcpReplayMu      sync.Mutex
+	tcpReplaying     map[string]bool
+	tcpReplayPending map[string]bool
+	tcpResolver   *net.Resolver // optional test resolver for DNS rebinding tests
+	routeMu       sync.Mutex
+	routeNotifyCh chan struct{}
+	peerGen       map[string]uint64
+	relayCh       chan Packet
 	chatMu      sync.Mutex
 	chatMsgs    []protocol.ChatMessage
 
@@ -206,9 +214,14 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		reverseDialAt: make(map[string]time.Time),
 		calls:       make(map[string]chan Packet),
 		evSub:       make(map[string]func(Packet)),
-		desktopSubs: make(map[string]string),
-		tcpMgrs:     make(map[string]*meshTCPManager),
-		relayCh:     make(chan Packet, 512),
+		desktopSubs:   make(map[string]string),
+		tcpMgrs:       make(map[string]*meshTCPManager),
+		clientStreams:    make(map[string]*meshTCPStream),
+		tcpReplaying:     make(map[string]bool),
+		tcpReplayPending: make(map[string]bool),
+		routeNotifyCh: make(chan struct{}),
+		peerGen:       make(map[string]uint64),
+		relayCh:       make(chan Packet, 512),
 		offerWaiter: make(map[string]chan signal.Message),
 		inBandSeen:  make(map[string]time.Time),
 		relaySeen:   make(map[string]time.Time),
@@ -522,7 +535,22 @@ func (n *Node) Close() error {
 		tm.CloseAll()
 		delete(n.tcpMgrs, id)
 	}
+	clientStreams := make([]*meshTCPStream, 0, len(n.clientStreams))
+	for id, cs := range n.clientStreams {
+		clientStreams = append(clientStreams, cs)
+		delete(n.clientStreams, id)
+	}
 	n.tcpMu.Unlock()
+	for _, cs := range clientStreams {
+		if cs.ackTracker != nil {
+			cs.ackTracker.Stop()
+		}
+		if cs.txWin != nil {
+			cs.txWin.ClearAndClose()
+		}
+		cs.markClosed("EOF")
+	}
+	n.notifyRouteChange("")
 
 	if n.pfs != nil {
 		n.pfs.WipeAll()
@@ -713,7 +741,9 @@ func (n *Node) broadcastTopologyToNeighbors() {
 	}
 	for _, l := range links {
 		if l.tunnel != nil && l.tunnel.RPC != nil {
-			_ = l.tunnel.RPC.SendEvent(protocol.EventMeshTopology, upd)
+			go func(link *neighborLink) {
+				_ = link.tunnel.RPC.SendEvent(protocol.EventMeshTopology, upd)
+			}(l)
 		}
 	}
 }
@@ -1326,6 +1356,9 @@ func (n *Node) wrapFrameConnAsTunnel(remoteID string, fc transport.FrameConn) *p
 	rpc := protocol.NewRPCChannel(func(frame []byte) error {
 		return fc.WriteFrame(frame)
 	}, nil)
+	rpc.SetEventHandler(func(ev protocol.Envelope) {
+		n.handleLinkEvent(remoteID, ev)
+	})
 	t := p2p.NewCustomTunnel(rpc, fc.Close, protocol.ConnInfo{
 		Transport:       fc.TransportName(),
 		ICEState:        "connected",
@@ -1373,10 +1406,8 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 			return
 		}
 	}
-	// Guard against rapid parallel dial race: if an active direct link to this peer
-	// from the SAME remote IP was already established within the last 3 seconds, keep the
-	// winner instead of overwriting it. If the remote IP changed (e.g. Wi-Fi -> 5G handover),
-	// always accept the fresh link immediately.
+	// Guard against simultaneous Happy-Eyeballs parallel dial races (<500ms) from the same remote IP,
+	// while always accepting genuine network handover reconnects (different IP or >500ms).
 	newRemoteHost := ""
 	if fc.RemoteAddr() != nil {
 		if h, _, err := net.SplitHostPort(fc.RemoteAddr().String()); err == nil {
@@ -1387,7 +1418,7 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 	existing := n.neighbors[remoteID]
 	rec := n.peers[remoteID]
 	recentDirect := false
-	if existing != nil && existing.tunnel != nil && rec != nil && !rec.directUpdatedAt.IsZero() && time.Since(rec.directUpdatedAt) < 3*time.Second {
+	if existing != nil && existing.tunnel != nil && rec != nil && !rec.directUpdatedAt.IsZero() && time.Since(rec.directUpdatedAt) < 500*time.Millisecond {
 		oldHost := ""
 		if h, _, err := net.SplitHostPort(existing.tunnel.ConnInfo().RemoteCandidate); err == nil {
 			oldHost = h
@@ -1671,7 +1702,9 @@ func (n *Node) registerNeighbor(remoteID string, t *p2p.Tunnel) {
 	n.mu.Unlock()
 
 	if old != nil && old.tunnel != t {
-		_ = old.tunnel.Close()
+		go func(prev *neighborLink) {
+			_ = prev.tunnel.Close()
+		}(old)
 	}
 
 	go func() {
@@ -1680,8 +1713,10 @@ func (n *Node) registerNeighbor(remoteID string, t *p2p.Tunnel) {
 	}()
 
 	log.Printf("[mesh:%s] direct neighbor UP: %s", n.cfg.NodeID, remoteID)
-	n.broadcastTopologyToNeighbors()
-	n.broadcastAnnounce()
+	n.notifyRouteChange(remoteID)
+	go n.replayActiveTCPStreamsForPeer(remoteID)
+	go n.broadcastTopologyToNeighbors()
+	go n.broadcastAnnounce()
 	if n.hasE2E() && n.pfs != nil && !n.pfs.hasActiveSession(remoteID) {
 		if key, _ := n.sessionKeyForPeer(remoteID); len(key) > 0 {
 			go n.initiateRekey(remoteID, false)
@@ -2021,13 +2056,18 @@ func (n *Node) sessionKeyForPeer(routeID string) ([]byte, string) {
 	}
 	n.mu.RLock()
 	rec := n.peers[routeID]
-	n.mu.RUnlock()
+	var key []byte
+	var scope string
 	if rec != nil && len(rec.sessionKey) > 0 {
-		scope := rec.scope
+		key = rec.sessionKey
+		scope = rec.scope
+	}
+	n.mu.RUnlock()
+	if len(key) > 0 {
 		if scope == "" {
 			scope = "chat"
 		}
-		return rec.sessionKey, scope
+		return key, scope
 	}
 	return nil, ""
 }
@@ -2035,11 +2075,12 @@ func (n *Node) sessionKeyForPeer(routeID string) ([]byte, string) {
 func (n *Node) peerIdentityPub(routeID string) ed25519.PublicKey {
 	n.mu.RLock()
 	rec := n.peers[routeID]
-	n.mu.RUnlock()
+	var pub ed25519.PublicKey
 	if rec != nil && len(rec.identityPub) > 0 {
-		return rec.identityPub
+		pub = rec.identityPub
 	}
-	return nil
+	n.mu.RUnlock()
+	return pub
 }
 
 func (n *Node) notifyPFSReady(peerID string) {
@@ -2317,6 +2358,8 @@ func (n *Node) Call(ctx context.Context, dstNodeID, method string, params any, o
 		return nil, err
 	}
 	origKID := pkt.KeyID
+	origGen := n.peerLinkGen(dstRouteID)
+	routeCh := n.routeWaitCh()
 
 	if err := n.forwardPacket(ctx, pkt); err != nil {
 		return nil, err
@@ -2330,11 +2373,28 @@ func (n *Node) Call(ctx context.Context, dstNodeID, method string, params any, o
 		defer retryTick.Stop()
 	}
 	retried := false
+	handoverRetries := 0
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-routeCh:
+			routeCh = n.routeWaitCh()
+			curGen := n.peerLinkGen(dstRouteID)
+			if curGen != origGen && handoverRetries < 2 {
+				origGen = curGen
+				handoverRetries++
+				retryPkt, rerr := n.buildOutboundPacket(dstRouteID, protocol.Envelope{
+					ID:     reqID,
+					Type:   "req",
+					Method: method,
+					Params: rawParams,
+				})
+				if rerr == nil {
+					_ = n.forwardPacket(ctx, retryPkt)
+				}
+			}
 		case <-retryCh:
 			if retried {
 				continue
@@ -2435,42 +2495,303 @@ func (n *Node) SubscribeEvents(key string, fn func(Packet)) func() {
 	}
 }
 
-func (n *Node) forwardPacket(ctx context.Context, pkt Packet) error {
+func (n *Node) notifyRouteChange(remoteID string) {
+	n.routeMu.Lock()
+	if remoteID != "" {
+		n.peerGen[remoteID]++
+	}
+	close(n.routeNotifyCh)
+	n.routeNotifyCh = make(chan struct{})
+	n.routeMu.Unlock()
+}
+
+func (n *Node) routeWaitCh() <-chan struct{} {
+	n.routeMu.Lock()
+	ch := n.routeNotifyCh
+	n.routeMu.Unlock()
+	return ch
+}
+
+func (n *Node) peerLinkGen(routeID string) uint64 {
+	n.routeMu.Lock()
+	gen := n.peerGen[routeID]
+	n.routeMu.Unlock()
+	return gen
+}
+
+func (n *Node) isKnownPeerForHandover(routeID string) bool {
+	if routeID == "" || routeID == n.cfg.NodeID {
+		return false
+	}
+	n.mu.RLock()
+	_, inPeers := n.peers[routeID]
+	_, inReal := n.routeToReal[routeID]
+	n.mu.RUnlock()
+	if inPeers || inReal {
+		return true
+	}
+	return n.canDirectPeer(routeID)
+}
+
+func (n *Node) tryForwardImmediate(pkt Packet, stripeIdx uint64) error {
 	if pkt.Dst == n.cfg.NodeID {
 		n.deliverLocal(pkt)
 		return nil
 	}
-
 	n.mu.RLock()
-	// 1. Direct neighbor check (1 hop)
-	if link, ok := n.neighbors[pkt.Dst]; ok {
-		n.mu.RUnlock()
-		return link.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt)
-	}
-	// 2. Multi-hop route via topology BFS with automatic failover to alternate relays
+	directLink := n.neighbors[pkt.Dst]
 	adj := n.buildAdjacencyLocked()
 	paths := findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, pkt.Dst, 4)
 	n.mu.RUnlock()
 
+	if len(paths) > 1 && stripeIdx > 0 {
+		start := int(stripeIdx % uint64(len(paths)))
+		for off := 0; off < len(paths); off++ {
+			cand := paths[(start+off)%len(paths)]
+			if cand != nil && cand.tunnel != nil && cand.tunnel.RPC != nil {
+				if err := cand.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt); err == nil {
+					return nil
+				}
+			}
+		}
+	}
+
+	if directLink != nil && directLink.tunnel != nil && directLink.tunnel.RPC != nil {
+		if err := directLink.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt); err == nil {
+			return nil
+		}
+	}
+
 	for _, cand := range paths {
+		if cand == directLink {
+			continue
+		}
 		if cand != nil && cand.tunnel != nil && cand.tunnel.RPC != nil {
 			if err := cand.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt); err == nil {
 				return nil
 			}
 		}
 	}
+	return fmt.Errorf("no active mesh route from %s to %s", n.cfg.NodeID, pkt.Dst)
+}
 
-	// 3. On-demand direct dial if this node can reach Dst directly (enables any node to act as an on-demand relay!)
-	if n.canDirectPeer(pkt.Dst) {
-		dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := n.DialNeighbor(dialCtx, pkt.Dst)
+func (n *Node) sendTCPEventFast(dstRouteID, method string, params any, stripeIdx uint64) error {
+	if n.ctx == nil || n.ctx.Err() != nil {
+		return io.ErrClosedPipe
+	}
+	dstRouteID = n.resolveTargetRouteID(dstRouteID)
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		rawParams = b
+	}
+	if n.hasE2E() && n.pfs != nil && !n.pfs.hasActiveSession(dstRouteID) {
+		pfsCtx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
+		err := n.ensurePFSSession(pfsCtx, dstRouteID)
 		cancel()
-		if err == nil {
-			n.mu.RLock()
-			link := n.neighbors[pkt.Dst]
-			n.mu.RUnlock()
-			if link != nil {
-				return link.tunnel.RPC.SendEvent(protocol.EventMeshPacket, pkt)
+		if err != nil {
+			return err
+		}
+	}
+	pkt, err := n.buildOutboundPacket(dstRouteID, protocol.Envelope{
+		Type:   "event",
+		Method: method,
+		Params: rawParams,
+	})
+	if err != nil {
+		return err
+	}
+	return n.tryForwardImmediate(pkt, stripeIdx)
+}
+
+func (n *Node) triggerHandoverReconnect(dstRouteID string) {
+	if n.ctx == nil || n.ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	n.mu.Lock()
+	if now.Sub(n.reverseDialAt[dstRouteID]) < 2*time.Second {
+		n.mu.Unlock()
+		return
+	}
+	n.reverseDialAt[dstRouteID] = now
+	noNeighbors := len(n.neighbors) == 0
+	n.mu.Unlock()
+
+	if n.canDirectPeer(dstRouteID) {
+		go func() {
+			dCtx, cancel := context.WithTimeout(n.ctx, 8*time.Second)
+			defer cancel()
+			_ = n.DialNeighbor(dCtx, dstRouteID)
+		}()
+	}
+	if noNeighbors {
+		if seeds := n.collectSeedAddresses(); len(seeds) > 0 {
+			n.dialSeedAddresses(seeds)
+		}
+	}
+}
+
+func (n *Node) registerClientTCPStream(s *meshTCPStream) {
+	n.tcpMu.Lock()
+	n.clientStreams[s.streamID] = s
+	n.tcpMu.Unlock()
+}
+
+func (n *Node) unregisterClientTCPStream(streamID string) {
+	n.tcpMu.Lock()
+	delete(n.clientStreams, streamID)
+	n.tcpMu.Unlock()
+}
+
+func (n *Node) replayActiveTCPStreamsForPeer(remoteID string) {
+	if remoteID == "" || n.ctx == nil || n.ctx.Err() != nil {
+		return
+	}
+	n.tcpReplayMu.Lock()
+	if n.tcpReplaying[remoteID] {
+		n.tcpReplayPending[remoteID] = true
+		n.tcpReplayMu.Unlock()
+		return
+	}
+	n.tcpReplaying[remoteID] = true
+	delete(n.tcpReplayPending, remoteID)
+	n.tcpReplayMu.Unlock()
+
+	for {
+		n.runTCPReplayPass(remoteID)
+
+		n.tcpReplayMu.Lock()
+		if n.tcpReplayPending[remoteID] && n.ctx != nil && n.ctx.Err() == nil {
+			delete(n.tcpReplayPending, remoteID)
+			n.tcpReplayMu.Unlock()
+			continue
+		}
+		delete(n.tcpReplaying, remoteID)
+		n.tcpReplayMu.Unlock()
+		return
+	}
+}
+
+func (n *Node) runTCPReplayPass(remoteID string) {
+	if remoteID == "" || n.ctx == nil || n.ctx.Err() != nil {
+		return
+	}
+
+	// Collect matching client streams & server managers without holding tcpMu during I/O.
+	n.mu.RLock()
+	singleNeighbor := len(n.neighbors) <= 1
+	n.mu.RUnlock()
+
+	n.tcpMu.Lock()
+	var cStreams []*meshTCPStream
+	for _, cs := range n.clientStreams {
+		if cs.dstRouteID == remoteID || singleNeighbor {
+			cStreams = append(cStreams, cs)
+		}
+	}
+	var srvTargets []struct {
+		peer string
+		mgr  *meshTCPManager
+	}
+	if tm, ok := n.tcpMgrs[remoteID]; ok && tm != nil {
+		srvTargets = append(srvTargets, struct {
+			peer string
+			mgr  *meshTCPManager
+		}{peer: remoteID, mgr: tm})
+	} else if singleNeighbor {
+		for peer, tm := range n.tcpMgrs {
+			if tm != nil {
+				srvTargets = append(srvTargets, struct {
+					peer string
+					mgr  *meshTCPManager
+				}{peer: peer, mgr: tm})
+			}
+		}
+	}
+	n.tcpMu.Unlock()
+
+	if len(cStreams) == 0 && len(srvTargets) == 0 {
+		return
+	}
+
+	if n.hasE2E() && n.pfs != nil {
+		pfsCtx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
+		_ = n.ensurePFSSession(pfsCtx, remoteID)
+		cancel()
+	}
+
+	for _, cs := range cStreams {
+		if n.ctx.Err() != nil {
+			return
+		}
+		cs.replayOnReconnect()
+	}
+	for _, st := range srvTargets {
+		if n.ctx.Err() != nil {
+			return
+		}
+		peerID := st.peer
+		st.mgr.ReplayAll(
+			func(streamID string, ackSeq uint64) {
+				_ = n.sendTCPEventFast(peerID, protocol.EventTCPAck, protocol.TCPAckEvent{
+					StreamID: streamID,
+					AckSeq:   ackSeq,
+				}, 0)
+			},
+			func(streamID string, seq uint64, dataB64 string) error {
+				return n.sendTCPEventFast(peerID, protocol.EventTCPData, protocol.TCPDataEvent{
+					StreamID:   streamID,
+					Seq:        seq,
+					DataBase64: dataB64,
+				}, seq)
+			},
+			func(streamID string, finalSeq uint64, errMsg string) {
+				_ = n.sendTCPEventFast(peerID, protocol.EventTCPClose, protocol.TCPCloseEvent{
+					StreamID: streamID,
+					FinalSeq: finalSeq,
+					Error:    errMsg,
+				}, 0)
+			},
+		)
+	}
+}
+
+func (n *Node) forwardPacket(ctx context.Context, pkt Packet) error {
+	if ctx == nil {
+		ctx = n.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+	}
+	if err := n.tryForwardImmediate(pkt, 0); err == nil {
+		return nil
+	}
+
+	// If Dst is a known peer (e.g. mobile Wi-Fi <-> 5G handover blackout window),
+	// wait up to min(ctx deadline, 10s) for a replacement route/tunnel to come online
+	// while triggering non-blocking reconnection.
+	if n.isKnownPeerForHandover(pkt.Dst) {
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		n.triggerHandoverReconnect(pkt.Dst)
+
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			waitCh := n.routeWaitCh()
+			if err := n.tryForwardImmediate(pkt, 0); err == nil {
+				return nil
+			}
+			select {
+			case <-waitCh:
+			case <-tick.C:
+				n.triggerHandoverReconnect(pkt.Dst)
+			case <-waitCtx.Done():
+				return fmt.Errorf("no mesh route from %s to %s (direct unavailable and no relay path found)", n.cfg.NodeID, pkt.Dst)
 			}
 		}
 	}
@@ -2641,23 +2962,44 @@ func (n *Node) relayLoop() {
 }
 
 type managedMeshTCPConn struct {
-	conn    net.Conn
-	writeMu sync.Mutex
-	reorder *tunnel.ReorderBuffer
+	id                 string
+	conn               net.Conn
+	writeMu            sync.Mutex
+	reorder            *tunnel.ReorderBuffer
+	txWin              *tcpSendWindow
+	ackTracker         *tcpAckTracker
+	remoteClosePending bool
+
+	stateMu  sync.Mutex
+	readDone bool
+	finalSeq uint64
 }
 
 type meshTCPManager struct {
+	ctx      context.Context
 	mu       sync.Mutex
 	conns    map[string]*managedMeshTCPConn
-	onData   func(streamID string, seq uint64, data []byte)
+	onData   func(streamID string, seq uint64, dataB64 string) error
+	onAck    func(streamID string, ackSeq uint64)
 	onClose  func(streamID string, finalSeq uint64, errMsg string)
 	resolver *net.Resolver
 }
 
-func newMeshTCPManager(onData func(string, uint64, []byte), onClose func(string, uint64, string), resolver *net.Resolver) *meshTCPManager {
+func newMeshTCPManager(
+	ctx context.Context,
+	onData func(string, uint64, string) error,
+	onAck func(string, uint64),
+	onClose func(string, uint64, string),
+	resolver *net.Resolver,
+) *meshTCPManager {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &meshTCPManager{
+		ctx:      ctx,
 		conns:    make(map[string]*managedMeshTCPConn),
 		onData:   onData,
+		onAck:    onAck,
 		onClose:  onClose,
 		resolver: resolver,
 	}
@@ -2698,14 +3040,23 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 	}
 
 	id := uuid.NewString()[:12]
-	m.mu.Lock()
-	m.conns[id] = &managedMeshTCPConn{
+	mc := &managedMeshTCPConn{
+		id:      id,
 		conn:    conn,
 		reorder: tunnel.NewReorderBuffer(),
+		txWin:   newTCPSendWindow(tcpStreamWindowMaxBytes),
 	}
+	mc.ackTracker = newTCPAckTracker(func(ackSeq uint64) {
+		if m.onAck != nil {
+			m.onAck(id, ackSeq)
+		}
+	})
+	m.mu.Lock()
+	m.conns[id] = mc
 	m.mu.Unlock()
 
-	go m.pumpRead(id, conn)
+	go m.pumpRead(mc)
+	go m.retransmitWatchdog(mc)
 
 	return protocol.TCPDialResponse{
 		StreamID:   id,
@@ -2713,27 +3064,86 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 	}, nil
 }
 
-func (m *meshTCPManager) pumpRead(id string, conn net.Conn) {
+func (m *meshTCPManager) retransmitWatchdog(mc *managedMeshTCPConn) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	lastReplay := time.Time{}
+	for {
+		select {
+		case <-mc.txWin.ClosedCh():
+			return
+		case <-m.ctx.Done():
+			return
+		case <-ticker.C:
+			age := mc.txWin.OldestUnackedAge()
+			if age >= 1500*time.Millisecond && (lastReplay.IsZero() || time.Since(lastReplay) >= 1500*time.Millisecond) {
+				lastReplay = time.Now()
+				mc.writeMu.Lock()
+				ackSeq := mc.reorder.AckedSeq()
+				mc.writeMu.Unlock()
+				if m.onAck != nil {
+					m.onAck(mc.id, ackSeq)
+				}
+				chunks, hasClose, finalSeq, closeErr := mc.txWin.SnapshotForReplay()
+				for _, ch := range chunks {
+					if m.onData != nil {
+						if err := m.onData(mc.id, ch.seq, ch.dataB64); err != nil {
+							break
+						}
+					}
+				}
+				if hasClose && m.onClose != nil {
+					m.onClose(mc.id, finalSeq, closeErr)
+				}
+			}
+		}
+	}
+}
+
+func (m *meshTCPManager) pumpRead(mc *managedMeshTCPConn) {
 	buf := make([]byte, 12*1024)
 	var closeErr string
 	var seq uint64
 	for {
-		n, err := conn.Read(buf)
-		if n > 0 && m.onData != nil {
+		n, err := mc.conn.Read(buf)
+		if n > 0 {
 			seq++
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
-			m.onData(id, seq, chunk)
+			b64 := base64.StdEncoding.EncodeToString(buf[:n])
+			if aerr := mc.txWin.Append(m.ctx, seq, b64, n); aerr != nil {
+				closeErr = aerr.Error()
+				break
+			}
+			if m.onData != nil {
+				// Best-effort send; if the peer tunnel is mid-handover, keep chunk safely in
+				// mc.txWin so registerNeighbor replays it without dropping or killing the stream.
+				_ = m.onData(mc.id, seq, b64)
+			}
 		}
 		if err != nil {
 			closeErr = err.Error()
 			break
 		}
 	}
-	m.Close(id)
+	_ = mc.conn.Close()
+	mc.txWin.MarkPendingClose(seq, closeErr)
+	mc.stateMu.Lock()
+	mc.readDone = true
+	mc.finalSeq = seq
+	mc.stateMu.Unlock()
+
 	if m.onClose != nil {
-		m.onClose(id, seq, closeErr)
+		m.onClose(mc.id, seq, closeErr)
 	}
+
+	if !mc.txWin.HasUnacked() {
+		m.removeIfMatch(mc.id, mc)
+		return
+	}
+	// Keep unacked tail chunks replayable across handover for up to tcpHandoverGraceWindow,
+	// then unconditionally reclaim memory.
+	time.AfterFunc(tcpHandoverGraceWindow, func() {
+		m.removeIfMatch(mc.id, mc)
+	})
 }
 
 func (m *meshTCPManager) WriteSeq(streamID string, seq uint64, dataB64 string) error {
@@ -2747,14 +3157,41 @@ func (m *meshTCPManager) WriteSeq(streamID string, seq uint64, dataB64 string) e
 	if !ok {
 		return fmt.Errorf("tcp stream %s not found", streamID)
 	}
+	var (
+		ackSeq        uint64
+		delivered     int
+		shouldClose   bool
+		hasPendingGap bool
+	)
 	mc.writeMu.Lock()
-	defer mc.writeMu.Unlock()
 	chunks, err := mc.reorder.Push(seq, raw)
 	if err != nil {
-		_ = mc.conn.Close()
+		mc.writeMu.Unlock()
+		m.removeIfMatch(streamID, mc)
 		return err
 	}
-	if len(chunks) == 0 && len(raw) > 0 && seq > 0 {
+	hasPendingGap = mc.reorder.HasPending()
+	delivered = len(chunks)
+	ackSeq = mc.reorder.AckedSeq()
+	for _, ch := range chunks {
+		if _, werr := mc.conn.Write(ch); werr != nil {
+			mc.writeMu.Unlock()
+			return werr
+		}
+	}
+	if mc.remoteClosePending && mc.reorder.IsComplete() {
+		shouldClose = true
+	}
+	mc.writeMu.Unlock()
+
+	if delivered > 0 && ackSeq > 0 && mc.ackTracker != nil {
+		mc.ackTracker.OnDelivered(ackSeq, delivered)
+	}
+	if shouldClose {
+		m.removeIfMatch(streamID, mc)
+		return nil
+	}
+	if hasPendingGap && len(chunks) == 0 && len(raw) > 0 && seq > 0 {
 		time.AfterFunc(16*time.Second, func() {
 			m.mu.Lock()
 			cur, alive := m.conns[streamID]
@@ -2767,40 +3204,125 @@ func (m *meshTCPManager) WriteSeq(streamID string, seq uint64, dataB64 string) e
 			mc.writeMu.Unlock()
 			if gapErr != nil {
 				log.Printf("[mesh] tcp WriteSeq stream=%s stalled: %v", streamID, gapErr)
-				m.Close(streamID)
+				m.removeIfMatch(streamID, mc)
 			}
 		})
-	}
-	for _, ch := range chunks {
-		if _, err := mc.conn.Write(ch); err != nil {
-			return err
-		}
 	}
 	return nil
 }
 
-func (m *meshTCPManager) Close(streamID string) {
+func (m *meshTCPManager) HandleAck(streamID string, ackSeq uint64) {
 	m.mu.Lock()
 	mc, ok := m.conns[streamID]
-	if ok {
-		delete(m.conns, streamID)
+	m.mu.Unlock()
+	if !ok || mc == nil {
+		return
+	}
+	mc.txWin.Ack(ackSeq)
+	mc.stateMu.Lock()
+	done := mc.readDone && ackSeq >= mc.finalSeq
+	mc.stateMu.Unlock()
+	if done && !mc.txWin.HasUnacked() {
+		m.removeIfMatch(streamID, mc)
+	}
+}
+
+func (m *meshTCPManager) HandleRemoteClose(streamID string, finalSeq uint64) {
+	m.mu.Lock()
+	mc, ok := m.conns[streamID]
+	m.mu.Unlock()
+	if !ok || mc == nil {
+		return
+	}
+	mc.writeMu.Lock()
+	mc.reorder.SetFinalSeq(finalSeq)
+	complete := mc.reorder.IsComplete()
+	if !complete {
+		mc.remoteClosePending = true
+	}
+	mc.writeMu.Unlock()
+	if complete {
+		m.removeIfMatch(streamID, mc)
+		return
+	}
+	time.AfterFunc(tcpHandoverGraceWindow, func() {
+		m.removeIfMatch(streamID, mc)
+	})
+}
+
+func (m *meshTCPManager) ReplayAll(
+	sendAck func(streamID string, ackSeq uint64),
+	sendData func(streamID string, seq uint64, dataB64 string) error,
+	sendClose func(streamID string, finalSeq uint64, errMsg string),
+) {
+	m.mu.Lock()
+	list := make([]*managedMeshTCPConn, 0, len(m.conns))
+	for _, mc := range m.conns {
+		list = append(list, mc)
 	}
 	m.mu.Unlock()
-	if ok {
-		_ = mc.conn.Close()
+
+	for _, mc := range list {
+		mc.writeMu.Lock()
+		ackSeq := mc.reorder.AckedSeq()
+		mc.writeMu.Unlock()
+		if sendAck != nil {
+			sendAck(mc.id, ackSeq)
+		}
+		chunks, hasClose, finalSeq, closeErr := mc.txWin.SnapshotForReplay()
+		for _, ch := range chunks {
+			if sendData != nil {
+				if err := sendData(mc.id, ch.seq, ch.dataB64); err != nil {
+					return
+				}
+			}
+		}
+		if hasClose && sendClose != nil {
+			sendClose(mc.id, finalSeq, closeErr)
+		}
 	}
+}
+
+func (m *meshTCPManager) removeIfMatch(streamID string, target *managedMeshTCPConn) {
+	m.mu.Lock()
+	cur, ok := m.conns[streamID]
+	if ok && (target == nil || cur == target) {
+		delete(m.conns, streamID)
+	} else {
+		ok = false
+	}
+	m.mu.Unlock()
+	if ok && cur != nil {
+		if cur.ackTracker != nil {
+			cur.ackTracker.Stop()
+		}
+		if cur.txWin != nil {
+			cur.txWin.ClearAndClose()
+		}
+		_ = cur.conn.Close()
+	}
+}
+
+func (m *meshTCPManager) Close(streamID string) {
+	m.removeIfMatch(streamID, nil)
 }
 
 func (m *meshTCPManager) CloseAll() {
 	m.mu.Lock()
-	all := make([]net.Conn, 0, len(m.conns))
+	all := make([]*managedMeshTCPConn, 0, len(m.conns))
 	for id, mc := range m.conns {
-		all = append(all, mc.conn)
+		all = append(all, mc)
 		delete(m.conns, id)
 	}
 	m.mu.Unlock()
-	for _, c := range all {
-		_ = c.Close()
+	for _, mc := range all {
+		if mc.ackTracker != nil {
+			mc.ackTracker.Stop()
+		}
+		if mc.txWin != nil {
+			mc.txWin.ClearAndClose()
+		}
+		_ = mc.conn.Close()
 	}
 }
 
@@ -2811,23 +3333,30 @@ func (n *Node) getOrCreateTCPManager(remoteSrc string) *meshTCPManager {
 		return tm
 	}
 	tm := newMeshTCPManager(
-		func(streamID string, seq uint64, data []byte) {
-			if err := n.SendEventStriped(n.ctx, remoteSrc, protocol.EventTCPData, protocol.TCPDataEvent{
+		n.ctx,
+		func(streamID string, seq uint64, dataB64 string) error {
+			err := n.sendTCPEventFast(remoteSrc, protocol.EventTCPData, protocol.TCPDataEvent{
 				StreamID:   streamID,
 				Seq:        seq,
-				DataBase64: base64.StdEncoding.EncodeToString(data),
-			}, seq); err != nil {
-				log.Printf("[mesh:%s] tcp SendEventStriped to %s stream=%s seq=%d err: %v", n.cfg.NodeID, remoteSrc, streamID, seq, err)
+				DataBase64: dataB64,
+			}, seq)
+			if err != nil {
+				n.triggerHandoverReconnect(remoteSrc)
 			}
+			return err
+		},
+		func(streamID string, ackSeq uint64) {
+			_ = n.sendTCPEventFast(remoteSrc, protocol.EventTCPAck, protocol.TCPAckEvent{
+				StreamID: streamID,
+				AckSeq:   ackSeq,
+			}, 0)
 		},
 		func(streamID string, finalSeq uint64, errMsg string) {
-			if err := n.SendEvent(n.ctx, remoteSrc, protocol.EventTCPClose, protocol.TCPCloseEvent{
+			_ = n.sendTCPEventFast(remoteSrc, protocol.EventTCPClose, protocol.TCPCloseEvent{
 				StreamID: streamID,
 				FinalSeq: finalSeq,
 				Error:    errMsg,
-			}); err != nil {
-				log.Printf("[mesh:%s] tcp close SendEvent to %s stream=%s err: %v", n.cfg.NodeID, remoteSrc, streamID, err)
-			}
+			}, 0)
 		},
 		n.tcpResolver,
 	)
@@ -2936,11 +3465,19 @@ func (n *Node) deliverLocal(pkt Packet) {
 				}
 			}
 			n.dispatchEventSubscribers(pkt)
+		case protocol.EventTCPAck:
+			if peerScope == "tcp" || peerScope == "all" {
+				var p protocol.TCPAckEvent
+				if json.Unmarshal(env.Params, &p) == nil {
+					n.getOrCreateTCPManager(pkt.Src).HandleAck(p.StreamID, p.AckSeq)
+				}
+			}
+			n.dispatchEventSubscribers(pkt)
 		case protocol.EventTCPClose:
 			if peerScope == "tcp" || peerScope == "all" {
 				var p protocol.TCPCloseEvent
 				if json.Unmarshal(env.Params, &p) == nil {
-					n.getOrCreateTCPManager(pkt.Src).Close(p.StreamID)
+					n.getOrCreateTCPManager(pkt.Src).HandleRemoteClose(p.StreamID, p.FinalSeq)
 				}
 			}
 			n.dispatchEventSubscribers(pkt)

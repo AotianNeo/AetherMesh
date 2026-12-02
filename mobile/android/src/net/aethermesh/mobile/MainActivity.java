@@ -37,6 +37,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
@@ -50,6 +51,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity {
@@ -70,7 +73,12 @@ public class MainActivity extends Activity {
     private static volatile boolean engineRunningAsRoot = false;
     private static volatile boolean engineVisionTcpSupported = false;
     private static volatile int detectedSuMode = SU_NONE;
+    private static volatile Network lastPhysicalNetwork = null;
     private static WeakReference<MainActivity> currentActivity = new WeakReference<>(null);
+
+    public static Network getLastPhysicalNetwork() {
+        return lastPhysicalNetwork;
+    }
 
     private WebView webView;
     private String pendingVpnConfigJson;
@@ -78,8 +86,14 @@ public class MainActivity extends Activity {
     private boolean pendingAutoSetupVpn = false;
     private ConnectivityManager.NetworkCallback physicalNetCallback;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService networkRefreshExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "aether-net-refresh");
+        t.setDaemon(true);
+        return t;
+    });
     private Runnable pendingNetworkRefreshTask;
     private volatile String lastNetworkSignature = "";
+    private volatile String lastIfaceTransportKey = "";
 
     public static void dispatchVpnEvent(boolean ok, String message) {
         MainActivity act = currentActivity.get();
@@ -559,8 +573,13 @@ public class MainActivity extends Activity {
 
     private static class NetworkSnapshot {
         final List<String> dnsServers = new ArrayList<>();
+        Network network = null;
         String ifaceName = "";
         String transport = "";
+
+        String ifaceTransportKey() {
+            return ifaceName + "|" + transport;
+        }
 
         String signature() {
             return ifaceName + "|" + transport + "|" + String.join(",", dnsServers);
@@ -635,8 +654,12 @@ public class MainActivity extends Activity {
         return "";
     }
 
-    @SuppressWarnings("deprecation")
     private NetworkSnapshot collectPhysicalNetworkSnapshot() {
+        return collectPhysicalNetworkSnapshot(null);
+    }
+
+    @SuppressWarnings("deprecation")
+    private NetworkSnapshot collectPhysicalNetworkSnapshot(Network excludeNetwork) {
         NetworkSnapshot snap = new NetworkSnapshot();
         Set<String> dnsOrdered = new LinkedHashSet<>();
         try {
@@ -649,12 +672,12 @@ public class MainActivity extends Activity {
             List<Network> candidates = new ArrayList<>();
             if (all != null) {
                 for (Network n : all) {
-                    if (n != null) {
+                    if (n != null && !n.equals(excludeNetwork)) {
                         candidates.add(n);
                     }
                 }
             }
-            if (active != null && !candidates.contains(active)) {
+            if (active != null && !active.equals(excludeNetwork) && !candidates.contains(active)) {
                 candidates.add(active);
             }
 
@@ -707,6 +730,7 @@ public class MainActivity extends Activity {
             }
 
             if (bestNet != null && bestLp != null) {
+                snap.network = bestNet;
                 if (bestLp.getInterfaceName() != null) {
                     snap.ifaceName = bestLp.getInterfaceName();
                 }
@@ -754,22 +778,22 @@ public class MainActivity extends Activity {
             physicalNetCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    scheduleNetworkRefresh(true);
+                    scheduleNetworkRefresh(true, null);
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    scheduleNetworkRefresh(true);
+                    scheduleNetworkRefresh(true, network);
                 }
 
                 @Override
                 public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
-                    scheduleNetworkRefresh(false);
+                    scheduleNetworkRefresh(false, null);
                 }
 
                 @Override
                 public void onCapabilitiesChanged(Network network, NetworkCapabilities networkCapabilities) {
-                    scheduleNetworkRefresh(false);
+                    scheduleNetworkRefresh(false, null);
                 }
             };
             cm.registerNetworkCallback(req, physicalNetCallback);
@@ -789,26 +813,106 @@ public class MainActivity extends Activity {
                 cm.unregisterNetworkCallback(physicalNetCallback);
                 physicalNetCallback = null;
             }
+            networkRefreshExecutor.shutdownNow();
         } catch (Exception ignored) {
         }
     }
 
     private void scheduleNetworkRefresh(boolean force) {
+        scheduleNetworkRefresh(force, null);
+    }
+
+    private void scheduleNetworkRefresh(boolean force, Network excludeNetwork) {
+        NetworkSnapshot immediateSnap = collectPhysicalNetworkSnapshot(excludeNetwork);
+        lastPhysicalNetwork = immediateSnap.network;
+        AetherVpnService.updateUnderlyingPhysicalNetwork(immediateSnap.network);
+
+        String nextKey = immediateSnap.ifaceTransportKey();
+        boolean ifaceOrTransportChanged = !nextKey.equals(lastIfaceTransportKey)
+                && (!immediateSnap.ifaceName.isEmpty() || !lastIfaceTransportKey.isEmpty());
+
+        if (ifaceOrTransportChanged) {
+            // Fast path (0~30ms): immediately trigger underlying tunnel handover without resetting engine or VPN.
+            lastIfaceTransportKey = nextKey;
+            submitNetworkRefresh(immediateSnap, true);
+            // Follow up at 400ms to pick up stabilized DNS / LinkProperties on the new physical link.
+            mainHandler.post(() -> {
+                if (pendingNetworkRefreshTask != null) {
+                    mainHandler.removeCallbacks(pendingNetworkRefreshTask);
+                }
+                pendingNetworkRefreshTask = () -> submitNetworkRefresh(null, false);
+                mainHandler.postDelayed(pendingNetworkRefreshTask, 400);
+            });
+            return;
+        }
+
+        if (force) {
+            submitNetworkRefresh(immediateSnap, true);
+            mainHandler.post(() -> {
+                if (pendingNetworkRefreshTask != null) {
+                    mainHandler.removeCallbacks(pendingNetworkRefreshTask);
+                }
+                pendingNetworkRefreshTask = () -> submitNetworkRefresh(null, false);
+                mainHandler.postDelayed(pendingNetworkRefreshTask, 400);
+            });
+            return;
+        }
+
         mainHandler.post(() -> {
             if (pendingNetworkRefreshTask != null) {
                 mainHandler.removeCallbacks(pendingNetworkRefreshTask);
             }
-            pendingNetworkRefreshTask = () -> new Thread(() -> pushNetworkRefreshToEngine(force), "aether-net-refresh").start();
-            mainHandler.postDelayed(pendingNetworkRefreshTask, 650);
+            pendingNetworkRefreshTask = () -> submitNetworkRefresh(null, false);
+            mainHandler.postDelayed(pendingNetworkRefreshTask, 400);
         });
     }
 
-    private void pushNetworkRefreshToEngine(boolean force) {
+    private void submitNetworkRefresh(NetworkSnapshot preCaptured, boolean force) {
+        try {
+            networkRefreshExecutor.execute(() -> pushNetworkRefreshToEngine(preCaptured, force));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void writeNetworkRefreshFile(JSONObject body) {
+        try {
+            File dataDir = new File(getFilesDir(), "aethermesh");
+            if (!dataDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dataDir.mkdirs();
+            }
+            File tmp = new File(dataDir, "net_refresh.json.tmp");
+            File dst = new File(dataDir, "net_refresh.json");
+            byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(data);
+                fos.flush();
+            }
+            //noinspection ResultOfMethodCallIgnored
+            tmp.setReadable(true, true);
+            //noinspection ResultOfMethodCallIgnored
+            tmp.setWritable(true, true);
+            if (!tmp.renameTo(dst)) {
+                try (FileOutputStream fos = new FileOutputStream(dst)) {
+                    fos.write(data);
+                    fos.flush();
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "writeNetworkRefreshFile failed: " + e.getMessage());
+        }
+    }
+
+    private void pushNetworkRefreshToEngine(NetworkSnapshot preCaptured, boolean force) {
         String tok = sessionToken;
         if (tok == null || tok.isEmpty()) {
             return;
         }
-        NetworkSnapshot snap = collectPhysicalNetworkSnapshot();
+        NetworkSnapshot snap = preCaptured != null ? preCaptured : collectPhysicalNetworkSnapshot();
+        lastPhysicalNetwork = snap.network;
+        AetherVpnService.updateUnderlyingPhysicalNetwork(snap.network);
         String sig = snap.signature();
         if (!force && sig.equals(lastNetworkSignature)) {
             return;
@@ -823,6 +927,10 @@ public class MainActivity extends Activity {
             body.put("dns", dnsArr);
             body.put("interface", snap.ifaceName);
             body.put("transport", snap.transport);
+            body.put("ts_ms", System.currentTimeMillis());
+
+            // Always persist atomic IPC file so background/standby eBPF loopback blocks cannot drop DNS/iface updates.
+            writeNetworkRefreshFile(body);
 
             conn = (HttpURLConnection) new URL(BASE_URL + "/api/network/refresh").openConnection();
             conn.setRequestMethod("POST");
@@ -835,11 +943,15 @@ public class MainActivity extends Activity {
             int code = conn.getResponseCode();
             if (code >= 200 && code < 300) {
                 lastNetworkSignature = sig;
+                lastIfaceTransportKey = snap.ifaceTransportKey();
             }
             Log.i(TAG, "network refresh sent: iface=" + snap.ifaceName + " transport=" + snap.transport
                     + " dns_count=" + snap.dnsServers.size() + " http=" + code);
         } catch (Exception e) {
-            Log.w(TAG, "network refresh failed: " + e.getMessage());
+            lastNetworkSignature = sig;
+            lastIfaceTransportKey = snap.ifaceTransportKey();
+            Log.i(TAG, "network refresh written via file IPC (http unavailable in background): iface="
+                    + snap.ifaceName + " transport=" + snap.transport + " reason=" + e.getMessage());
         } finally {
             if (conn != null) {
                 conn.disconnect();

@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"aethermesh/internal/transport"
 )
 
 var defaultDHTRouters = []string{
@@ -186,7 +188,10 @@ func filterCleanPublicIPs(ips []net.IP) []net.IP {
 }
 
 func resolveViaCleanPublicDNS(host string) []net.IP {
-	dialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
+	dialer := &net.Dialer{
+		Timeout: 1500 * time.Millisecond,
+		Control: transport.BindDialerToPreferredInterface,
+	}
 	for _, srv := range cleanPublicDNSServers {
 		res := &net.Resolver{
 			PreferGo: true,
@@ -336,6 +341,7 @@ func connectDHT(ctx context.Context, opts Options) (Channel, error) {
 	target = strings.TrimSuffix(target, "/")
 
 	if target == "" || strings.EqualFold(target, "mainline") {
+		transport.BindUDPConnToPreferredInterface(udpConn)
 		for _, hostPort := range defaultDHTRouters {
 			for _, ua := range resolveBootstrapAddrs(hostPort) {
 				d.routingNodes[ua.String()] = dhtNode{addr: ua}
@@ -446,6 +452,9 @@ func (d *dhtChannel) rebindConn() {
 	}
 	if err != nil {
 		return
+	}
+	if d.explicitBootstrap == "" {
+		transport.BindUDPConnToPreferredInterface(newConn)
 	}
 	d.connMu.Lock()
 	if d.ctx.Err() != nil {

@@ -45,13 +45,20 @@ type rekeyPayload struct {
 	Sig          string `json:"sig,omitempty"`
 }
 
+const (
+	// pfsReplayWindowWords is 2x the active window's word span (power of 2) so
+	// advancing the RFC 6479 ring bitmap never clears a word still holding live bits.
+	pfsReplayWindowWords = 64
+	pfsReplayWindowSize  = 2048 // 2048-packet RFC 6479 sliding anti-replay window
+)
+
 type pfsSlot struct {
 	keyID           string
 	txKey           []byte
 	rxKey           []byte
 	txCounter       uint64
 	rxMaxSeq        uint64
-	rxBitmap        uint64
+	rxBitmap        [pfsReplayWindowWords]uint64
 	rxInitialized   bool
 	createdAt       time.Time
 	txBytes         uint64
@@ -76,33 +83,38 @@ func (s *pfsSlot) checkReplayWindow(seq uint64) bool {
 	if seq > s.rxMaxSeq {
 		return true
 	}
-	diff := s.rxMaxSeq - seq
-	if diff >= 64 {
+	if s.rxMaxSeq-seq >= pfsReplayWindowSize {
 		return false
 	}
-	return (s.rxBitmap & (uint64(1) << diff)) == 0
+	word := (seq >> 6) & (pfsReplayWindowWords - 1)
+	bit := uint64(1) << (seq & 63)
+	return (s.rxBitmap[word] & bit) == 0
 }
 
 func (s *pfsSlot) acceptReplayWindow(seq uint64) {
 	if !s.rxInitialized {
 		s.rxInitialized = true
 		s.rxMaxSeq = seq
-		s.rxBitmap = 1
+		clear(s.rxBitmap[:])
+		s.rxBitmap[(seq>>6)&(pfsReplayWindowWords-1)] = uint64(1) << (seq & 63)
 		return
 	}
 	if seq > s.rxMaxSeq {
-		diff := seq - s.rxMaxSeq
-		if diff >= 64 {
-			s.rxBitmap = 1
+		if seq-s.rxMaxSeq >= pfsReplayWindowSize {
+			clear(s.rxBitmap[:])
 		} else {
-			s.rxBitmap = (s.rxBitmap << diff) | 1
+			oldWord := s.rxMaxSeq >> 6
+			newWord := seq >> 6
+			for w := oldWord + 1; w <= newWord; w++ {
+				s.rxBitmap[w&(pfsReplayWindowWords-1)] = 0
+			}
 		}
 		s.rxMaxSeq = seq
+		s.rxBitmap[(seq>>6)&(pfsReplayWindowWords-1)] |= uint64(1) << (seq & 63)
 		return
 	}
-	diff := s.rxMaxSeq - seq
-	if diff < 64 {
-		s.rxBitmap |= uint64(1) << diff
+	if s.rxMaxSeq-seq < pfsReplayWindowSize {
+		s.rxBitmap[(seq>>6)&(pfsReplayWindowWords-1)] |= uint64(1) << (seq & 63)
 	}
 }
 
@@ -271,7 +283,7 @@ func (m *pfsManager) currentKeyID(peerID string) string {
 }
 
 func (m *pfsManager) startInit(peerID string, force bool) (rekeyPayload, bool, error) {
-	if m.identity == nil || len(m.identity.Priv) != ed25519.PrivateKeySize {
+	if m.identity == nil || !m.identity.HasPrivateKey() {
 		return rekeyPayload{}, false, errors.New("pfs requires device ed25519 identity")
 	}
 
@@ -297,8 +309,7 @@ func (m *pfsManager) startInit(peerID string, force bool) (rekeyPayload, bool, e
 
 	kid := hex.EncodeToString(kidBytes[:])
 	pubBytes := priv.PublicKey().Bytes()
-	sigB64, err := SignTranscriptBase64(
-		m.identity.Priv,
+	sigB64, err := m.identity.SignTranscriptBase64(
 		pfsInitSigDomain,
 		[]byte(kid),
 		[]byte(m.selfID),
@@ -347,7 +358,7 @@ func (m *pfsManager) startInit(peerID string, force bool) (rekeyPayload, bool, e
 }
 
 func (m *pfsManager) handleInit(peerID string, staticKey []byte, expectedPeerPub ed25519.PublicKey, req rekeyPayload) (rekeyPayload, error) {
-	if m.identity == nil || len(m.identity.Priv) != ed25519.PrivateKeySize {
+	if m.identity == nil || !m.identity.HasPrivateKey() {
 		return rekeyPayload{}, errors.New("pfs requires device ed25519 identity")
 	}
 	if len(staticKey) == 0 {
@@ -426,7 +437,7 @@ func (m *pfsManager) handleInit(peerID string, staticKey []byte, expectedPeerPub
 		false,
 	)
 
-	respSigB64, err := SignTranscriptBase64(m.identity.Priv, pfsRespFinSigDomain, transcriptHash, respMAC)
+	respSigB64, err := m.identity.SignTranscriptBase64(pfsRespFinSigDomain, transcriptHash, respMAC)
 	if err != nil {
 		clear(txKey)
 		clear(rxKey)
@@ -486,7 +497,7 @@ func (m *pfsManager) handleInit(peerID string, staticKey []byte, expectedPeerPub
 }
 
 func (m *pfsManager) handleResp(peerID string, staticKey []byte, expectedPeerPub ed25519.PublicKey, resp rekeyPayload) (rekeyPayload, error) {
-	if m.identity == nil || len(m.identity.Priv) != ed25519.PrivateKeySize {
+	if m.identity == nil || !m.identity.HasPrivateKey() {
 		return rekeyPayload{}, errors.New("pfs requires device ed25519 identity")
 	}
 	if len(staticKey) == 0 {
@@ -568,7 +579,7 @@ func (m *pfsManager) handleResp(peerID string, staticKey []byte, expectedPeerPub
 		return rekeyPayload{}, errors.New("invalid pfs resp ed25519 signature")
 	}
 
-	finSigB64, err := SignTranscriptBase64(m.identity.Priv, pfsInitFinSigDomain, transcriptHash, initMAC)
+	finSigB64, err := m.identity.SignTranscriptBase64(pfsInitFinSigDomain, transcriptHash, initMAC)
 	if err != nil {
 		clear(txKey)
 		clear(rxKey)

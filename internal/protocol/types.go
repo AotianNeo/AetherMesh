@@ -30,6 +30,7 @@ const (
 	EventPTYExit        = "pty_exit"
 	EventTCPData        = "tcp_data"
 	EventTCPClose       = "tcp_close"
+	EventTCPAck         = "tcp_ack"
 	EventMeshPacket     = "mesh_packet"
 	EventMeshTopology   = "mesh_topology"
 	EventMeshSignal     = "mesh_signal"
@@ -274,6 +275,12 @@ type TCPCloseEvent struct {
 	StreamID string `json:"stream_id"`
 	FinalSeq uint64 `json:"final_seq,omitempty"`
 	Error    string `json:"error,omitempty"`
+}
+
+// TCPAckEvent acknowledges contiguous in-order delivery up to AckSeq for a multiplexed TCP stream.
+type TCPAckEvent struct {
+	StreamID string `json:"stream_id"`
+	AckSeq   uint64 `json:"ack_seq"`
 }
 
 // IPPacketEvent carries a raw Layer-3 IPv4 packet across the encrypted Mesh overlay.

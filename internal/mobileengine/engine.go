@@ -2,6 +2,7 @@ package mobileengine
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +75,11 @@ type Engine struct {
 	httpLn  net.Listener
 	httpSrv *http.Server
 	closed  bool
+
+	netMonStop       chan struct{}
+	netMonWg         sync.WaitGroup
+	lastRefreshIface string
+	lastRefreshAt    time.Time
 
 	ptyBridge     *mobilePTYBridge
 	termuxCacheMu sync.Mutex
@@ -197,7 +204,10 @@ func ensureDynamicDNSResolverLocked() {
 	if mobileDNSInstalled {
 		return
 	}
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	dialer := &net.Dialer{
+		Timeout: 3 * time.Second,
+		Control: transport.BindDialerToPreferredInterface,
+	}
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -274,6 +284,7 @@ func NewEngine(dataDir, token string) *Engine {
 		vpnMode:      "global",
 		vpnExitPeer:  "auto",
 		vpnPipeConns: make(map[net.Conn]struct{}),
+		netMonStop:   make(chan struct{}),
 		ptyBridge:    newMobilePTYBridge(dataDir),
 	}
 	e.loadContactsLocked()
@@ -283,6 +294,7 @@ func NewEngine(dataDir, token string) *Engine {
 		e.statusText = "正在恢复账号并接入去中心化 Mesh..."
 	}
 	e.startVPNPipeListener()
+	e.startNetworkSelfMonitor()
 	return e
 }
 
@@ -748,6 +760,7 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.closed = true
+	netMonStop := e.netMonStop
 	srv := e.httpSrv
 	pipeLn := e.vpnPipeLn
 	ptyBr := e.ptyBridge
@@ -759,6 +772,10 @@ func (e *Engine) Close() error {
 	}
 	e.mu.Unlock()
 
+	if netMonStop != nil {
+		close(netMonStop)
+		e.netMonWg.Wait()
+	}
 	if ptyBr != nil {
 		ptyBr.CloseAll()
 	}
@@ -1412,21 +1429,9 @@ func (e *Engine) Handler() http.Handler {
 				}
 			}
 		}
-		effectiveDNS := UpdateDNSServers(dnsInput)
 		iface := strings.TrimSpace(req.Interface)
 		transportName := strings.TrimSpace(req.Transport)
-		transport.SetPreferredPhysicalInterface(iface)
-
-		e.mu.Lock()
-		node := e.node
-		e.mu.Unlock()
-		rebindTriggered := false
-		if node != nil {
-			rebindTriggered = true
-			go node.OnNetworkChanged(iface)
-		}
-		log.Printf("[mobile] network refresh applied (transport=%q interface=%q dns=%d rebind=%v)",
-			transportName, iface, len(effectiveDNS), rebindTriggered)
+		effectiveDNS, rebindTriggered := e.RefreshNetwork(dnsInput, iface, transportName)
 		writeMobileJSON(w, 200, map[string]any{
 			"ok":               true,
 			"dns_servers":      effectiveDNS,
@@ -1598,4 +1603,251 @@ func (e *Engine) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// RefreshNetwork applies updated DNS servers and active physical interface metadata,
+// refreshes UserspaceTUNRouter upstream DNS without resetting active flows, and triggers
+// immediate mesh handover reconnection (deduplicating back-to-back same-interface bursts).
+func (e *Engine) RefreshNetwork(dnsInput []string, iface, transportName string) ([]string, bool) {
+	iface = strings.TrimSpace(iface)
+	transportName = strings.TrimSpace(transportName)
+
+	var effectiveDNS []string
+	if len(dnsInput) > 0 {
+		effectiveDNS = UpdateDNSServers(dnsInput)
+	} else {
+		mobileDNSMu.RLock()
+		installed := mobileDNSInstalled
+		effectiveDNS = append([]string(nil), mobileDNSServers...)
+		mobileDNSMu.RUnlock()
+		if !installed || len(effectiveDNS) == 0 {
+			effectiveDNS = UpdateDNSServers(nil)
+		}
+	}
+
+	if iface != "" {
+		transport.SetPreferredPhysicalInterface(iface)
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return effectiveDNS, false
+	}
+	node := e.node
+	router := e.vpnRouter
+	now := time.Now()
+	skipDupRebind := iface != "" && iface == e.lastRefreshIface && !e.lastRefreshAt.IsZero() && now.Sub(e.lastRefreshAt) < 1500*time.Millisecond
+	if !skipDupRebind {
+		e.lastRefreshIface = iface
+		e.lastRefreshAt = now
+	}
+	e.mu.Unlock()
+
+	if router != nil && len(effectiveDNS) > 0 {
+		router.SetUpstreamDNS(effectiveDNS)
+	}
+	rebindTriggered := false
+	if node != nil && !skipDupRebind {
+		rebindTriggered = true
+		go node.OnNetworkChanged(iface)
+	}
+	log.Printf("[mobile] network refresh applied (transport=%q interface=%q dns=%d rebind=%v)",
+		transportName, iface, len(effectiveDNS), rebindTriggered)
+	return effectiveDNS, rebindTriggered
+}
+
+type physicalNetSnapshot struct {
+	iface       string
+	transport   string
+	fingerprint string
+}
+
+func isNonPhysicalInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "lo" ||
+		isVirtualTunnelIfaceName(lower) ||
+		strings.HasPrefix(lower, "docker") ||
+		strings.HasPrefix(lower, "veth") ||
+		strings.HasPrefix(lower, "br-") ||
+		strings.HasPrefix(lower, "virbr") ||
+		strings.HasPrefix(lower, "cni") ||
+		strings.HasPrefix(lower, "flannel") ||
+		strings.HasPrefix(lower, "dummy") ||
+		strings.HasPrefix(lower, "ifb") ||
+		strings.HasPrefix(lower, "sit") ||
+		strings.HasPrefix(lower, "ip6tnl") ||
+		strings.HasPrefix(lower, "ip6gre") ||
+		strings.HasPrefix(lower, "awdl") ||
+		strings.HasPrefix(lower, "llw") ||
+		strings.HasPrefix(lower, "anpi") ||
+		strings.HasPrefix(lower, "bridge") ||
+		strings.HasPrefix(lower, "ap")
+}
+
+func physicalInterfacePriority(name string) (int, string) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case strings.HasPrefix(lower, "wlan") || strings.HasPrefix(lower, "wifi"):
+		return 100, "wifi"
+	case strings.HasPrefix(lower, "eth") || strings.HasPrefix(lower, "en"):
+		return 90, "ethernet"
+	case strings.HasPrefix(lower, "rmnet") || strings.HasPrefix(lower, "ccmni") || strings.HasPrefix(lower, "wwan") || strings.HasPrefix(lower, "pdp_ip"):
+		return 80, "cellular"
+	case strings.HasPrefix(lower, "v4-"):
+		return 70, "cellular"
+	default:
+		return 50, "other"
+	}
+}
+
+func snapshotPhysicalInterfaces() (physicalNetSnapshot, bool) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return physicalNetSnapshot{}, false
+	}
+	bestPrio := -1
+	bestIface := ""
+	bestTransport := ""
+	var entries []string
+
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isNonPhysicalInterfaceName(ifc.Name) {
+			continue
+		}
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		var usable []string
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			if v4 := ip.To4(); v4 != nil {
+				if (v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) || (v4[0] == 10 && v4[1] == 24) {
+					continue
+				}
+				usable = append(usable, v4.String())
+			} else if ip.IsGlobalUnicast() {
+				usable = append(usable, ip.String())
+			}
+		}
+		if len(usable) == 0 {
+			continue
+		}
+		sort.Strings(usable)
+		entries = append(entries, ifc.Name+"="+strings.Join(usable, ","))
+		prio, tr := physicalInterfacePriority(ifc.Name)
+		if prio > bestPrio || (prio == bestPrio && (bestIface == "" || ifc.Name < bestIface)) {
+			bestPrio = prio
+			bestIface = ifc.Name
+			bestTransport = tr
+		}
+	}
+	if bestIface == "" {
+		return physicalNetSnapshot{}, false
+	}
+	sort.Strings(entries)
+	return physicalNetSnapshot{
+		iface:       bestIface,
+		transport:   bestTransport,
+		fingerprint: bestIface + "|" + strings.Join(entries, ";"),
+	}, true
+}
+
+func (e *Engine) netRefreshFilePath() string {
+	return filepath.Join(e.dataDir, "net_refresh.json")
+}
+
+// startNetworkSelfMonitor runs a 250ms pure-Go physical interface monitor and
+// <dataDir>/net_refresh.json file IPC watcher so Android 15 / HyperOS background
+// eBPF loopback blocking on the UI UID can never stall Wi-Fi <-> 5G handovers.
+func (e *Engine) startNetworkSelfMonitor() {
+	stopCh := e.netMonStop
+	if stopCh == nil {
+		return
+	}
+	var lastFP string
+	if initSnap, ok := snapshotPhysicalInterfaces(); ok {
+		lastFP = initSnap.fingerprint
+		if transport.PreferredPhysicalInterface() == "" && initSnap.iface != "" {
+			transport.SetPreferredPhysicalInterface(initSnap.iface)
+		}
+	}
+
+	refreshPath := e.netRefreshFilePath()
+	var lastFileMod time.Time
+	var lastFileRaw []byte
+	if st, err := os.Stat(refreshPath); err == nil {
+		lastFileMod = st.ModTime()
+		if b, rerr := os.ReadFile(refreshPath); rerr == nil {
+			lastFileRaw = b
+		}
+	}
+
+	e.netMonWg.Add(1)
+	go func() {
+		defer e.netMonWg.Done()
+
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				// 1. Check <dataDir>/net_refresh.json file IPC written by Android MainActivity.
+				if st, err := os.Stat(refreshPath); err == nil {
+					modChanged := st.ModTime().After(lastFileMod)
+					if raw, rerr := os.ReadFile(refreshPath); rerr == nil && len(raw) > 0 && (modChanged || !bytes.Equal(raw, lastFileRaw)) {
+						var req struct {
+							DNS       []string `json:"dns"`
+							DNSRaw    string   `json:"dns_raw"`
+							Interface string   `json:"interface"`
+							Transport string   `json:"transport"`
+						}
+						if json.Unmarshal(raw, &req) == nil {
+							lastFileMod = st.ModTime()
+							lastFileRaw = append([]byte(nil), raw...)
+							dnsInput := append([]string(nil), req.DNS...)
+							if strings.TrimSpace(req.DNSRaw) != "" {
+								for _, part := range strings.Split(req.DNSRaw, ",") {
+									if s := strings.TrimSpace(part); s != "" {
+										dnsInput = append(dnsInput, s)
+									}
+								}
+							}
+							if snap, ok := snapshotPhysicalInterfaces(); ok {
+								lastFP = snap.fingerprint
+							}
+							e.RefreshNetwork(dnsInput, req.Interface, req.Transport)
+							continue
+						}
+					}
+				}
+
+				// 2. Pure-Go physical NIC change detection (works even when Java is frozen).
+				if snap, ok := snapshotPhysicalInterfaces(); ok {
+					if lastFP != "" && snap.fingerprint != lastFP {
+						lastFP = snap.fingerprint
+						log.Printf("[mobile] self-monitor detected physical network change -> iface=%s transport=%s", snap.iface, snap.transport)
+						e.RefreshNetwork(nil, snap.iface, snap.transport)
+					} else if lastFP == "" {
+						lastFP = snap.fingerprint
+					}
+				}
+			}
+		}
+	}()
 }
