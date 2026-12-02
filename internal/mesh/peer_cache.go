@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"aethermesh/internal/config"
+	"aethermesh/internal/signal"
 	"aethermesh/internal/transport"
 )
 
@@ -186,6 +187,10 @@ func (n *Node) DirectVisionTCPPort() int {
 // DialDirectBootstrap dials a public host:port seed endpoint directly using the shared
 // stealth LinkKey without needing prior UDP DHT signaling or knowing the peer's RouteID.
 func (n *Node) DialDirectBootstrap(ctx context.Context, rawAddr string) (string, error) {
+	return n.dialDirectBootstrap(ctx, rawAddr, false)
+}
+
+func (n *Node) dialDirectBootstrap(ctx context.Context, rawAddr string, forceReplace bool) (string, error) {
 	addr := strings.TrimSpace(rawAddr)
 	if addr == "" {
 		return "", fmt.Errorf("empty bootstrap address")
@@ -216,7 +221,7 @@ func (n *Node) DialDirectBootstrap(ctx context.Context, rawAddr string) (string,
 		LocalRouteID:  n.cfg.NodeID,
 		LinkKey:       linkKey,
 		VisionTCPPort: visionPort,
-		Timeout:       3 * time.Second,
+		Timeout:       4 * time.Second,
 	})
 	if err != nil {
 		return "", err
@@ -225,12 +230,14 @@ func (n *Node) DialDirectBootstrap(ctx context.Context, rawAddr string) (string,
 		_ = fc.Close()
 		return "", fmt.Errorf("invalid remote route id %q", remoteID)
 	}
-	n.mu.RLock()
-	_, already := n.neighbors[remoteID]
-	n.mu.RUnlock()
-	if already {
-		_ = fc.Close()
-		return remoteID, nil
+	if !forceReplace {
+		n.mu.RLock()
+		_, already := n.neighbors[remoteID]
+		n.mu.RUnlock()
+		if already {
+			_ = fc.Close()
+			return remoteID, nil
+		}
 	}
 	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
 	n.registerNeighbor(remoteID, tunnel)
@@ -238,7 +245,43 @@ func (n *Node) DialDirectBootstrap(ctx context.Context, rawAddr string) (string,
 	return remoteID, nil
 }
 
+func (n *Node) collectSeedAddresses() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	push := func(raw string) {
+		a := strings.TrimSpace(raw)
+		if a == "" {
+			return
+		}
+		if _, ok := seen[a]; !ok {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	for _, a := range n.cfg.BootstrapAddrs {
+		push(a)
+	}
+	n.mu.RLock()
+	for routeID, rec := range n.peers {
+		if routeID == "" || routeID == n.cfg.NodeID || rec == nil || rec.hidden || rec.friend {
+			continue
+		}
+		for _, a := range filterPublicDirectAddrs(rec.directAddrs) {
+			push(a)
+		}
+	}
+	n.mu.RUnlock()
+	for _, a := range n.preloadPeerCache() {
+		push(a)
+	}
+	return out
+}
+
 func (n *Node) dialSeedAddresses(addrs []string) {
+	n.dialSeedAddressesForce(addrs, false)
+}
+
+func (n *Node) dialSeedAddressesForce(addrs []string, forceReplace bool) {
 	if len(addrs) == 0 {
 		return
 	}
@@ -257,11 +300,30 @@ func (n *Node) dialSeedAddresses(addrs []string) {
 		}
 		seen[a] = struct{}{}
 		go func(targetAddr string) {
-			ctx, cancel := context.WithTimeout(baseCtx, 6*time.Second)
+			ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
 			defer cancel()
-			if _, err := n.DialDirectBootstrap(ctx, targetAddr); err != nil {
+			if _, err := n.dialDirectBootstrap(ctx, targetAddr, forceReplace); err != nil {
 				log.Printf("[mesh:%s] bootstrap dial %s failed: %v", n.cfg.NodeID, targetAddr, err)
 			}
 		}(a)
 	}
+}
+
+// OnNetworkChanged notifies the node that the host switched network interfaces
+// (e.g., Wi-Fi <-> 5G cellular handover). It updates preferred physical egress,
+// rebinds signaling sockets, and immediately re-dials known public seed endpoints
+// replacing any half-open links bound to the previous interface.
+func (n *Node) OnNetworkChanged(preferredIface string) {
+	transport.SetPreferredPhysicalInterface(preferredIface)
+	if n.sigCh != nil {
+		if ref, ok := n.sigCh.(signal.NetworkRefresher); ok {
+			go ref.RefreshNetwork()
+		}
+	}
+	seeds := n.collectSeedAddresses()
+	if len(seeds) > 0 {
+		n.dialSeedAddressesForce(seeds, true)
+	}
+	go n.broadcastAnnounce()
+	go n.probeRelayedPeersForDirectUpgrade()
 }

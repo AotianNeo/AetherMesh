@@ -80,6 +80,11 @@ func isLinuxVirtualTunnelInterface(name string) bool {
 		strings.HasPrefix(lower, "tailscale") ||
 		strings.HasPrefix(lower, "ppp") ||
 		strings.HasPrefix(lower, "docker") ||
+		strings.HasPrefix(lower, "veth") ||
+		strings.HasPrefix(lower, "br-") ||
+		strings.HasPrefix(lower, "virbr") ||
+		strings.HasPrefix(lower, "cni") ||
+		strings.HasPrefix(lower, "flannel") ||
 		strings.HasPrefix(lower, "dummy") ||
 		strings.HasPrefix(lower, "ifb") ||
 		strings.HasPrefix(lower, "sit") ||
@@ -235,6 +240,11 @@ func selectLinuxPhysicalEgress(dst net.IP, isV6 bool) (net.IP, string) {
 			return net.IPv6loopback, ""
 		}
 		return net.IPv4(127, 0, 0, 1).To4(), ""
+	}
+	if prefIf := PreferredPhysicalInterface(); prefIf != "" && !isLinuxVirtualTunnelInterface(prefIf) {
+		if physIP := pickLinuxUsableAddrOnInterface(prefIf, isV6); physIP != nil {
+			return physIP, prefIf
+		}
 	}
 	candIP := outboundLocalIP(dst)
 	if candIP != nil && !candIP.IsLoopback() && !isLinuxBenchmarkTUNIP(candIP) {

@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"aethermesh/internal/config"
@@ -85,40 +86,131 @@ func generateMobileToken() string {
 	return hex.EncodeToString(b)
 }
 
-// InstallDNSFallback installs a pure-Go DNS resolver on mobile targets where
-// /etc/resolv.conf is absent (notably Android static binaries).
-func InstallDNSFallback(dnsListRaw string) {
-	if _, err := os.Stat("/etc/resolv.conf"); err == nil && strings.TrimSpace(dnsListRaw) == "" {
-		return
+var (
+	mobileDNSMu        sync.RWMutex
+	mobileDNSServers   []string
+	mobileDNSInstalled bool
+	mobileDNSCursor    uint64
+)
+
+func isVirtualTunnelIfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(lower, "tun") ||
+		strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "meta") ||
+		strings.HasPrefix(lower, "wg") ||
+		strings.HasPrefix(lower, "tailscale") ||
+		strings.HasPrefix(lower, "ppp")
+}
+
+func collectLocalTunnelSubnets() []*net.IPNet {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
 	}
+	var nets []*net.IPNet
+	for _, ifc := range ifaces {
+		if !isVirtualTunnelIfaceName(ifc.Name) {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok && ipn.IP != nil {
+				nets = append(nets, ipn)
+			}
+		}
+	}
+	return nets
+}
+
+func isPoisonedOrTunnelDNSIP(ip net.IP, tunNets []*net.IPNet) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Reject RFC 2544 benchmark / Fake-IP (198.18.0.0/15) and mesh overlay (10.24.0.0/16).
+		if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+			return true
+		}
+		if v4[0] == 10 && v4[1] == 24 {
+			return true
+		}
+	}
+	for _, n := range tunNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeDNSServers(rawList []string, tunNets []*net.IPNet) []string {
 	var servers []string
 	seen := make(map[string]struct{})
-	addDNS := func(raw string) {
+	addDNS := func(raw string, checkFilter bool) {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			return
 		}
-		if _, _, err := net.SplitHostPort(s); err != nil {
-			s = net.JoinHostPort(strings.Trim(s, "[]"), "53")
+		host, port, err := net.SplitHostPort(s)
+		if err != nil {
+			host = strings.Trim(s, "[]")
+			port = "53"
 		}
-		if _, ok := seen[s]; !ok {
-			seen[s] = struct{}{}
-			servers = append(servers, s)
+		host = strings.Trim(host, "[]")
+		if idx := strings.IndexByte(host, '%'); idx >= 0 {
+			host = host[:idx]
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return
+		}
+		if checkFilter && isPoisonedOrTunnelDNSIP(ip, tunNets) {
+			return
+		}
+		norm := net.JoinHostPort(ip.String(), port)
+		if _, ok := seen[norm]; !ok {
+			seen[norm] = struct{}{}
+			servers = append(servers, norm)
 		}
 	}
-	for _, part := range strings.Split(dnsListRaw, ",") {
-		addDNS(part)
+	for _, part := range rawList {
+		addDNS(part, true)
 	}
-	addDNS("223.5.5.5:53")
-	addDNS("1.1.1.1:53")
-	addDNS("8.8.8.8:53")
+	for _, fb := range []string{
+		"223.5.5.5:53",
+		"119.29.29.29:53",
+		"1.1.1.1:53",
+		"8.8.8.8:53",
+		"[2400:3200::1]:53",
+		"[2606:4700:4700::1111]:53",
+	} {
+		addDNS(fb, false)
+	}
+	return servers
+}
 
+func ensureDynamicDNSResolverLocked() {
+	if mobileDNSInstalled {
+		return
+	}
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			mobileDNSMu.RLock()
+			srvs := append([]string(nil), mobileDNSServers...)
+			mobileDNSMu.RUnlock()
+			if len(srvs) == 0 {
+				return nil, errors.New("no dns server configured")
+			}
+			start := int((atomic.AddUint64(&mobileDNSCursor, 1) - 1) % uint64(len(srvs)))
 			var lastErr error
-			for _, srv := range servers {
+			for i := 0; i < len(srvs); i++ {
+				srv := srvs[(start+i)%len(srvs)]
 				c, err := dialer.DialContext(ctx, network, srv)
 				if err == nil {
 					return c, nil
@@ -131,7 +223,37 @@ func InstallDNSFallback(dnsListRaw string) {
 			return nil, lastErr
 		},
 	}
-	log.Printf("[mobile] pure-Go DNS resolver active (servers=%v)", servers)
+	mobileDNSInstalled = true
+}
+
+// UpdateDNSServers hot-reloads the active pure-Go DNS server list at runtime
+// (e.g. when Android switches between Wi-Fi and 5G cellular), filtering out
+// local VPN TUN DNS addresses and RFC 2544 Fake-IP ranges.
+func UpdateDNSServers(rawServers []string) []string {
+	tunNets := collectLocalTunnelSubnets()
+	servers := sanitizeDNSServers(rawServers, tunNets)
+	mobileDNSMu.Lock()
+	mobileDNSServers = servers
+	atomic.StoreUint64(&mobileDNSCursor, 0)
+	ensureDynamicDNSResolverLocked()
+	mobileDNSMu.Unlock()
+	log.Printf("[mobile] pure-Go DNS resolver updated (servers=%v)", servers)
+	return append([]string(nil), servers...)
+}
+
+// InstallDNSFallback installs a pure-Go DNS resolver on mobile targets where
+// /etc/resolv.conf is absent (notably Android static binaries).
+func InstallDNSFallback(dnsListRaw string) {
+	if _, err := os.Stat("/etc/resolv.conf"); err == nil && strings.TrimSpace(dnsListRaw) == "" {
+		return
+	}
+	var parts []string
+	for _, part := range strings.Split(dnsListRaw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	UpdateDNSServers(parts)
 }
 
 // NewEngine creates a mobile engine backed by dataDir and starts its loopback
@@ -1264,6 +1386,53 @@ func (e *Engine) Handler() http.Handler {
 			"bootstrap_addrs": merged,
 			"connected":       dialed,
 			"errors":          dialErrors,
+		})
+	})
+
+	mux.HandleFunc("/api/network/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			DNS       []string `json:"dns"`
+			DNSRaw    string   `json:"dns_raw"`
+			Interface string   `json:"interface"`
+			Transport string   `json:"transport"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		dnsInput := append([]string(nil), req.DNS...)
+		if strings.TrimSpace(req.DNSRaw) != "" {
+			for _, part := range strings.Split(req.DNSRaw, ",") {
+				if s := strings.TrimSpace(part); s != "" {
+					dnsInput = append(dnsInput, s)
+				}
+			}
+		}
+		effectiveDNS := UpdateDNSServers(dnsInput)
+		iface := strings.TrimSpace(req.Interface)
+		transportName := strings.TrimSpace(req.Transport)
+		transport.SetPreferredPhysicalInterface(iface)
+
+		e.mu.Lock()
+		node := e.node
+		e.mu.Unlock()
+		rebindTriggered := false
+		if node != nil {
+			rebindTriggered = true
+			go node.OnNetworkChanged(iface)
+		}
+		log.Printf("[mobile] network refresh applied (transport=%q interface=%q dns=%d rebind=%v)",
+			transportName, iface, len(effectiveDNS), rebindTriggered)
+		writeMobileJSON(w, 200, map[string]any{
+			"ok":               true,
+			"dns_servers":      effectiveDNS,
+			"interface":        iface,
+			"transport":        transportName,
+			"rebind_triggered": rebindTriggered,
 		})
 	})
 

@@ -441,8 +441,9 @@ func (n *Node) isOwnPeer(routeID string) bool {
 	}
 	n.mu.RLock()
 	rec, ok := n.peers[routeID]
+	own := ok && rec != nil && !rec.friend && rec.scope == "all"
 	n.mu.RUnlock()
-	return ok && !rec.friend && rec.scope == "all"
+	return own
 }
 
 // Start connects to all configured signaling channels, announces presence,
@@ -560,8 +561,10 @@ func (n *Node) announceLoop() {
 			n.mu.RLock()
 			noNeighbors := len(n.neighbors) == 0
 			n.mu.RUnlock()
-			if noNeighbors && len(n.cfg.BootstrapAddrs) > 0 {
-				n.dialSeedAddresses(n.cfg.BootstrapAddrs)
+			if noNeighbors {
+				if seeds := n.collectSeedAddresses(); len(seeds) > 0 {
+					n.dialSeedAddresses(seeds)
+				}
 			}
 			timer.Reset(randomAnnounceInterval())
 		}
@@ -1228,6 +1231,49 @@ func filterAdvertisedInterfaceIPs(ifAddrs []net.Addr, tcpPort int) []string {
 	return out
 }
 
+func isVirtualTunnelInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "lo" ||
+		strings.HasPrefix(lower, "tun") ||
+		strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "meta") ||
+		strings.HasPrefix(lower, "wg") ||
+		strings.HasPrefix(lower, "tailscale") ||
+		strings.HasPrefix(lower, "ppp") ||
+		strings.HasPrefix(lower, "docker") ||
+		strings.HasPrefix(lower, "veth") ||
+		strings.HasPrefix(lower, "br-") ||
+		strings.HasPrefix(lower, "virbr") ||
+		strings.HasPrefix(lower, "cni") ||
+		strings.HasPrefix(lower, "flannel") ||
+		strings.HasPrefix(lower, "dummy")
+}
+
+func collectNonVirtualInterfaceAddrs() ([]net.Addr, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return net.InterfaceAddrs()
+	}
+	var out []net.Addr
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isVirtualTunnelInterfaceName(ifc.Name) {
+			continue
+		}
+		addrs, aerr := ifc.Addrs()
+		if aerr != nil {
+			continue
+		}
+		out = append(out, addrs...)
+	}
+	if len(out) == 0 {
+		return net.InterfaceAddrs()
+	}
+	return out, nil
+}
+
 func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
 	if n.cfg.HideRelay {
 		return nil, 0
@@ -1255,7 +1301,7 @@ func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
 			host, _, _ := net.SplitHostPort(strings.TrimSpace(n.cfg.DirectListenAddr))
 			if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
 				addAddr(net.JoinHostPort(ip.String(), fmt.Sprintf("%d", tcpPort)))
-			} else if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+			} else if ifAddrs, err := collectNonVirtualInterfaceAddrs(); err == nil {
 				for _, a := range filterAdvertisedInterfaceIPs(ifAddrs, tcpPort) {
 					addAddr(a)
 				}
@@ -1328,12 +1374,26 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 		}
 	}
 	// Guard against rapid parallel dial race: if an active direct link to this peer
-	// was already established within the last 3 seconds, keep the winner instead of
-	// overwriting it with a duplicate candidate that the dialer is about to close.
+	// from the SAME remote IP was already established within the last 3 seconds, keep the
+	// winner instead of overwriting it. If the remote IP changed (e.g. Wi-Fi -> 5G handover),
+	// always accept the fresh link immediately.
+	newRemoteHost := ""
+	if fc.RemoteAddr() != nil {
+		if h, _, err := net.SplitHostPort(fc.RemoteAddr().String()); err == nil {
+			newRemoteHost = h
+		}
+	}
 	n.mu.RLock()
 	existing := n.neighbors[remoteID]
 	rec := n.peers[remoteID]
-	recentDirect := existing != nil && existing.tunnel != nil && rec != nil && !rec.directUpdatedAt.IsZero() && time.Since(rec.directUpdatedAt) < 3*time.Second
+	recentDirect := false
+	if existing != nil && existing.tunnel != nil && rec != nil && !rec.directUpdatedAt.IsZero() && time.Since(rec.directUpdatedAt) < 3*time.Second {
+		oldHost := ""
+		if h, _, err := net.SplitHostPort(existing.tunnel.ConnInfo().RemoteCandidate); err == nil {
+			oldHost = h
+		}
+		recentDirect = oldHost == "" || newRemoteHost == "" || oldHost == newRemoteHost
+	}
 	n.mu.RUnlock()
 	if recentDirect {
 		_ = fc.Close()
