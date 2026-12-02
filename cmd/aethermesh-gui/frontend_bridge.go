@@ -352,7 +352,13 @@ func (f *frontendShell) forwardState(w http.ResponseWriter, r *http.Request) {
 		}
 		backendHash, _ := payload["backend_build_hash"].(string)
 		payload["frontend_build_hash"] = f.buildHash
-		payload["backend_upgrade_needed"] = (f.buildHash != "" && backendHash != f.buildHash)
+		upgradeNeeded := false
+		if rawVer, hasVer := payload["daemon_feature_version"].(float64); hasVer {
+			upgradeNeeded = int(rawVer) < currentDaemonFeatureVersion
+		} else {
+			upgradeNeeded = (f.buildHash != "" && backendHash != f.buildHash)
+		}
+		payload["backend_upgrade_needed"] = upgradeNeeded
 		if hasMnem, _ := payload["has_session_mnemonic"].(bool); !hasMnem {
 			if acc, err := resolveDesktopSessionAccount(loadGUIConfig()); err == nil {
 				payload["has_session_mnemonic"] = true

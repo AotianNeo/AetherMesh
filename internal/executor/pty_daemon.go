@@ -193,10 +193,23 @@ func (d *ptyDaemonServer) handleConn(conn net.Conn) {
 // and a token-authenticated localhost IPC socket so AetherMesh crashes/restarts
 // never terminate active interactive terminal sessions.
 func RunPTYDaemon(id, shell, cwd string, cols, rows int, metaPath string) error {
+	return runPTYDaemonCore(id, shell, cwd, cols, rows, metaPath, false)
+}
+
+// StartPTYDaemonInProcess starts the same localhost IPC PTY daemon inside the
+// current process (used as an automatic fallback on mobile sandboxes where
+// re-executing the host binary is unavailable).
+func StartPTYDaemonInProcess(id, shell, cwd string, cols, rows int, metaPath string) error {
+	return runPTYDaemonCore(id, shell, cwd, cols, rows, metaPath, true)
+}
+
+func runPTYDaemonCore(id, shell, cwd string, cols, rows int, metaPath string, inProcess bool) error {
 	if id == "" || metaPath == "" {
 		return fmt.Errorf("id and meta path are required")
 	}
-	ignorePTYDaemonSignals()
+	if !inProcess {
+		ignorePTYDaemonSignals()
+	}
 
 	if cols <= 0 {
 		cols = 100
@@ -292,24 +305,32 @@ func RunPTYDaemon(id, shell, cwd string, cols, rows int, metaPath string) error 
 		}
 	}()
 
-	ctx := context.Background()
-	exitCode, waitErr := h.Wait(ctx)
-	select {
-	case <-readDone:
-	case <-time.After(80 * time.Millisecond):
-	}
-	_ = h.Close()
-	select {
-	case <-readDone:
-	case <-time.After(200 * time.Millisecond):
+	waitAndCleanup := func() {
+		ctx := context.Background()
+		exitCode, waitErr := h.Wait(ctx)
+		select {
+		case <-readDone:
+		case <-time.After(80 * time.Millisecond):
+		}
+		_ = h.Close()
+		select {
+		case <-readDone:
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		errMsg := ""
+		if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
+			errMsg = waitErr.Error()
+		}
+		srv.broadcastExit(exitCode, errMsg)
+		_ = ln.Close()
+		_ = os.Remove(metaPath)
 	}
 
-	errMsg := ""
-	if waitErr != nil && !errors.Is(waitErr, context.Canceled) {
-		errMsg = waitErr.Error()
+	if inProcess {
+		go waitAndCleanup()
+		return nil
 	}
-	srv.broadcastExit(exitCode, errMsg)
-	_ = ln.Close()
-	_ = os.Remove(metaPath)
+	waitAndCleanup()
 	return nil
 }

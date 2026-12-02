@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"aethermesh/internal/config"
+	"aethermesh/internal/executor"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
@@ -68,6 +69,11 @@ type Engine struct {
 	httpLn  net.Listener
 	httpSrv *http.Server
 	closed  bool
+
+	ptyBridge     *mobilePTYBridge
+	termuxCacheMu sync.Mutex
+	termuxCache   executor.TermuxStatus
+	termuxCacheAt time.Time
 }
 
 func generateMobileToken() string {
@@ -132,6 +138,7 @@ func NewEngine(dataDir, token string) *Engine {
 		dataDir = filepath.Join(config.DefaultConfigDir(), "mobile")
 	}
 	_ = os.MkdirAll(dataDir, 0o700)
+	_ = os.Setenv("AETHERMESH_DATA_DIR", dataDir)
 	if strings.TrimSpace(token) == "" {
 		token = generateMobileToken()
 	}
@@ -142,6 +149,7 @@ func NewEngine(dataDir, token string) *Engine {
 		vpnMode:      "global",
 		vpnExitPeer:  "auto",
 		vpnPipeConns: make(map[net.Conn]struct{}),
+		ptyBridge:    newMobilePTYBridge(dataDir),
 	}
 	e.loadContactsLocked()
 	e.loadVPNSettingsLocked()
@@ -610,6 +618,7 @@ func (e *Engine) Close() error {
 	e.closed = true
 	srv := e.httpSrv
 	pipeLn := e.vpnPipeLn
+	ptyBr := e.ptyBridge
 	e.closeRouterLocked()
 	e.stopNodeLocked()
 	if e.account != nil {
@@ -618,6 +627,9 @@ func (e *Engine) Close() error {
 	}
 	e.mu.Unlock()
 
+	if ptyBr != nil {
+		ptyBr.CloseAll()
+	}
 	if pipeLn != nil {
 		_ = pipeLn.Close()
 	}
@@ -625,6 +637,23 @@ func (e *Engine) Close() error {
 		_ = srv.Close()
 	}
 	return nil
+}
+
+func (e *Engine) getTermuxStatus(force bool) executor.TermuxStatus {
+	e.termuxCacheMu.Lock()
+	if !force && !e.termuxCacheAt.IsZero() && time.Since(e.termuxCacheAt) < 3*time.Second {
+		st := e.termuxCache
+		e.termuxCacheMu.Unlock()
+		return st
+	}
+	e.termuxCacheMu.Unlock()
+
+	st := executor.ProbeTermuxStatus(e.dataDir)
+	e.termuxCacheMu.Lock()
+	e.termuxCache = st
+	e.termuxCacheAt = time.Now()
+	e.termuxCacheMu.Unlock()
+	return st
 }
 
 // Handler returns the loopback-restricted HTTP handler serving the shared Web UI and APIs.
@@ -673,6 +702,7 @@ func (e *Engine) Handler() http.Handler {
 			"peers":       []mesh.PeerInfo{},
 			"chats":       []protocol.ChatMessage{},
 			"vpn":         vpnSnap,
+			"termux":      e.getTermuxStatus(false),
 		}
 		if acc != nil {
 			resp["account_id"] = acc.AccountID
@@ -1132,6 +1162,156 @@ func (e *Engine) Handler() http.Handler {
 			return
 		}
 		writeMobileJSON(w, 200, map[string]any{"result": out, "via": via})
+	})
+
+	mux.HandleFunc("/api/termux/status", func(w http.ResponseWriter, r *http.Request) {
+		st := e.getTermuxStatus(true)
+		writeMobileJSON(w, 200, st)
+	})
+
+	mux.HandleFunc("/api/termux/configure", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			HostPort      string `json:"host_port"`
+			User          string `json:"user"`
+			Password      string `json:"password"`
+			ClearPassword bool   `json:"clear_password"`
+			Disabled      *bool  `json:"disabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		cur := executor.LoadTermuxConfig(e.dataDir)
+		if strings.TrimSpace(req.HostPort) != "" {
+			cur.HostPort = strings.TrimSpace(req.HostPort)
+		}
+		if strings.TrimSpace(req.User) != "" {
+			cur.User = strings.TrimSpace(req.User)
+		}
+		if req.ClearPassword {
+			cur.Password = ""
+		} else if req.Password != "" {
+			cur.Password = req.Password
+		}
+		if req.Disabled != nil {
+			cur.Disabled = *req.Disabled
+		}
+		if _, err := executor.SaveTermuxConfig(e.dataDir, cur); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		st := e.getTermuxStatus(true)
+		writeMobileJSON(w, 200, map[string]any{"ok": true, "termux": st})
+	})
+
+	mux.HandleFunc("/api/pty/open", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Target string `json:"target"`
+			Shell  string `json:"shell"`
+			Cols   int    `json:"cols"`
+			Rows   int    `json:"rows"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		e.mu.Lock()
+		node := e.node
+		e.mu.Unlock()
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		out, err := e.ptyBridge.Open(ctx, node, req.Target, req.Shell, req.Cols, req.Rows)
+		if err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeMobileJSON(w, 200, out)
+	})
+
+	mux.HandleFunc("/api/pty/poll", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			SessionID string `json:"session_id"`
+			Offset    int64  `json:"offset"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		out, err := e.ptyBridge.Poll(req.SessionID, req.Offset)
+		if err != nil {
+			writeMobileJSON(w, 404, map[string]any{"error": err.Error()})
+			return
+		}
+		writeMobileJSON(w, 200, out)
+	})
+
+	mux.HandleFunc("/api/pty/input", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			SessionID  string `json:"session_id"`
+			DataBase64 string `json:"data_b64"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := e.ptyBridge.WriteInput(req.SessionID, req.DataBase64); err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeMobileJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/pty/resize", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			SessionID string `json:"session_id"`
+			Cols      int    `json:"cols"`
+			Rows      int    `json:"rows"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := e.ptyBridge.Resize(req.SessionID, req.Cols, req.Rows); err != nil {
+			writeMobileJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeMobileJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/pty/close", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMobileJSON(w, 405, map[string]any{"error": "method not allowed"})
+			return
+		}
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeMobileJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		e.ptyBridge.CloseSession(req.SessionID)
+		writeMobileJSON(w, 200, map[string]any{"ok": true})
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

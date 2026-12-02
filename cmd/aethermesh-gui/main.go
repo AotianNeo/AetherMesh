@@ -778,9 +778,10 @@ func (s *appState) routes() http.Handler {
 			"agent_exit":          s.agentExit,
 			"visiontcp_supported": transport.VisionTCPSupported(),
 			"visiontcp_hint":      transport.VisionTCPPrivilegeHint(),
-			"service":             getServiceStatus(),
-			"backend_build_hash":  s.buildHash,
-			"config":              redactGUIConfig(s.cfg),
+			"service":                getServiceStatus(),
+			"backend_build_hash":     s.buildHash,
+			"daemon_feature_version": currentDaemonFeatureVersion,
+			"config":                 redactGUIConfig(s.cfg),
 			"peers":               []mesh.PeerInfo{},
 			"chats":               []protocol.ChatMessage{},
 		}
