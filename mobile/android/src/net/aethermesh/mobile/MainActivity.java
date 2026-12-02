@@ -392,5 +392,49 @@ public class MainActivity extends Activity {
                 startService(svc);
             });
         }
+
+        @JavascriptInterface
+        public boolean isTermuxInstalled() {
+            try {
+                getPackageManager().getPackageInfo("com.termux", 0);
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean launchTermux() {
+            try {
+                Intent launch = getPackageManager().getLaunchIntentForPackage("com.termux");
+                if (launch == null) {
+                    return false;
+                }
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(launch);
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "launchTermux failed: " + e.getMessage());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String wakeTermuxSshd() {
+            try {
+                Intent intent = new Intent("com.termux.RUN_COMMAND");
+                intent.setClassName("com.termux", "com.termux.app.RunCommandService");
+                intent.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/sshd");
+                intent.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(intent);
+                } else {
+                    startService(intent);
+                }
+                return "ok";
+            } catch (Exception e) {
+                return e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+        }
     }
 }

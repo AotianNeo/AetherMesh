@@ -386,10 +386,11 @@
       <div id="daemonUpgradeBanner" style="display:none;background:#eff6ff;border:1px solid #bfdbfe;border-left:3.5px solid #2563eb;color:var(--text);border-radius:12px;padding:13px 16px;font-size:12.5px;line-height:1.5;align-items:center;justify-content:space-between;gap:14px;margin-bottom:14px;box-shadow:0 1px 2px rgba(15,23,42,0.03);">
         <div>
           <div style="font-weight:600;color:#1e3a8a;">检测到后台特权服务版本落后</div>
-          <div style="color:var(--muted);font-size:12px;margin-top:2px;">后台特权守护进程仍在运行旧版本，点击右侧「立即升级后台服务」即可启用模拟器本地直连与最新网络特性。</div>
+          <div style="color:var(--muted);font-size:12px;margin-top:2px;">后台 root 守护进程位于 /Library/Application Support/AetherMesh/aethermesh-daemon，命令行更新前端 .app 不会越权静默覆盖它。点击右侧授权升级一次后，后续仅更新界面将不再提示。</div>
         </div>
         <div style="display:flex;gap:8px;flex-shrink:0;">
           <button id="upgradeDaemonBannerBtn" class="btn btn-sm btn-primary" onclick="upgradeDaemonService()">立即升级后台服务</button>
+          <button class="btn btn-sm" onclick="dismissUpgradeBanner()">暂不提示</button>
         </div>
       </div>
       <!-- Overview -->
@@ -1158,6 +1159,15 @@ async function upgradeDaemonService() {
   }
 }
 
+function dismissUpgradeBanner() {
+  try {
+    const key = (state && state.backend_build_hash) ? String(state.backend_build_hash) : 'legacy';
+    localStorage.setItem('aether_dismissed_upgrade_hash', key);
+  } catch (e) {}
+  const upgBanner = document.getElementById('daemonUpgradeBanner');
+  if (upgBanner) upgBanner.style.display = 'none';
+}
+
 let brandAnimRaf = 0;
 
 window.playBrandBreakout = function() {
@@ -1421,7 +1431,12 @@ function render() {
   }
   const upgBanner = document.getElementById('daemonUpgradeBanner');
   if (upgBanner) {
-    upgBanner.style.display = state.backend_upgrade_needed ? 'flex' : 'none';
+    let dismissed = false;
+    try {
+      const curKey = state.backend_build_hash ? String(state.backend_build_hash) : 'legacy';
+      dismissed = localStorage.getItem('aether_dismissed_upgrade_hash') === curKey;
+    } catch (e) {}
+    upgBanner.style.display = (state.backend_upgrade_needed && !dismissed) ? 'flex' : 'none';
   }
   const instSettingsBtn = document.getElementById('installDaemonSettingsBtn');
   if (instSettingsBtn) {

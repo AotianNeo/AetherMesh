@@ -118,3 +118,58 @@ func TestFrontendShellDetectsBackendUpgradeNeeded(t *testing.T) {
 		t.Fatalf("expected backend_upgrade_needed=false, got %#v", out2["backend_upgrade_needed"])
 	}
 }
+
+func TestFrontendShellFeatureVersionSkipsUIOnlyRebuild(t *testing.T) {
+	backendVer := currentDaemonFeatureVersion
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			http.SetCookie(w, &http.Cookie{Name: "aether_token", Value: "tok-ver"})
+			_, _ = w.Write([]byte(`{"ok":true,"role":"backend"}`))
+		case "/api/state":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"connected":              true,
+				"backend_build_hash":     "old-ui-hash-aaa",
+				"daemon_feature_version": backendVer,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+
+	sh := newFrontendShell(backend.Listener.Addr().String())
+	sh.buildHash = "new-ui-hash-bbb"
+	sh.listenPort = "0"
+	h := sh.routes()
+
+	// Same daemon_feature_version with different binary hash (UI-only rebuild) -> false.
+	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:0/api/state", nil)
+	req1.RemoteAddr = "127.0.0.1:50002"
+	req1.AddCookie(&http.Cookie{Name: "aether_token", Value: sh.sessionToken})
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	var out1 map[string]any
+	if err := json.Unmarshal(rec1.Body.Bytes(), &out1); err != nil {
+		t.Fatalf("decode out1: %v", err)
+	}
+	if out1["backend_upgrade_needed"] != false {
+		t.Fatalf("expected backend_upgrade_needed=false on matching feature version, got %#v", out1["backend_upgrade_needed"])
+	}
+
+	// Older daemon_feature_version -> true.
+	backendVer = currentDaemonFeatureVersion - 1
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:0/api/state", nil)
+	req2.RemoteAddr = "127.0.0.1:50002"
+	req2.AddCookie(&http.Cookie{Name: "aether_token", Value: sh.sessionToken})
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	var out2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatalf("decode out2: %v", err)
+	}
+	if out2["backend_upgrade_needed"] != true {
+		t.Fatalf("expected backend_upgrade_needed=true on older feature version, got %#v", out2["backend_upgrade_needed"])
+	}
+}

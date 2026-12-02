@@ -244,7 +244,7 @@ func (s *PTYSupervisor) AuthorizeSubscriber(ptyID, ownerID, subscriberID string)
 	return s.saveACLLocked(ptyID, acl)
 }
 
-func (s *PTYSupervisor) spawnDaemon(ptyID string, req protocol.PTYOpenRequest, cols, rows int, metaPath string) error {
+func (s *PTYSupervisor) spawnDaemon(ptyID string, req protocol.PTYOpenRequest, cols, rows int, metaPath string) (<-chan error, error) {
 	makeCmd := func(allowBreakaway bool) *exec.Cmd {
 		args := []string{
 			"pty-daemon",
@@ -260,16 +260,26 @@ func (s *PTYSupervisor) spawnDaemon(ptyID string, req protocol.PTYOpenRequest, c
 		return cmd
 	}
 
+	if strings.TrimSpace(s.daemonBin) == "" {
+		return nil, StartPTYDaemonInProcess(ptyID, req.Shell, req.Cwd, cols, rows, metaPath)
+	}
+
 	cmd := makeCmd(true)
 	if err := cmd.Start(); err != nil {
 		// On Windows inside restricted Job Objects, CREATE_BREAKAWAY_FROM_JOB can fail with ACCESS_DENIED.
 		cmd = makeCmd(false)
 		if err2 := cmd.Start(); err2 != nil {
-			return err2
+			// Fallback to in-process PTY daemon on restricted mobile sandboxes (e.g. iOS / SELinux).
+			if inErr := StartPTYDaemonInProcess(ptyID, req.Shell, req.Cwd, cols, rows, metaPath); inErr == nil {
+				return nil, nil
+			} else {
+				return nil, inErr
+			}
 		}
 	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- cmd.Wait() }()
+	return doneCh, nil
 }
 
 // Open spawns a new detached pty-daemon and binds ownership to subscriberID.
@@ -297,7 +307,8 @@ func (s *PTYSupervisor) Open(subscriberID string, req protocol.PTYOpenRequest) (
 	}
 	s.mu.Unlock()
 
-	if err := s.spawnDaemon(ptyID, req, cols, rows, metaPath); err != nil {
+	procDone, err := s.spawnDaemon(ptyID, req, cols, rows, metaPath)
+	if err != nil {
 		s.mu.Lock()
 		delete(s.acls, ptyID)
 		s.mu.Unlock()
@@ -305,6 +316,7 @@ func (s *PTYSupervisor) Open(subscriberID string, req protocol.PTYOpenRequest) (
 		return protocol.PTYOpenResponse{}, fmt.Errorf("spawn pty-daemon: %w", err)
 	}
 
+	fallbackTried := false
 	deadline := time.Now().Add(6 * time.Second)
 	var meta ptyDaemonMeta
 	for time.Now().Before(deadline) {
@@ -312,11 +324,31 @@ func (s *PTYSupervisor) Open(subscriberID string, req protocol.PTYOpenRequest) (
 		if err == nil && json.Unmarshal(raw, &meta) == nil && meta.Addr != "" && meta.Token != "" {
 			sp, err := s.connectDaemon(meta, subscriberID)
 			if err == nil {
+				if replay := sp.scrollbackCopy(); len(replay) > 0 && s.onOutput != nil {
+					s.onOutput([]string{subscriberID}, sp.meta.PTYID, base64.StdEncoding.EncodeToString(replay))
+				}
 				return protocol.PTYOpenResponse{
 					PTYID: sp.meta.PTYID,
 					Shell: sp.meta.Shell,
 					Cwd:   sp.meta.Cwd,
 				}, nil
+			}
+		}
+		if procDone != nil && !fallbackTried {
+			select {
+			case <-procDone:
+				fallbackTried = true
+				if _, statErr := os.Stat(metaPath); statErr != nil {
+					if inErr := StartPTYDaemonInProcess(ptyID, req.Shell, req.Cwd, cols, rows, metaPath); inErr != nil {
+						s.mu.Lock()
+						delete(s.acls, ptyID)
+						s.mu.Unlock()
+						_ = os.Remove(s.aclPath(ptyID))
+						return protocol.PTYOpenResponse{}, inErr
+					}
+					continue
+				}
+			default:
 			}
 		}
 		time.Sleep(40 * time.Millisecond)

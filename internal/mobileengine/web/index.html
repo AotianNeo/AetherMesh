@@ -334,6 +334,30 @@
     padding: 10px; font-family: var(--mono); font-size: 11.5px; color: #dbe5f4;
     overflow-x: auto; max-height: 240px; white-space: pre-wrap; word-break: break-all;
   }
+
+  /* Interactive Terminal Screen */
+  .term-viewport {
+    flex: 1; background: #090b0f; color: #e2e8f0;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.48;
+    padding: 12px 12px 18px; overflow-y: auto; overflow-x: auto;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .term-keys {
+    display: flex; gap: 6px; padding: 7px 10px;
+    background: #141720; border-top: 1px solid var(--border);
+    overflow-x: auto; flex-shrink: 0;
+  }
+  .term-key-btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    border-radius: 8px; padding: 5px 10px; font-family: var(--mono);
+    font-size: 11.5px; font-weight: 700; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  }
+  .term-key-btn:active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+  .term-cmd-box {
+    background: #0d0f13; border: 1px solid rgba(0,247,130,0.28); border-radius: 10px;
+    padding: 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+    color: #b7f7d8; word-break: break-all; max-height: 120px; overflow-y: auto;
+  }
 </style>
 </head>
 <body>
@@ -592,6 +616,65 @@
   </div>
 </section>
 
+<!-- Screen 6: Interactive Terminal (Local Termux / Remote Mesh Peer) -->
+<section id="screen-terminal" class="screen">
+  <div class="subbar">
+    <button class="icon-btn" onclick="closeInteractiveTerminal()">←</button>
+    <div style="flex:1;min-width:0;">
+      <div id="termScreenTitle" class="subbar-title">交互式终端</div>
+      <div id="termScreenSub" style="font-size:11px;color:var(--muted);font-family:var(--mono);">正在连接...</div>
+    </div>
+    <button class="btn btn-ghost btn-sm" onclick="reconnectTerminal()">重连</button>
+  </div>
+  <div id="termViewport" class="term-viewport"></div>
+  <div class="term-keys">
+    <button class="term-key-btn" onclick="sendTermRaw('\x03')">Ctrl+C</button>
+    <button class="term-key-btn" onclick="sendTermRaw('\t')">Tab</button>
+    <button class="term-key-btn" onclick="sendTermRaw('\x1b[A')">↑</button>
+    <button class="term-key-btn" onclick="sendTermRaw('\x1b[B')">↓</button>
+    <button class="term-key-btn" onclick="sendTermRaw('\x0c')">清屏</button>
+    <button class="term-key-btn" onclick="sendTermRaw('\x04')">Ctrl+D</button>
+    <button class="term-key-btn" onclick="appendTermInput('/')">/</button>
+    <button class="term-key-btn" onclick="appendTermInput('-')">-</button>
+    <button class="term-key-btn" onclick="appendTermInput('~')">~</button>
+  </div>
+  <div class="chat-composer">
+    <input id="termCmdInput" type="text" style="font-family:var(--mono);font-size:13.5px;" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入命令并回车，例如 uname -a" onkeydown="if(event.key==='Enter')sendTermLine()" />
+    <button class="btn btn-primary btn-sm" onclick="sendTermLine()">发送</button>
+  </div>
+</section>
+
+<!-- Sheet: Termux Direct Shell Setup -->
+<div id="termuxSetupSheet" class="modal-backdrop" onclick="if(event.target===this)closeModal('termuxSetupSheet')">
+  <div class="sheet" style="max-height:86vh;overflow-y:auto;">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">本机 Termux Shell 直连配置</div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <span style="font-size:12px;color:var(--muted);">当前接入状态</span>
+      <span id="termuxSheetBadge" class="pill pill-muted">检测中...</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);line-height:1.55;">
+      未 Root 手机通过本机回环 SSH（127.0.0.1:8022）直连 Termux，已自动生成专属 Ed25519 公钥。在 Termux 中粘贴执行下方一键命令即可永久启用：
+    </div>
+    <div id="termuxSetupCmdBox" class="term-cmd-box">正在生成配置命令...</div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn btn-primary btn-sm" style="flex:1;" onclick="copyAndOpenTermux()">复制命令并打开 Termux</button>
+      <button class="btn btn-ghost btn-sm" onclick="wakeTermuxService()">唤醒 sshd</button>
+    </div>
+    <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
+      <div style="font-size:11.5px;color:var(--muted);font-weight:700;">高级参数（仅限本机回环地址）</div>
+      <div style="display:flex;gap:8px;">
+        <input id="termuxHostPortInput" class="input" style="padding:9px 12px;font-family:var(--mono);font-size:13px;" placeholder="127.0.0.1:8022" value="127.0.0.1:8022" />
+        <input id="termuxPassInput" class="input" type="password" style="padding:9px 12px;font-size:13px;" placeholder="可选 SSH 密码" />
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="saveTermuxSettings()">保存并重新检测</button>
+        <button class="btn btn-primary btn-sm" style="flex:1;" onclick="closeModal('termuxSetupSheet');openInteractiveTerminal('local','本机 Termux');">立即打开终端</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Sheet: Add Friend by 05... Account ID -->
 <div id="addContactSheet" class="modal-backdrop" onclick="if(event.target===this)closeModal('addContactSheet')">
   <div class="sheet">
@@ -615,8 +698,9 @@
     <div id="toolSheetTitle" class="sheet-title">设备管理</div>
     <div id="toolSheetMeta" style="font-size:12px;color:var(--muted);font-family:var(--mono);"></div>
     <div style="display:flex;gap:8px;">
-      <button class="btn btn-primary btn-sm" style="flex:1;" onclick="openChatFromTool()">加密聊天</button>
-      <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="fetchDeviceSysInfo()">查询系统详情</button>
+      <button class="btn btn-primary btn-sm" style="flex:1;" onclick="openTerminalFromTool()">交互式终端</button>
+      <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="openChatFromTool()">加密聊天</button>
+      <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="fetchDeviceSysInfo()">系统详情</button>
     </div>
     <div style="display:flex;gap:8px;">
       <input id="quickExecCmd" class="input" style="padding:9px 12px;font-family:var(--mono);font-size:13px;" placeholder="远程命令，例如 uptime" />
@@ -635,6 +719,13 @@ let activeChatTarget = '';
 let activeToolTarget = '';
 let revealedMnemonic = '';
 let previewTimer = null;
+let termSessionId = '';
+let termTarget = '';
+let termTitle = '';
+let termOffset = 0;
+let termPollTimer = null;
+let termLines = [''];
+let termCachedStatus = null;
 
 function escHTML(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
@@ -1114,10 +1205,36 @@ function renderAll() {
 
   // Devices Tab
   const devBody = document.getElementById('deviceListBody');
+  devBody.innerHTML = '';
+  const tx = appState.termux || {};
+  const txBadge = tx.mode === 'ssh'
+    ? { label: 'Termux SSH 已直连', cls: 'pill-green' }
+    : (tx.mode === 'root_su'
+      ? { label: 'Termux Root 直连', cls: 'pill-green' }
+      : { label: '待配置 Termux · 系统 sh', cls: 'pill-amber' });
+  const localCard = document.createElement('div');
+  localCard.className = 'card';
+  localCard.style.padding = '14px';
+  localCard.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+      <div style="font-weight:800;font-size:14.5px;">本机终端 · Termux Shell</div>
+      <span class="pill ${txBadge.cls}">${escHTML(txBadge.label)}</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);line-height:1.5;margin-bottom:10px;">
+      桌面端远程终端接入本手机或手机本地打开终端时，将优先直连本机 Termux（${escHTML(tx.host_port || '127.0.0.1:8022')}）。
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn btn-primary btn-sm" style="flex:1;" onclick="openInteractiveTerminal('local','本机 Termux')">打开本机终端</button>
+      <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="openTermuxSetupSheet()">Termux 直连配置</button>
+    </div>`;
+  devBody.appendChild(localCard);
+
   if (peers.length === 0) {
-    devBody.innerHTML = `<div class="empty-state">正在通过去中心化 DHT 与局域网发现同助记词设备...<br/><span style="font-size:12px;">在电脑端“网络与密钥设置”导入相同 12 词助记词即可自动接入</span></div>`;
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerHTML = `正在通过去中心化 DHT 与局域网发现同助记词设备...<br/><span style="font-size:12px;">在电脑端“网络与密钥设置”导入相同 12 词助记词即可自动接入</span>`;
+    devBody.appendChild(empty);
   } else {
-    devBody.innerHTML = '';
     peers.forEach(p => {
       const proto = formatTransportPill(p);
       const hopText = p.direct ? (p.lan ? '局域网直连' : '公网直连 1跳') : ('中继 ' + (p.hops || 1) + '跳');
@@ -1234,6 +1351,242 @@ function openChatFromTool() {
   if (activeToolTarget) openChatRoom(activeToolTarget, activeToolTarget);
 }
 
+function openTerminalFromTool() {
+  closeModal('deviceToolSheet');
+  if (activeToolTarget) openInteractiveTerminal(activeToolTarget, activeToolTarget);
+}
+
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function base64ToUtf8(b64) {
+  if (!b64) return '';
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+function renderAnsiHtml(text) {
+  const palette = {
+    30:'#64748b',31:'#f87171',32:'#00f782',33:'#fbbf24',34:'#60a5fa',35:'#c084fc',36:'#2dd4bf',37:'#e2e8f0',
+    90:'#94a3b8',91:'#fca5a5',92:'#4ade80',93:'#fde047',94:'#93c5fd',95:'#d8b4fe',96:'#5eead4',97:'#ffffff'
+  };
+  let html = '';
+  let color = '';
+  let bold = false;
+  const re = /\x1b\[([0-9;]*)m/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) {
+      const seg = escHTML(text.slice(last, m.index));
+      html += (color || bold) ? `<span style="${color ? 'color:'+color+';' : ''}${bold ? 'font-weight:700;' : ''}">${seg}</span>` : seg;
+    }
+    const codes = (m[1] || '0').split(';').map(x => parseInt(x, 10) || 0);
+    for (let i = 0; i < codes.length; i++) {
+      const c = codes[i];
+      if (c === 0) { color = ''; bold = false; }
+      else if (c === 1) { bold = true; }
+      else if (c === 38 && codes[i + 1] === 5 && codes[i + 2] !== undefined) {
+        color = codes[i + 2] === 48 ? '#00f782' : '#4da3ff';
+        i += 2;
+      } else if (palette[c]) {
+        color = palette[c];
+      }
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) {
+    const seg = escHTML(text.slice(last));
+    html += (color || bold) ? `<span style="${color ? 'color:'+color+';' : ''}${bold ? 'font-weight:700;' : ''}">${seg}</span>` : seg;
+  }
+  return html;
+}
+
+function appendTerminalChunk(chunk) {
+  if (!chunk) return;
+  if (chunk.indexOf('\x1b[2J') >= 0) {
+    termLines = [''];
+    chunk = chunk.split('\x1b[2J').pop();
+  }
+  // Strip non-SGR CSI / OSC sequences cleanly while keeping SGR colors.
+  const cleaned = chunk
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, '')
+    .replace(/\x1b[()][0-9A-Za-z]/g, '');
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '\n') {
+      termLines.push('');
+      if (termLines.length > 600) termLines.shift();
+    } else if (ch === '\r') {
+      if (cleaned[i + 1] !== '\n') {
+        termLines[termLines.length - 1] = '';
+      }
+    } else if (ch === '\b') {
+      const cur = termLines[termLines.length - 1];
+      termLines[termLines.length - 1] = cur.slice(0, -1);
+    } else {
+      termLines[termLines.length - 1] += ch;
+    }
+  }
+  const vp = document.getElementById('termViewport');
+  vp.innerHTML = renderAnsiHtml(termLines.join('\n'));
+  vp.scrollTop = vp.scrollHeight;
+}
+
+async function openInteractiveTerminal(target, title) {
+  if (termSessionId) {
+    await api('/api/pty/close', { session_id: termSessionId }).catch(() => {});
+    termSessionId = '';
+  }
+  clearInterval(termPollTimer);
+  termTarget = target || 'local';
+  termTitle = title || (termTarget === 'local' ? '本机 Termux' : termTarget);
+  termOffset = 0;
+  termLines = [''];
+  document.getElementById('termScreenTitle').textContent = termTitle;
+  document.getElementById('termScreenSub').textContent = '正在建立交互式 PTY 会话...';
+  document.getElementById('termViewport').textContent = '';
+  openScreen('screen-terminal');
+
+  const r = await api('/api/pty/open', { target: termTarget, shell: 'auto', cols: 80, rows: 24 });
+  if (r.error) {
+    document.getElementById('termScreenSub').textContent = '启动失败';
+    appendTerminalChunk('\x1b[31m[错误] ' + r.error + '\x1b[0m\n');
+    return;
+  }
+  termSessionId = r.session_id;
+  document.getElementById('termScreenSub').textContent = (r.shell || 'shell') + (r.cwd ? ' · ' + r.cwd : '');
+  if (r.data_b64) {
+    appendTerminalChunk(base64ToUtf8(r.data_b64));
+  }
+  termOffset = Number(r.next_offset || 0);
+  termPollTimer = setInterval(pollTerminalOnce, 140);
+  setTimeout(pollTerminalOnce, 60);
+}
+
+async function pollTerminalOnce() {
+  if (!termSessionId) return;
+  try {
+    const r = await api('/api/pty/poll', { session_id: termSessionId, offset: termOffset });
+    if (r.error) {
+      clearInterval(termPollTimer);
+      return;
+    }
+    if (r.data_b64) {
+      appendTerminalChunk(base64ToUtf8(r.data_b64));
+    }
+    if (typeof r.next_offset === 'number') {
+      termOffset = r.next_offset;
+    }
+    if (r.alive === false) {
+      clearInterval(termPollTimer);
+      document.getElementById('termScreenSub').textContent = (r.shell || 'shell') + ' · 已退出 (code=' + (r.exit_code || 0) + ')';
+    }
+  } catch (e) {}
+}
+
+async function sendTermRaw(str) {
+  if (!termSessionId) return toast('终端尚未连接');
+  const r = await api('/api/pty/input', { session_id: termSessionId, data_b64: utf8ToBase64(str) });
+  if (r.error) return toast('发送失败：' + r.error);
+  setTimeout(pollTerminalOnce, 60);
+}
+
+async function sendTermLine() {
+  const inp = document.getElementById('termCmdInput');
+  const line = inp.value || '';
+  inp.value = '';
+  await sendTermRaw(line + '\n');
+}
+
+function appendTermInput(ch) {
+  const inp = document.getElementById('termCmdInput');
+  inp.value = (inp.value || '') + ch;
+  inp.focus();
+}
+
+function reconnectTerminal() {
+  openInteractiveTerminal(termTarget || 'local', termTitle || '本机 Termux');
+}
+
+async function closeInteractiveTerminal() {
+  clearInterval(termPollTimer);
+  const sid = termSessionId;
+  termSessionId = '';
+  if (sid) {
+    api('/api/pty/close', { session_id: sid }).catch(() => {});
+  }
+  openScreen('screen-main');
+}
+
+async function openTermuxSetupSheet() {
+  openModal('termuxSetupSheet');
+  const badge = document.getElementById('termuxSheetBadge');
+  badge.textContent = '检测中...';
+  badge.className = 'pill pill-muted';
+  const st = await api('/api/termux/status');
+  termCachedStatus = st;
+  document.getElementById('termuxSetupCmdBox').textContent = st.setup_command || 'pkg install -y openssh && sshd';
+  document.getElementById('termuxHostPortInput').value = st.host_port || '127.0.0.1:8022';
+  if (st.mode === 'ssh') {
+    badge.textContent = 'Termux SSH 已连通';
+    badge.className = 'pill pill-green';
+  } else if (st.mode === 'root_su') {
+    badge.textContent = 'Root 直连 Termux 可用';
+    badge.className = 'pill pill-green';
+  } else {
+    badge.textContent = '未检测到 127.0.0.1:8022';
+    badge.className = 'pill pill-amber';
+  }
+}
+
+function copyAndOpenTermux() {
+  const cmd = (termCachedStatus && termCachedStatus.setup_command) || document.getElementById('termuxSetupCmdBox').textContent;
+  copyText(cmd);
+  if (window.AndroidBridge && typeof window.AndroidBridge.launchTermux === 'function') {
+    const ok = window.AndroidBridge.launchTermux();
+    if (!ok) {
+      toast('命令已复制；未检测到本机安装 Termux 应用');
+    }
+  }
+}
+
+async function wakeTermuxService() {
+  if (window.AndroidBridge && typeof window.AndroidBridge.wakeTermuxSshd === 'function') {
+    const res = window.AndroidBridge.wakeTermuxSshd();
+    if (res === 'ok') {
+      toast('已向 Termux 发送 sshd 唤醒指令，正在检测...');
+      setTimeout(openTermuxSetupSheet, 900);
+      return;
+    }
+    toast('唤醒失败（需在 Termux 开启 allow-external-apps=true）：' + res);
+    return;
+  }
+  toast('仅在 Android 客户端支持后台唤醒 Termux');
+}
+
+async function saveTermuxSettings() {
+  const host_port = (document.getElementById('termuxHostPortInput').value || '').trim();
+  const password = document.getElementById('termuxPassInput').value || '';
+  const body = { host_port };
+  if (password) body.password = password;
+  const r = await api('/api/termux/configure', body);
+  if (r.error) return toast('保存失败：' + r.error);
+  document.getElementById('termuxPassInput').value = '';
+  toast(r.termux && r.termux.ssh_reachable ? '已保存并连通 Termux SSH' : '已保存配置，请确认 Termux 内 sshd 已运行');
+  await openTermuxSetupSheet();
+  await refreshState();
+}
+
+window.aetherOpenTerminal = openInteractiveTerminal;
+
 async function fetchDeviceSysInfo() {
   if (!activeToolTarget) return;
   const out = document.getElementById('toolSheetOutput');
@@ -1259,11 +1612,17 @@ async function runDeviceExec() {
 }
 
 window.handleAndroidBack = function() {
+  if (document.getElementById('termuxSetupSheet').classList.contains('open')) {
+    closeModal('termuxSetupSheet'); return true;
+  }
   if (document.getElementById('addContactSheet').classList.contains('open')) {
     closeModal('addContactSheet'); return true;
   }
   if (document.getElementById('deviceToolSheet').classList.contains('open')) {
     closeModal('deviceToolSheet'); return true;
+  }
+  if (document.getElementById('screen-terminal').classList.contains('active')) {
+    closeInteractiveTerminal(); return true;
   }
   if (document.getElementById('screen-chat').classList.contains('active')) {
     closeChatRoom(); return true;
