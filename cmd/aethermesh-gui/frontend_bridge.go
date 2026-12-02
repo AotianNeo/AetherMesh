@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"aethermesh/internal/webui"
 )
 
 type frontendShell struct {
@@ -235,28 +235,13 @@ func (f *frontendShell) routes() http.Handler {
 	mux.HandleFunc("/api/", f.forwardAPI)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		p := strings.TrimPrefix(r.URL.Path, "/")
-		if p == "" {
-			p = "index.html"
-			http.SetCookie(w, &http.Cookie{
-				Name:     "aether_token",
-				Value:    f.sessionToken,
-				Path:     "/",
-				HttpOnly: false,
-				SameSite: http.SameSiteStrictMode,
-			})
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			setDesktopSessionCookie(w, f.sessionToken)
 		}
-		data, err := webFS.ReadFile("web/" + p)
-		if err != nil {
+		if !webui.ServeAsset(w, r) {
 			http.NotFound(w, r)
 			return
 		}
-		if ct := mime.TypeByExtension(filepath.Ext(p)); ct != "" {
-			w.Header().Set("Content-Type", ct)
-		} else {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		}
-		_, _ = w.Write(data)
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -350,6 +335,8 @@ func (f *frontendShell) forwardState(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(body)
 			return
 		}
+		payload["ui_profile"] = "desktop"
+		payload["ui_capabilities"] = desktopUICapabilities()
 		backendHash, _ := payload["backend_build_hash"].(string)
 		payload["frontend_build_hash"] = f.buildHash
 		upgradeNeeded := false

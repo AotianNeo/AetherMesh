@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"embed"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -31,10 +30,10 @@ import (
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/transport"
+	"aethermesh/internal/webui"
 )
 
-//go:embed web/*
-var mobileWebFS embed.FS
+const mobileContentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 
 // MobileContact represents a trusted Session Account ID saved on the phone.
 type MobileContact struct {
@@ -705,13 +704,17 @@ func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
 }
 
 func (e *Engine) validToken(r *http.Request) bool {
-	tok := r.Header.Get("X-Aether-Token")
-	if tok == "" {
-		if c, err := r.Cookie("aether_mobile_token"); err == nil {
-			tok = c.Value
+	if tok := r.Header.Get("X-Aether-Token"); tok != "" {
+		return subtle.ConstantTimeCompare([]byte(tok), []byte(e.sessionToken)) == 1
+	}
+	for _, name := range []string{"aether_mobile_token", "aether_token"} {
+		if c, err := r.Cookie(name); err == nil && c.Value != "" {
+			if subtle.ConstantTimeCompare([]byte(c.Value), []byte(e.sessionToken)) == 1 {
+				return true
+			}
 		}
 	}
-	return tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(e.sessionToken)) == 1
+	return false
 }
 
 func writeMobileJSON(w http.ResponseWriter, code int, v any) {
@@ -833,23 +836,25 @@ func (e *Engine) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/healthz" {
 			http.NotFound(w, r)
 			return
 		}
-		b, err := mobileWebFS.ReadFile("web/index.html")
-		if err != nil {
-			http.Error(w, "missing mobile ui", 500)
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			for _, cookieName := range []string{"aether_mobile_token", "aether_token"} {
+				http.SetCookie(w, &http.Cookie{
+					Name:     cookieName,
+					Value:    e.sessionToken,
+					Path:     "/",
+					HttpOnly: false,
+					SameSite: http.SameSiteStrictMode,
+				})
+			}
+		}
+		if !webui.ServeAsset(w, r) {
+			http.NotFound(w, r)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     "aether_mobile_token",
-			Value:    e.sessionToken,
-			Path:     "/",
-			SameSite: http.SameSiteStrictMode,
-		})
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(b)
 	})
 
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
@@ -863,6 +868,18 @@ func (e *Engine) Handler() http.Handler {
 		e.mu.Unlock()
 
 		resp := map[string]any{
+			"ui_profile": "mobile",
+			"ui_capabilities": map[string]bool{
+				"terminal_poll":      true,
+				"mobile_vpn":         true,
+				"mobile_root_prompt": true,
+				"termux_wizard":      true,
+				"bootstrap_seeds":    true,
+				"contacts_manager":   true,
+				"account_onboarding": true,
+				"chat":               true,
+				"topology":           true,
+			},
 			"has_account":         acc != nil,
 			"connected":           node != nil,
 			"status":              status,
@@ -1592,6 +1609,7 @@ func (e *Engine) Handler() http.Handler {
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", mobileContentSecurityPolicy)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if !isLoopbackAddr(r.RemoteAddr) {
 			http.Error(w, "forbidden", http.StatusForbidden)

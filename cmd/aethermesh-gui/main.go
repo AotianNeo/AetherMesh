@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -30,12 +29,33 @@ import (
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/transport"
 	"aethermesh/internal/tun"
+	"aethermesh/internal/webui"
 )
 
-//go:embed web/*
-var webFS embed.FS
-
 const guiContentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+func setDesktopSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "aether_token",
+		Value:    token,
+		Path:     "/",
+		HttpOnly: false,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func desktopUICapabilities() map[string]bool {
+	return map[string]bool{
+		"terminal_ws":     true,
+		"remote_desktop":  true,
+		"daemon_service":  true,
+		"dock_replay":     true,
+		"tun_desktop":     true,
+		"account_session": true,
+		"chat":            true,
+		"topology":        true,
+	}
+}
 
 type guiConfig struct {
 	UserKey     string   `json:"user_key"`
@@ -533,44 +553,26 @@ func (s *appState) routes() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     "aether_token",
-			Value:    s.sessionToken,
-			Path:     "/",
-			HttpOnly: false,
-			SameSite: http.SameSiteStrictMode,
-		})
-		if s.headless {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": "backend"})
-			return
-		}
-		b, err := webFS.ReadFile("web/index.html")
-		if err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(b)
-	})
-
-	serveAsset := func(path, ctype string) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			b, err := webFS.ReadFile(path)
-			if err != nil {
-				http.NotFound(w, r)
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			setDesktopSessionCookie(w, s.sessionToken)
+			if s.headless && r.URL.Path == "/" {
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "role": "backend"})
 				return
 			}
-			w.Header().Set("Content-Type", ctype)
-			_, _ = w.Write(b)
 		}
-	}
-	mux.HandleFunc("/xterm.css", serveAsset("web/xterm.css", "text/css; charset=utf-8"))
-	mux.HandleFunc("/xterm.min.js", serveAsset("web/xterm.min.js", "application/javascript; charset=utf-8"))
-	mux.HandleFunc("/xterm-addon-fit.min.js", serveAsset("web/xterm-addon-fit.min.js", "application/javascript; charset=utf-8"))
+		if s.headless {
+			http.NotFound(w, r)
+			return
+		}
+		if !webui.ServeAsset(w, r) {
+			http.NotFound(w, r)
+			return
+		}
+	})
 
 	mux.HandleFunc("/api/pty/list", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"tabs": s.ptyMgr.List()})
@@ -766,24 +768,26 @@ func (s *appState) routes() http.Handler {
 		s.mu.Lock()
 		node := s.node
 		resp := map[string]any{
-			"connected":           node != nil,
-			"status":              s.statusText,
-			"node_id":             s.nodeID,
-			"route_id":            s.routeID,
-			"virtual_ip":          s.virtualIP,
-			"tun_active":          s.meshTUN != nil,
-			"tun_iface":           s.tunIface,
-			"agent_active":        s.agentActive,
-			"agent_listen":        s.agentListen,
-			"agent_exit":          s.agentExit,
-			"visiontcp_supported": transport.VisionTCPSupported(),
-			"visiontcp_hint":      transport.VisionTCPPrivilegeHint(),
+			"ui_profile":             "desktop",
+			"ui_capabilities":        desktopUICapabilities(),
+			"connected":              node != nil,
+			"status":                 s.statusText,
+			"node_id":                s.nodeID,
+			"route_id":               s.routeID,
+			"virtual_ip":             s.virtualIP,
+			"tun_active":             s.meshTUN != nil,
+			"tun_iface":              s.tunIface,
+			"agent_active":           s.agentActive,
+			"agent_listen":           s.agentListen,
+			"agent_exit":             s.agentExit,
+			"visiontcp_supported":    transport.VisionTCPSupported(),
+			"visiontcp_hint":         transport.VisionTCPPrivilegeHint(),
 			"service":                getServiceStatus(),
 			"backend_build_hash":     s.buildHash,
 			"daemon_feature_version": currentDaemonFeatureVersion,
 			"config":                 redactGUIConfig(s.cfg),
-			"peers":               []mesh.PeerInfo{},
-			"chats":               []protocol.ChatMessage{},
+			"peers":                  []mesh.PeerInfo{},
+			"chats":                  []protocol.ChatMessage{},
 		}
 		cfgSnap := s.cfg
 		s.mu.Unlock()
