@@ -1,7 +1,9 @@
 package net.aethermesh.mobile;
 
 import android.content.Intent;
+import android.net.Network;
 import android.net.VpnService;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
@@ -11,12 +13,14 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.lang.ref.WeakReference;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
 public class AetherVpnService extends VpnService {
     private static final String TAG = "AetherVpnService";
+    private static volatile WeakReference<AetherVpnService> activeInstance = new WeakReference<>(null);
 
     public static final String ACTION_START = "net.aethermesh.mobile.VPN_START";
     public static final String ACTION_STOP = "net.aethermesh.mobile.VPN_STOP";
@@ -29,10 +33,38 @@ public class AetherVpnService extends VpnService {
     public static final String EXTRA_TOKEN = "token";
 
     private volatile boolean running = false;
-    private ParcelFileDescriptor tunPfd;
+    private volatile ParcelFileDescriptor tunPfd;
     private Socket pipeSocket;
     private Thread txThread;
     private Thread rxThread;
+
+    public static void updateUnderlyingPhysicalNetwork(Network activeNet) {
+        AetherVpnService svc = activeInstance.get();
+        if (svc == null) {
+            return;
+        }
+        svc.applyUnderlyingNetwork(activeNet);
+    }
+
+    private void applyUnderlyingNetwork(Network activeNet) {
+        if (!running || tunPfd == null) {
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                setUnderlyingNetworks(activeNet != null ? new Network[]{activeNet} : null);
+                Log.i(TAG, "VPN underlying network roamed smoothly (TUN preserved): " + activeNet);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "setUnderlyingNetworks failed: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        activeInstance = new WeakReference<>(this);
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -127,6 +159,8 @@ public class AetherVpnService extends VpnService {
 
             pipeSocket = sock;
             running = true;
+            activeInstance = new WeakReference<>(this);
+            applyUnderlyingNetwork(MainActivity.getLastPhysicalNetwork());
 
             final ParcelFileDescriptor pfdRef = tunPfd;
             txThread = new Thread(() -> runUplinkLoop(pfdRef, sockOut), "aether-vpn-tx");
@@ -231,6 +265,9 @@ public class AetherVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
+        if (activeInstance.get() == this) {
+            activeInstance.clear();
+        }
         stopTunnel();
         super.onDestroy();
     }

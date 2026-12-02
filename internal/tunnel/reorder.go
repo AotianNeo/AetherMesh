@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	maxReorderChunks = 256
+	maxReorderChunks = 2048
 	maxReorderBytes  = 8 << 20 // 8 MiB per stream reorder buffer
 	// DefaultGapTimeout bounds how long a missing sequence gap may stall before failing and releasing buffered chunks.
 	DefaultGapTimeout = 15 * time.Second
@@ -78,11 +78,12 @@ func (r *ReorderBuffer) Push(seq uint64, data []byte) ([][]byte, error) {
 		}
 		return [][]byte{data}, nil
 	}
-	if err := r.CheckGapTimeout(); err != nil {
-		return nil, err
-	}
+	// Silently ignore replayed duplicates that were already delivered in-order.
 	if seq < r.nextExpected {
 		return nil, nil
+	}
+	if err := r.CheckGapTimeout(); err != nil {
+		return nil, err
 	}
 	if seq-r.nextExpected > maxReorderChunks {
 		return nil, fmt.Errorf("tcp reorder span exceeded (%d > %d)", seq-r.nextExpected, maxReorderChunks)
@@ -134,4 +135,22 @@ func (r *ReorderBuffer) IsComplete() bool {
 		return false
 	}
 	return r.finalSeq == 0 || r.nextExpected > r.finalSeq
+}
+
+// NextExpected returns the next contiguous sequence number expected by the buffer.
+func (r *ReorderBuffer) NextExpected() uint64 {
+	return r.nextExpected
+}
+
+// AckedSeq returns the highest contiguous sequence number delivered in-order so far (0 if none).
+func (r *ReorderBuffer) AckedSeq() uint64 {
+	if r.nextExpected <= 1 {
+		return 0
+	}
+	return r.nextExpected - 1
+}
+
+// HasPending reports whether out-of-order chunks are currently buffered waiting for a gap to close.
+func (r *ReorderBuffer) HasPending() bool {
+	return len(r.pending) > 0
 }

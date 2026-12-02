@@ -94,3 +94,36 @@ func TestReorderBufferPerGapTimeout(t *testing.T) {
 		t.Fatalf("expected pending buffer cleared on gap timeout, got len=%d bytes=%d", len(rb.pending), rb.pendingBytes)
 	}
 }
+
+func TestReorderBufferDuplicateReplaySilentlyIgnored(t *testing.T) {
+	rb := NewReorderBuffer()
+
+	out, err := rb.Push(1, []byte("part1-"))
+	if err != nil || len(out) != 1 || string(out[0]) != "part1-" {
+		t.Fatalf("push(1): out=%v err=%v", out, err)
+	}
+	out, err = rb.Push(2, []byte("part2-"))
+	if err != nil || len(out) != 1 || string(out[0]) != "part2-" {
+		t.Fatalf("push(2): out=%v err=%v", out, err)
+	}
+	if rb.AckedSeq() != 2 || rb.NextExpected() != 3 {
+		t.Fatalf("unexpected ack=%d next=%d", rb.AckedSeq(), rb.NextExpected())
+	}
+
+	// Replayed already-delivered chunks (seq < nextExpected) must silently return nil, nil.
+	if out, err := rb.Push(1, []byte("part1-")); err != nil || out != nil {
+		t.Fatalf("expected duplicate replay seq=1 to return nil,nil, got out=%v err=%v", out, err)
+	}
+	if out, err := rb.Push(2, []byte("part2-")); err != nil || out != nil {
+		t.Fatalf("expected duplicate replay seq=2 to return nil,nil, got out=%v err=%v", out, err)
+	}
+
+	// Next chunk continues seamlessly.
+	out, err = rb.Push(3, []byte("part3"))
+	if err != nil || len(out) != 1 || string(out[0]) != "part3" {
+		t.Fatalf("push(3): out=%v err=%v", out, err)
+	}
+	if rb.AckedSeq() != 3 {
+		t.Fatalf("expected ack=3, got %d", rb.AckedSeq())
+	}
+}

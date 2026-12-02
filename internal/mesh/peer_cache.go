@@ -299,31 +299,111 @@ func (n *Node) dialSeedAddressesForce(addrs []string, forceReplace bool) {
 			continue
 		}
 		seen[a] = struct{}{}
-		go func(targetAddr string) {
+		// Deduplicate concurrent bootstrap dials to the same seed address so rapid
+		// handover events never race and kick each other's newly established links.
+		dialKey := "seed:" + a
+		n.mu.Lock()
+		if _, busy := n.dialing[dialKey]; busy {
+			n.mu.Unlock()
+			continue
+		}
+		doneCh := make(chan struct{})
+		n.dialing[dialKey] = doneCh
+		n.mu.Unlock()
+
+		go func(targetAddr, key string, done chan struct{}) {
+			defer func() {
+				n.mu.Lock()
+				delete(n.dialing, key)
+				n.mu.Unlock()
+				close(done)
+			}()
 			ctx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
 			defer cancel()
 			if _, err := n.dialDirectBootstrap(ctx, targetAddr, forceReplace); err != nil {
 				log.Printf("[mesh:%s] bootstrap dial %s failed: %v", n.cfg.NodeID, targetAddr, err)
 			}
-		}(a)
+		}(a, dialKey, doneCh)
 	}
+}
+
+func collectInterfaceIPSet(ifName string) map[string]struct{} {
+	ifc, err := net.InterfaceByName(ifName)
+	if err != nil || ifc.Flags&net.FlagUp == 0 {
+		return nil
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return nil
+	}
+	set := make(map[string]struct{}, len(addrs))
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+			set[ip.String()] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
 }
 
 // OnNetworkChanged notifies the node that the host switched network interfaces
 // (e.g., Wi-Fi <-> 5G cellular handover). It updates preferred physical egress,
-// rebinds signaling sockets, and immediately re-dials known public seed endpoints
-// replacing any half-open links bound to the previous interface.
+// proactively closes neighbor tunnels bound to the stale dead interface so in-flight
+// writes unblock immediately, rebinds signaling sockets, and immediately re-dials
+// known public seed endpoints only if not already connected on the active interface.
 func (n *Node) OnNetworkChanged(preferredIface string) {
 	transport.SetPreferredPhysicalInterface(preferredIface)
+	hasLiveOnActiveIf := false
+	if pref := strings.TrimSpace(preferredIface); pref != "" {
+		if activeIPs := collectInterfaceIPSet(pref); len(activeIPs) > 0 {
+			var stale []*neighborLink
+			n.mu.RLock()
+			for _, l := range n.neighbors {
+				if l == nil || l.tunnel == nil {
+					continue
+				}
+				loc := l.tunnel.ConnInfo().LocalCandidate
+				host, _, err := net.SplitHostPort(loc)
+				if err != nil {
+					continue
+				}
+				ip := net.ParseIP(strings.Trim(host, "[]"))
+				if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+					continue
+				}
+				if _, ok := activeIPs[ip.String()]; ok {
+					hasLiveOnActiveIf = true
+				} else {
+					stale = append(stale, l)
+				}
+			}
+			n.mu.RUnlock()
+			for _, l := range stale {
+				go func(link *neighborLink) {
+					_ = link.tunnel.Close()
+				}(l)
+			}
+		}
+	}
 	if n.sigCh != nil {
 		if ref, ok := n.sigCh.(signal.NetworkRefresher); ok {
 			go ref.RefreshNetwork()
 		}
 	}
 	seeds := n.collectSeedAddresses()
-	if len(seeds) > 0 {
+	if !hasLiveOnActiveIf && len(seeds) > 0 {
 		n.dialSeedAddressesForce(seeds, true)
+	} else if !hasLiveOnActiveIf {
+		go n.probeRelayedPeersForDirectUpgrade()
 	}
 	go n.broadcastAnnounce()
-	go n.probeRelayedPeersForDirectUpgrade()
 }

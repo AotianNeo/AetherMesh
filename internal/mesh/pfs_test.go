@@ -481,3 +481,62 @@ func TestPFSConcurrentInFlightRetriesDoNotClobber(t *testing.T) {
 		t.Fatalf("unexpected active keyID: A=%q B=%q want=%q", pfsA.currentKeyID("node-b"), pfsB.currentKeyID("node-a"), init1.KeyID)
 	}
 }
+
+func TestPFSAntiReplayWindow2048(t *testing.T) {
+	slot := &pfsSlot{}
+	tryAccept := func(seq uint64) bool {
+		if !slot.checkReplayWindow(seq) {
+			return false
+		}
+		slot.acceptReplayWindow(seq)
+		return true
+	}
+	// Advance head well beyond the legacy 64-packet limit.
+	if !tryAccept(1000) {
+		t.Fatal("seq 1000 should be accepted")
+	}
+	// Out-of-order packets 999 steps behind (within 2048 window) must succeed.
+	if !tryAccept(1) {
+		t.Fatal("seq 1 should be accepted within 2048-packet window")
+	}
+	if tryAccept(1) {
+		t.Fatal("duplicate seq 1 must be rejected")
+	}
+	if !tryAccept(500) {
+		t.Fatal("seq 500 should be accepted within 2048-packet window")
+	}
+	// Advance to 2048 (word 32); seq 0 is outside window, seq 1 was already seen
+	// (must NOT be clobbered by ring wrap!), and seq 2 is unseen inside [1..2048].
+	if !tryAccept(2048) {
+		t.Fatal("seq 2048 should be accepted")
+	}
+	if tryAccept(0) {
+		t.Fatal("seq 0 must be rejected once head reaches 2048")
+	}
+	if tryAccept(1) {
+		t.Fatal("duplicate seq 1 must remain rejected after head advances to 2048")
+	}
+	if !tryAccept(2) {
+		t.Fatal("seq 2 should still be accepted when head=2048")
+	}
+	if tryAccept(2) {
+		t.Fatal("duplicate seq 2 must be rejected")
+	}
+	// Multi-step advance wrapping across 64 words (4096) must clear stale bits.
+	if !tryAccept(3800) || !tryAccept(4096) {
+		t.Fatal("seq 3800 and 4096 should be accepted")
+	}
+	if !tryAccept(4097) {
+		t.Fatal("seq 4097 should be accepted cleanly after ring wrap")
+	}
+	// Large jump (> window size) clears stale bits cleanly.
+	if !tryAccept(10000) {
+		t.Fatal("seq 10000 should be accepted")
+	}
+	if tryAccept(7952) {
+		t.Fatal("seq 7952 (delta=2048) must be rejected")
+	}
+	if !tryAccept(7953) {
+		t.Fatal("seq 7953 (delta=2047) should be accepted")
+	}
+}

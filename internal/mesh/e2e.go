@@ -247,10 +247,9 @@ func (n *Node) sealLeaseSet(meta leaseSetMeta) string {
 		return ""
 	}
 
-	if n.pfs != nil && n.pfs.identity != nil && len(n.pfs.identity.Priv) == ed25519.PrivateKeySize {
+	if n.pfs != nil && n.pfs.identity != nil && n.pfs.identity.HasPrivateKey() {
 		meta.IdentityPub = n.pfs.identity.PublicKeyString()
-		if sig, err := SignTranscriptBase64(
-			n.pfs.identity.Priv,
+		if sig, err := n.pfs.identity.SignTranscriptBase64(
 			leaseSetIdentityDomain,
 			[]byte(n.cfg.NodeID),
 			[]byte(meta.RealNodeID),

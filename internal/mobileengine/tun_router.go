@@ -94,11 +94,13 @@ type userspaceTCPFlow struct {
 	remoteFin   bool
 	localFin    bool
 	lastActive  time.Time
-	ooo         map[uint32][]byte
-	unacked     []*tcpUnackedSeg
-	winCond     chan struct{}
-	doneCh      chan struct{}
-	closedOnce  sync.Once
+	ooo          map[uint32][]byte
+	unacked      []*tcpUnackedSeg
+	winCond      chan struct{}
+	uplinkCh     chan []byte
+	uplinkClosed bool
+	doneCh       chan struct{}
+	closedOnce   sync.Once
 }
 
 // UserspaceTUNRouter translates raw IPv4 packets from Android VpnService or
@@ -202,6 +204,32 @@ func (r *UserspaceTUNRouter) UpdateConfig(node PeerResolver, mode, exitPeer, loc
 			r.enqueueDownlink(cp)
 		})
 	}
+}
+
+// SetUpstreamDNS dynamically refreshes the upstream DNS resolver list without
+// disturbing any active TCP flows or the TUN packet pipeline.
+func (r *UserspaceTUNRouter) SetUpstreamDNS(servers []string) {
+	var clean []string
+	seen := make(map[string]struct{}, len(servers))
+	for _, raw := range servers {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(s); err != nil {
+			s = net.JoinHostPort(strings.Trim(s, "[]"), "53")
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			clean = append(clean, s)
+		}
+	}
+	if len(clean) == 0 {
+		clean = []string{"223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53"}
+	}
+	r.mu.Lock()
+	r.upstreamDNS = clean
+	r.mu.Unlock()
 }
 
 // SetDialFunc overrides the Mesh TCP dialer (used by tests).
@@ -847,6 +875,7 @@ func (r *UserspaceTUNRouter) startTCPFlow(key tcpFlowKey, targetPeer, targetAddr
 		lastActive: time.Now(),
 		ooo:        make(map[uint32][]byte),
 		winCond:    make(chan struct{}, 1),
+		uplinkCh:   make(chan []byte, 512),
 		doneCh:     make(chan struct{}),
 	}
 
@@ -894,8 +923,63 @@ func (r *UserspaceTUNRouter) startTCPFlow(key tcpFlowKey, targetPeer, targetAddr
 
 		r.sendTCPPacket(key, iss, rcv, tcpFlagSYN|tcpFlagACK, nil, true)
 		go flow.retransmitLoop()
+		go flow.uplinkLoop(conn)
 		go flow.downlinkLoop(conn)
 	}()
+}
+
+func (f *userspaceTCPFlow) closeUplinkLocked() {
+	if !f.uplinkClosed {
+		f.uplinkClosed = true
+		close(f.uplinkCh)
+	}
+}
+
+func (f *userspaceTCPFlow) uplinkLoop(remote io.ReadWriteCloser) {
+	const coalesceLimit = 10 * 1024
+	batch := make([]byte, 0, coalesceLimit)
+	for {
+		select {
+		case <-f.doneCh:
+			return
+		case <-f.router.ctx.Done():
+			return
+		case chunk, ok := <-f.uplinkCh:
+			if !ok {
+				// Client FIN drained all queued uplink bytes cleanly.
+				return
+			}
+			if len(chunk) == 0 {
+				continue
+			}
+			batch = append(batch[:0], chunk...)
+			// Coalesce consecutive queued segments (up to 10KB) so we emit fewer, larger
+			// encrypted MeshPackets and avoid inflating TCP reorder sequence counts.
+			closedAfter := false
+			for len(batch) < coalesceLimit {
+				select {
+				case next, nok := <-f.uplinkCh:
+					if !nok {
+						closedAfter = true
+						goto flushBatch
+					}
+					if len(next) > 0 {
+						batch = append(batch, next...)
+					}
+				default:
+					goto flushBatch
+				}
+			}
+		flushBatch:
+			if _, err := remote.Write(batch); err != nil {
+				f.closeFlow(true)
+				return
+			}
+			if closedAfter {
+				return
+			}
+		}
+	}
 }
 
 func seqBefore(a, b uint32) bool {
@@ -946,38 +1030,44 @@ func (f *userspaceTCPFlow) onClientSegment(seqNum, ackNum uint32, flags byte, pa
 	}
 
 	if len(payload) > 0 {
-		segSeq := seqNum
-		segData := payload
-		if seqBefore(segSeq, f.rcvNxt) {
-			trim := int(f.rcvNxt - segSeq)
-			if trim >= len(segData) {
-				segData = nil
-				needAck = true
-			} else {
-				segData = segData[trim:]
-				segSeq = f.rcvNxt
+		// Apply non-blocking backpressure when the async uplink queue is saturated so
+		// PushPacket NEVER stalls on remote.Write (keeping downlink TCP ACKs flowing!).
+		if len(f.uplinkCh) >= cap(f.uplinkCh)-4 {
+			needAck = true
+		} else {
+			segSeq := seqNum
+			segData := payload
+			if seqBefore(segSeq, f.rcvNxt) {
+				trim := int(f.rcvNxt - segSeq)
+				if trim >= len(segData) {
+					segData = nil
+					needAck = true
+				} else {
+					segData = segData[trim:]
+					segSeq = f.rcvNxt
+				}
 			}
-		}
-		if len(segData) > 0 {
-			if segSeq == f.rcvNxt {
-				cp := append([]byte(nil), segData...)
-				toWrite = append(toWrite, cp)
-				f.rcvNxt += uint32(len(cp))
-				needAck = true
-				for {
-					nextChunk, ok := f.ooo[f.rcvNxt]
-					if !ok {
-						break
+			if len(segData) > 0 {
+				if segSeq == f.rcvNxt {
+					cp := append([]byte(nil), segData...)
+					toWrite = append(toWrite, cp)
+					f.rcvNxt += uint32(len(cp))
+					needAck = true
+					for {
+						nextChunk, ok := f.ooo[f.rcvNxt]
+						if !ok {
+							break
+						}
+						delete(f.ooo, f.rcvNxt)
+						toWrite = append(toWrite, nextChunk)
+						f.rcvNxt += uint32(len(nextChunk))
 					}
-					delete(f.ooo, f.rcvNxt)
-					toWrite = append(toWrite, nextChunk)
-					f.rcvNxt += uint32(len(nextChunk))
+				} else if len(f.ooo) < tcpMaxOOOBuffer {
+					if _, exists := f.ooo[segSeq]; !exists {
+						f.ooo[segSeq] = append([]byte(nil), segData...)
+					}
+					needAck = true
 				}
-			} else if len(f.ooo) < tcpMaxOOOBuffer {
-				if _, exists := f.ooo[segSeq]; !exists {
-					f.ooo[segSeq] = append([]byte(nil), segData...)
-				}
-				needAck = true
 			}
 		}
 	}
@@ -995,7 +1085,6 @@ func (f *userspaceTCPFlow) onClientSegment(seqNum, ackNum uint32, flags byte, pa
 		}
 	}
 
-	remote := f.remote
 	ackVal = f.rcvNxt
 	seqVal = f.sndNxt
 	if sendFinAck {
@@ -1007,22 +1096,21 @@ func (f *userspaceTCPFlow) onClientSegment(seqNum, ackNum uint32, flags byte, pa
 			rto:    300 * time.Millisecond,
 		})
 	}
-	f.mu.Unlock()
-
-	if remote != nil {
+	if !f.uplinkClosed {
 		for _, chunk := range toWrite {
-			if _, err := remote.Write(chunk); err != nil {
-				f.closeFlow(true)
-				return
+			select {
+			case f.uplinkCh <- chunk:
+			default:
 			}
 		}
 	}
+	if sendFinAck {
+		f.closeUplinkLocked()
+	}
+	f.mu.Unlock()
 
 	if sendFinAck {
 		f.router.sendTCPPacket(f.key, seqVal, ackVal, tcpFlagFIN|tcpFlagACK, nil, false)
-		if remote != nil {
-			_ = remote.Close()
-		}
 		return
 	}
 	if needAck {
@@ -1128,7 +1216,7 @@ func (f *userspaceTCPFlow) retransmitLoop() {
 				seg := f.unacked[0]
 				if now.Sub(seg.sentAt) >= seg.rto {
 					seg.retries++
-					if seg.retries > 12 {
+					if seg.retries > 18 {
 						tooMany = true
 					} else {
 						seg.sentAt = now
