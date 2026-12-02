@@ -257,3 +257,44 @@ func TestLANBeaconKeyArgon2idHardening(t *testing.T) {
 		t.Fatalf("raw codec key must not verify Argon2id-derived beacon tag")
 	}
 }
+
+func TestLANLoopbackUnicastBeaconDiscovery(t *testing.T) {
+	// Even if two peers use different multicast ports (simulating blocked multicast across QEMU/NAT),
+	// deterministic unicast discovery ports (19530..19535) must discover and deliver signaling over 127.0.0.1.
+	p1 := freeUDPPort(t)
+	p2 := freeUDPPort(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	chA, err := Connect(ctx, Options{URL: fmt.Sprintf("lan://multicast:%d", p1), Room: "loop-room", Token: "loop-token-secret"})
+	if err != nil {
+		t.Fatalf("Connect chA: %v", err)
+	}
+	defer func() { _ = chA.Close() }()
+
+	chB, err := Connect(ctx, Options{URL: fmt.Sprintf("lan://multicast:%d", p2), Room: "loop-room", Token: "loop-token-secret"})
+	if err != nil {
+		t.Fatalf("Connect chB: %v", err)
+	}
+	defer func() { _ = chB.Close() }()
+
+	want := Message{
+		SessionID: "sess-loop-1",
+		Role:      "mesh",
+		FromNode:  "sim-ios",
+		Type:      "announce",
+		EncMeta:   "loopback-encrypted-meta",
+	}
+	if err := chA.Send(ctx, want); err != nil {
+		t.Fatalf("chA.Send: %v", err)
+	}
+
+	select {
+	case got := <-chB.Receive():
+		if got.FromNode != want.FromNode || got.EncMeta != want.EncMeta {
+			t.Fatalf("unexpected message on chB: %+v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for unicast loopback beacon discovery between chA and chB")
+	}
+}

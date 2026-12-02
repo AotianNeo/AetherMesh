@@ -20,7 +20,10 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/net/ipv4"
 )
+
+var lanDiscoveryPorts = []int{19530, 19531, 19532, 19533, 19534, 19535}
 
 const (
 	defaultMDNSMulticastIP = "224.0.0.251"
@@ -60,6 +63,9 @@ type lanChannel struct {
 
 	cookieMu   sync.Mutex
 	ownCookies map[string]time.Time
+
+	replyMu         sync.Mutex
+	lastBeaconReply map[string]time.Time
 
 	dedupMu sync.Mutex
 	seen    map[string]time.Time
@@ -221,6 +227,18 @@ func decodeDNSName(pkt []byte, offset int) (string, int, bool) {
 	return "", 0, false
 }
 
+func udpLocalIPv4For(target string) net.IP {
+	c, err := net.Dial("udp4", target)
+	if err != nil {
+		return nil
+	}
+	defer c.Close()
+	if ua, ok := c.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
+		return ua.IP.To4()
+	}
+	return nil
+}
+
 func localLANIPv4() net.IP {
 	ifaces, err := net.Interfaces()
 	if err == nil {
@@ -242,6 +260,10 @@ func localLANIPv4() net.IP {
 				}
 			}
 		}
+	}
+	// Android API 30+ blocks netlink InterfaceAddrs for non-root apps; UDP route probe needs no netlink.
+	if v4 := udpLocalIPv4For("1.1.1.1:53"); v4 != nil && !v4.IsLoopback() {
+		return v4
 	}
 	return net.IPv4(127, 0, 0, 1)
 }
@@ -458,6 +480,36 @@ func openLANUnicast(key []byte, aad []byte, pkt []byte) (lanUnicastEnvelope, err
 	return env, nil
 }
 
+func bindLANUnicastSocket() (*net.UDPConn, error) {
+	for _, p := range lanDiscoveryPorts {
+		if uc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: p}); err == nil {
+			return uc, nil
+		}
+	}
+	return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+}
+
+func hasQEMUGuestIPv4() bool {
+	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+		for _, ia := range ifAddrs {
+			var ip net.IP
+			switch v := ia.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if v4 := ip.To4(); v4 != nil && v4[0] == 10 && v4[1] == 0 && v4[2] == 2 {
+				return true
+			}
+		}
+	}
+	if v4 := udpLocalIPv4For("10.0.2.2:53"); v4 != nil && v4[0] == 10 && v4[1] == 0 && v4[2] == 2 {
+		return true
+	}
+	return false
+}
+
 func connectLAN(ctx context.Context, opts Options) (Channel, error) {
 	mcastAddr, port, err := parseLANURL(opts.URL)
 	if err != nil {
@@ -469,18 +521,32 @@ func connectLAN(ctx context.Context, opts Options) (Channel, error) {
 	}
 	beaconKey := deriveLANBeaconKey(opts.Room, opts.Token)
 
-	uc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	uc, err := bindLANUnicastSocket()
 	if err != nil {
 		clear(beaconKey)
 		return nil, fmt.Errorf("bind lan unicast socket: %w", err)
 	}
 	uport := uint16(uc.LocalAddr().(*net.UDPAddr).Port)
 
+	ifaces, _ := net.Interfaces()
 	var mdnsConn *net.UDPConn
 	lc := net.ListenConfig{Control: setLANReuseSockOpt}
 	if pc, err := lc.ListenPacket(ctx, "udp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(port))); err == nil {
 		if udpConn, ok := pc.(*net.UDPConn); ok {
 			_ = udpConn.SetReadBuffer(256 * 1024)
+			pconn := ipv4.NewPacketConn(udpConn)
+			_ = pconn.SetMulticastLoopback(true)
+			groupAddr := &net.UDPAddr{IP: mcastAddr.IP}
+			for _, iface := range ifaces {
+				if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagMulticast == 0 {
+					continue
+				}
+				if iface.Flags&net.FlagLoopback == 0 && !isLANInterface(iface) {
+					continue
+				}
+				ifaceCopy := iface
+				_ = pconn.JoinGroup(&ifaceCopy, groupAddr)
+			}
 			mdnsConn = udpConn
 		} else {
 			_ = pc.Close()
@@ -488,7 +554,6 @@ func connectLAN(ctx context.Context, opts Options) (Channel, error) {
 	}
 
 	var mcastConns []*net.UDPConn
-	ifaces, _ := net.Interfaces()
 	joinedAny := false
 	for _, iface := range ifaces {
 		if !isLANInterface(iface) || iface.Flags&net.FlagMulticast == 0 {
@@ -509,28 +574,28 @@ func connectLAN(ctx context.Context, opts Options) (Channel, error) {
 	}
 
 	if len(mcastConns) == 0 && mdnsConn == nil {
-		clear(beaconKey)
-		_ = uc.Close()
-		return nil, fmt.Errorf("lan mDNS discovery failed to join %s", mcastAddr.String())
+		// Unicast local/QEMU discovery on uc still keeps LAN signaling usable.
+		mdnsConn = nil
 	}
 
 	lctx, cancel := context.WithCancel(context.Background())
 	ch := &lanChannel{
-		codec:      c,
-		beaconKey:  beaconKey,
-		mcast:      mcastAddr,
-		port:       port,
-		instance:   processMDNSInstance,
-		mdnsConn:   mdnsConn,
-		mcastConns: mcastConns,
-		unicast:    uc,
-		uport:      uport,
-		recvCh:     make(chan Message, 128),
-		peers:      make(map[string]time.Time),
-		ownCookies: make(map[string]time.Time),
-		seen:       make(map[string]time.Time),
-		ctx:        lctx,
-		cancel:     cancel,
+		codec:           c,
+		beaconKey:       beaconKey,
+		mcast:           mcastAddr,
+		port:            port,
+		instance:        processMDNSInstance,
+		mdnsConn:        mdnsConn,
+		mcastConns:      mcastConns,
+		unicast:         uc,
+		uport:           uport,
+		recvCh:          make(chan Message, 128),
+		peers:           make(map[string]time.Time),
+		ownCookies:      make(map[string]time.Time),
+		lastBeaconReply: make(map[string]time.Time),
+		seen:            make(map[string]time.Time),
+		ctx:             lctx,
+		cancel:          cancel,
 	}
 
 	if mdnsConn != nil {
@@ -597,18 +662,57 @@ func (l *lanChannel) activePeers() []*net.UDPAddr {
 	return out
 }
 
-func (l *lanChannel) sendBeacon() {
+func (l *lanChannel) buildBeaconPacket() []byte {
 	rpBA := randomHex(8)
 	day := time.Now().UTC().Format("2006-01-02")
 	rpHA := computeBeaconTag(l.beaconKey, day, rpBA)
 	l.recordOwnCookie(rpBA)
+	return encodeMDNSBeacon(l.instance, l.uport, rpBA, rpHA)
+}
 
-	pkt := encodeMDNSBeacon(l.instance, l.uport, rpBA, rpHA)
-	if l.mdnsConn != nil {
-		_, _ = l.mdnsConn.WriteToUDP(pkt, l.mcast)
-		return
+func (l *lanChannel) sendBeacon() {
+	pkt := l.buildBeaconPacket()
+
+	// 1. Send multicast explicitly out each physical LAN interface so third-party TUN adapters
+	//    cannot swallow 224.0.0.251:5353 beacons.
+	sentAnyIface := false
+	if ifaces, err := net.Interfaces(); err == nil {
+		pconn := ipv4.NewPacketConn(l.unicast)
+		_ = pconn.SetMulticastLoopback(true)
+		for _, iface := range ifaces {
+			if !isLANInterface(iface) || iface.Flags&net.FlagMulticast == 0 {
+				continue
+			}
+			ifaceCopy := iface
+			if pconn.SetMulticastInterface(&ifaceCopy) == nil {
+				if _, err := l.unicast.WriteToUDP(pkt, l.mcast); err == nil {
+					sentAnyIface = true
+				}
+			}
+		}
 	}
-	_, _ = l.unicast.WriteToUDP(pkt, l.mcast)
+	if !sentAnyIface {
+		if l.mdnsConn != nil {
+			_, _ = l.mdnsConn.WriteToUDP(pkt, l.mcast)
+		} else {
+			_, _ = l.unicast.WriteToUDP(pkt, l.mcast)
+		}
+	}
+
+	// 2. Unicast discovery probes on loopback (co-hosted Desktop <-> iOS Simulator).
+	for _, p := range lanDiscoveryPorts {
+		if p == int(l.uport) {
+			continue
+		}
+		_, _ = l.unicast.WriteToUDP(pkt, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: p})
+	}
+
+	// 3. Unicast discovery probes across QEMU SLIRP host gateway (Android AVD 10.0.2.15 -> 10.0.2.2).
+	if hasQEMUGuestIPv4() {
+		for _, p := range lanDiscoveryPorts {
+			_, _ = l.unicast.WriteToUDP(pkt, &net.UDPAddr{IP: net.IPv4(10, 0, 2, 2), Port: p})
+		}
+	}
 }
 
 func jitterDuration(minMs, maxMs int64) time.Duration {
@@ -634,7 +738,7 @@ func (l *lanChannel) beaconLoop() {
 	l.sendBeacon()
 
 	for {
-		wait := jitterDuration(15000, 35000)
+		wait := jitterDuration(5000, 9000)
 		select {
 		case <-l.ctx.Done():
 			return
@@ -671,6 +775,31 @@ func (l *lanChannel) readMDNSLoop(mc *net.UDPConn) {
 	}
 }
 
+func (l *lanChannel) maybeReplyBeacon(src *net.UDPAddr) {
+	if src == nil || src.IP == nil || src.Port <= 0 {
+		return
+	}
+	key := src.String()
+	now := time.Now()
+	l.replyMu.Lock()
+	if ts, ok := l.lastBeaconReply[key]; ok && now.Sub(ts) < 2*time.Second {
+		l.replyMu.Unlock()
+		return
+	}
+	if len(l.lastBeaconReply) > 64 {
+		for k, ts := range l.lastBeaconReply {
+			if now.Sub(ts) > 30*time.Second {
+				delete(l.lastBeaconReply, k)
+			}
+		}
+	}
+	l.lastBeaconReply[key] = now
+	l.replyMu.Unlock()
+
+	pkt := l.buildBeaconPacket()
+	_, _ = l.unicast.WriteToUDP(pkt, src)
+}
+
 func (l *lanChannel) readUnicastLoop() {
 	defer l.wg.Done()
 	buf := make([]byte, 65535)
@@ -685,6 +814,18 @@ func (l *lanChannel) readUnicastLoop() {
 		}
 		env, err := openLANUnicast(l.codec.key, []byte(l.codec.topic), pkt)
 		if err != nil {
+			// Accept unicast mDNS discovery probes on the unicast socket (used across loopback & QEMU SLIRP).
+			if srvPort, rpBA, rpHA, ok := parseMDNSBeacon(pkt); ok && !l.isOwnCookie(rpBA) && verifyBeaconTag(l.beaconKey, rpBA, rpHA) {
+				if src != nil && src.IP != nil && src.Port > 0 {
+					if srcV4 := src.IP.To4(); srcV4 != nil {
+						l.addPeer(net.JoinHostPort(srcV4.String(), strconv.Itoa(src.Port)))
+						if !srcV4.IsLoopback() && srvPort > 0 && int(srvPort) != src.Port {
+							l.addPeer(net.JoinHostPort(srcV4.String(), strconv.Itoa(int(srvPort))))
+						}
+						l.maybeReplyBeacon(src)
+					}
+				}
+			}
 			continue
 		}
 		if env.S == l.codec.senderID {
