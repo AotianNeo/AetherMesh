@@ -133,6 +133,7 @@ type leaseSetMeta struct {
 	IdentitySig   string   `json:"id_sig,omitempty"`
 	DirectAddrs   []string `json:"direct_addrs,omitempty"`
 	VisionTCPPort int      `json:"visiontcp_port,omitempty"`
+	BinaryDataV1  bool     `json:"binary_data_v1,omitempty"`
 }
 
 type leaseSetEnvelope struct {

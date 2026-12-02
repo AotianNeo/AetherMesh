@@ -22,21 +22,31 @@ type Packet struct {
 	Envelope   protocol.Envelope `json:"envelope,omitempty"`
 	KeyID      string            `json:"kid,omitempty"`
 	EncPayload string            `json:"enc_payload,omitempty"`
+
+	// In-memory metadata for zero-Base64 binary frame routing and stream-level TCP pool affinity.
+	rawAEAD     []byte
+	isBinary    bool
+	innerBinary bool
+	encrypted   bool
+	streamID    string
 }
 
 // TopologyUpdate is exchanged between direct Mesh neighbors (Gossip / DHT-style
 // peer-table propagation) so nodes learn multi-hop routes even without external signaling.
 type TopologyUpdate struct {
-	FromNode  string              `json:"from_node"`
-	Neighbors []string            `json:"neighbors"`
-	CanRelay  bool                `json:"can_relay"`
-	Hidden    bool                `json:"hidden,omitempty"`
-	OS        string              `json:"os,omitempty"`
-	Arch      string              `json:"arch,omitempty"`
-	IsAdmin   bool                `json:"is_admin,omitempty"`
-	EncMeta   string              `json:"enc_meta,omitempty"`
-	Known     map[string][]string `json:"known,omitempty"`      // transitive adjacency learned from other peers
-	KnownMeta map[string]string   `json:"known_meta,omitempty"` // Floodfill-style opaque encrypted LeaseSet metadata
+	FromNode      string              `json:"from_node"`
+	Neighbors     []string            `json:"neighbors"`
+	CanRelay      bool                `json:"can_relay"`
+	Hidden        bool                `json:"hidden,omitempty"`
+	OS            string              `json:"os,omitempty"`
+	Arch          string              `json:"arch,omitempty"`
+	IsAdmin       bool                `json:"is_admin,omitempty"`
+	EncMeta       string              `json:"enc_meta,omitempty"`
+	BinaryDataV1  bool                `json:"binary_data_v1,omitempty"`
+	MaxTCPPool    int                 `json:"max_tcp_pool,omitempty"`
+	Known         map[string][]string `json:"known,omitempty"`      // transitive adjacency learned from other peers
+	KnownMeta     map[string]string   `json:"known_meta,omitempty"` // Floodfill-style opaque encrypted LeaseSet metadata
+	KnownBinaryV1 map[string]bool     `json:"known_binary_v1,omitempty"`
 }
 
 // PeerInfo summarizes a known peer in the Mesh network and how it is currently reachable.

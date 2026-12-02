@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -44,9 +45,12 @@ func TestRPCChannelInconsistentTotalAndHugeAllocNoPanic(t *testing.T) {
 }
 
 func TestRPCChannelNormalMultiFragmentReassembly(t *testing.T) {
-	var gotMethod string
+	gotCh := make(chan string, 1)
 	ch := NewRPCChannel(func(data []byte) error { return nil }, func(_ context.Context, req Envelope) Envelope {
-		gotMethod = req.Method
+		select {
+		case gotCh <- req.Method:
+		default:
+		}
 		return Envelope{ID: req.ID}
 	})
 	defer ch.Close()
@@ -59,9 +63,8 @@ func TestRPCChannelNormalMultiFragmentReassembly(t *testing.T) {
 	ch.OnFrame(makeTestFrame(9, 1, 2, raw[mid:]))
 	ch.OnFrame(makeTestFrame(9, 0, 2, raw[:mid]))
 
-	// Wait briefly for req goroutine
-	for i := 0; i < 20 && gotMethod == ""; i++ {
-		ch.OnFrame(makeTestFrame(99, 0, 0, nil)) // no-op yield
+	if got := <-gotCh; got != MethodPing {
+		t.Fatalf("expected method %q, got %q", MethodPing, got)
 	}
 }
 
@@ -103,5 +106,101 @@ func TestRPCChannelBuffersEarlyEventsUntilHandlerSet(t *testing.T) {
 	ch.OnFrame(makeTestFrame(999, 0, 1, rawAfter))
 	if len(got) != maxPendingEvents+1 || got[maxPendingEvents] != '9' {
 		t.Fatalf("expected post-registration event '9', got %v", got)
+	}
+}
+
+func TestBinaryCodecAndRPCChannelFirstByteDispatch(t *testing.T) {
+	inner := AppendBinaryTCPData(nil, "stream-abc-12", 42, []byte("hello-raw-tcp-payload"))
+	sub, sid, seq, pl, err := DecodeBinaryDataPayload(inner)
+	if err != nil || sub != BinarySubTCPData || sid != "stream-abc-12" || seq != 42 || !bytes.Equal(pl, []byte("hello-raw-tcp-payload")) {
+		t.Fatalf("DecodeBinaryDataPayload(TCPData) mismatch: sub=%d sid=%q seq=%d pl=%q err=%v", sub, sid, seq, pl, err)
+	}
+
+	ackBytes := AppendBinaryTCPAck(nil, "stream-abc-12", 99)
+	sub, sid, seq, pl, err = DecodeBinaryDataPayload(ackBytes)
+	if err != nil || sub != BinarySubTCPAck || sid != "stream-abc-12" || seq != 99 || len(pl) != 0 {
+		t.Fatalf("DecodeBinaryDataPayload(TCPAck) mismatch: sub=%d sid=%q seq=%d len=%d err=%v", sub, sid, seq, len(pl), err)
+	}
+
+	ipBytes := AppendBinaryMeshIP(nil, []byte{0x45, 0x00, 0x00, 0x18})
+	sub, _, _, pl, err = DecodeBinaryDataPayload(ipBytes)
+	if err != nil || sub != BinarySubMeshIP || !bytes.Equal(pl, []byte{0x45, 0x00, 0x00, 0x18}) {
+		t.Fatalf("DecodeBinaryDataPayload(MeshIP) mismatch: sub=%d pl=%x err=%v", sub, pl, err)
+	}
+
+	wire, err := EncodeMeshBinaryFrame(BinaryMeshFrame{
+		Flags:    BinaryFlagEncrypted | BinaryFlagInnerBinary,
+		TTL:      4,
+		Src:      "n-src111",
+		Dst:      "n-dst222",
+		KeyID:    "0123456789abcdef",
+		PacketID: "pkt-999",
+		Via:      []string{"n-src111", "n-relay1"},
+		Payload:  []byte{1, 2, 3, 4, 5},
+	})
+	if err != nil {
+		t.Fatalf("EncodeMeshBinaryFrame: %v", err)
+	}
+	if !IsBinaryFrame(wire) {
+		t.Fatalf("expected 0xAE 0x01 magic on encoded wire frame")
+	}
+	dec, err := DecodeMeshBinaryFrame(wire)
+	if err != nil {
+		t.Fatalf("DecodeMeshBinaryFrame: %v", err)
+	}
+	if dec.Src != "n-src111" || dec.Dst != "n-dst222" || dec.KeyID != "0123456789abcdef" ||
+		dec.PacketID != "pkt-999" || dec.TTL != 4 || len(dec.Via) != 2 || !bytes.Equal(dec.Payload, []byte{1, 2, 3, 4, 5}) {
+		t.Fatalf("DecodeMeshBinaryFrame mismatch: %+v", dec)
+	}
+
+	// Verify RPCChannel dispatches unframed 0xAE 0x01, chunked >16KB binary, and '{' JSON seamlessly.
+	var recv *RPCChannel
+	sender := NewRPCChannel(func(data []byte) error {
+		recv.OnFrame(data)
+		return nil
+	}, nil)
+	defer sender.Close()
+
+	var gotEvents []Envelope
+	var gotBins [][]byte
+	recv = NewRPCChannel(func(data []byte) error { return nil }, nil)
+	defer recv.Close()
+	recv.SetEventHandler(func(env Envelope) {
+		gotEvents = append(gotEvents, env)
+	})
+	// Deliver one early binary frame before SetBinaryHandler to test FIFO buffering.
+	if err := sender.SendBinary(wire); err != nil {
+		t.Fatalf("SendBinary(small): %v", err)
+	}
+	recv.SetBinaryHandler(func(b []byte) {
+		gotBins = append(gotBins, append([]byte(nil), b...))
+	})
+
+	// Send a large 36KB binary frame over default 16KB WebRTC-capped RPCChannel (tests chunked binary path).
+	bigWire, err := EncodeMeshBinaryFrame(BinaryMeshFrame{
+		Flags:   BinaryFlagEncrypted | BinaryFlagInnerBinary,
+		TTL:     4,
+		Src:     "n-a",
+		Dst:     "n-b",
+		Payload: bytes.Repeat([]byte{0x77}, 36*1024),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.SendBinary(bigWire); err != nil {
+		t.Fatalf("SendBinary(36KB): %v", err)
+	}
+	// Send JSON event + raw '{' frame.
+	if err := sender.SendEvent(EventMeshTopology, map[string]any{"ok": true}); err != nil {
+		t.Fatalf("SendEvent: %v", err)
+	}
+	rawJSON, _ := json.Marshal(Envelope{Type: "event", Method: EventMeshSignal})
+	recv.OnFrame(rawJSON)
+
+	if len(gotBins) != 2 || !bytes.Equal(gotBins[0], wire) || !bytes.Equal(gotBins[1], bigWire) {
+		t.Fatalf("binary dispatch mismatch: count=%d", len(gotBins))
+	}
+	if len(gotEvents) != 2 || gotEvents[0].Method != EventMeshTopology || gotEvents[1].Method != EventMeshSignal {
+		t.Fatalf("json dispatch mismatch: %+v", gotEvents)
 	}
 }

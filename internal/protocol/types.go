@@ -41,6 +41,20 @@ const (
 	EventDesktopInput   = "desktop_input"
 )
 
+// Compact binary Mesh data-plane frame constants.
+const (
+	BinaryMagic0 byte = 0xAE
+	BinaryMagic1 byte = 0x01
+
+	BinaryFlagEncrypted   byte = 1 << 0
+	BinaryFlagInnerBinary byte = 1 << 1
+
+	BinarySubTCPData  byte = 0x01
+	BinarySubTCPAck   byte = 0x02
+	BinarySubTCPClose byte = 0x03
+	BinarySubMeshIP   byte = 0x04
+)
+
 // Envelope is the top-level JSON RPC frame carried over the P2P transport.
 type Envelope struct {
 	ID     string          `json:"id"`
