@@ -178,6 +178,14 @@ func (w *tcpSendWindow) BufferedBytes() int {
 	return b
 }
 
+// AckedSeq returns the highest cumulative sequence number acknowledged so far.
+func (w *tcpSendWindow) AckedSeq() uint64 {
+	w.mu.Lock()
+	ack := w.ackedSeq
+	w.mu.Unlock()
+	return ack
+}
+
 // OldestUnackedAge returns how long the oldest unacknowledged chunk has been waiting for ACK.
 func (w *tcpSendWindow) OldestUnackedAge() time.Duration {
 	w.mu.Lock()
@@ -364,9 +372,11 @@ func (s *meshTCPStream) retransmitWatchdog() {
 	if s.node != nil && s.node.ctx != nil {
 		nodeDone = s.node.ctx.Done()
 	}
-	ticker := time.NewTicker(1 * time.Second)
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	lastReplay := time.Time{}
+	lastAckSeen := uint64(0)
+	rto := 1500 * time.Millisecond
 	for {
 		select {
 		case <-s.txWin.ClosedCh():
@@ -374,9 +384,17 @@ func (s *meshTCPStream) retransmitWatchdog() {
 		case <-nodeDone:
 			return
 		case <-ticker.C:
+			curAck := s.txWin.AckedSeq()
+			if curAck > lastAckSeen {
+				lastAckSeen = curAck
+				rto = 1500 * time.Millisecond
+			}
 			age := s.txWin.OldestUnackedAge()
-			if age >= 1500*time.Millisecond && (lastReplay.IsZero() || time.Since(lastReplay) >= 1500*time.Millisecond) {
+			if age >= rto && (lastReplay.IsZero() || time.Since(lastReplay) >= rto) {
 				lastReplay = time.Now()
+				if rto < 12*time.Second {
+					rto *= 2
+				}
 				s.replayOnReconnect()
 			}
 		}
