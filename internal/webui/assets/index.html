@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+<title>AetherMesh</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='1' y='1' width='62' height='62' rx='15' fill='%230F172A' stroke='%23334155' stroke-width='2'/%3E%3Cpolygon points='32,10 32,20 20,50 13,50' fill='%2338BDF8'/%3E%3Cpolygon points='32,10 51,50 44,50 32,20' fill='%2300F782'/%3E%3Cpolygon points='22,38 42,38 44,42 20,42' fill='%23E0F2FE'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="/xterm.css" />
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body data-profile="desktop">
+
+<!-- Onboarding Layer (Mobile / Account Onboarding) -->
+<div id="onboardingLayer" class="onboarding-layer is-hidden" aria-hidden="true">
+  <section id="onboard-welcome" class="onboard-screen active">
+    <div class="onboard-wrap">
+      <div class="hero">
+        <div class="hero-logo">
+          <svg width="44" height="44" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <polygon points="32,8 32,20 18,52 10,52" fill="#00F782"/>
+            <polygon points="32,8 54,52 46,52 32,20" fill="#2DD4BF"/>
+            <polygon points="21,38 43,38 46,43 18,43" fill="#E6FFF4"/>
+          </svg>
+        </div>
+        <h1 class="hero-title">AetherMesh</h1>
+        <p class="hero-sub">仿 Session 匿名账号 ID 与系统级加密 VPN 隧道<br/>无手机号 · 无邮箱 · 桌面与移动端共享内核</p>
+        <div class="hero-chips">
+          <span class="chip">05... 66位账号 ID</span>
+          <span class="chip">12词 BIP-39 助记词</span>
+          <span class="chip">端到端加密隧道</span>
+        </div>
+      </div>
+
+      <div class="cta-stack">
+        <button id="btnStartCreate" type="button" class="btn btn-primary btn-lg">新建账号 ID</button>
+        <button id="btnStartImport" type="button" class="btn btn-outline btn-lg">导入现有 ID 助记词</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="onboard-create" class="onboard-screen">
+    <div class="subbar">
+      <button id="btnBackFromCreate" type="button" class="icon-btn" aria-label="返回">←</button>
+      <div class="subbar-title">新建账号 ID</div>
+    </div>
+    <div class="scroll-body">
+      <div class="card">
+        <div class="card-label">你的专属账号 ID（66 位十六进制公钥）</div>
+        <div id="newAccountIdBox" class="session-id-box">正在生成加密密钥...</div>
+        <div class="row-actions">
+          <button id="btnCopyNewAccountId" type="button" class="btn btn-ghost btn-sm">复制账号 ID</button>
+          <button id="btnRegenAccount" type="button" class="btn btn-ghost btn-sm">重新生成</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">12 词恢复助记词（唯一恢复凭证）</div>
+        <div id="newMnemonicGrid" class="mnemonic-grid mnemonic-grid-3"></div>
+        <p class="muted-note">
+          请抄写或离线保存以上 12 个英文单词。任何桌面、Android 或 iOS 设备导入同一组助记词即可还原一致的账号 ID 并自动互通。
+        </p>
+        <div class="row-actions">
+          <button id="btnCopyNewMnemonic" type="button" class="btn btn-ghost btn-sm">复制全部 12 词</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">设置设备昵称</div>
+        <input id="createDisplayName" class="input" type="text" placeholder="例如：Neo-Phone" value="AetherPhone" />
+      </div>
+
+      <button id="btnConfirmCreate" type="button" class="btn btn-primary btn-lg">我已备份助记词，立即进入</button>
+    </div>
+  </section>
+
+  <section id="onboard-import" class="onboard-screen">
+    <div class="subbar">
+      <button id="btnBackFromImport" type="button" class="icon-btn" aria-label="返回">←</button>
+      <div class="subbar-title">导入现有 ID 助记词</div>
+    </div>
+    <div class="scroll-body">
+      <div class="card">
+        <div class="card-head-row">
+          <div class="card-label no-margin">输入 12 词助记词</div>
+          <span id="importWordCount" class="pill pill-muted">0 / 12 词</span>
+        </div>
+        <textarea id="importPhraseInput" class="textarea input-mono" rows="4" placeholder="按顺序粘贴或输入 12 个英文单词，以空格分隔..."></textarea>
+        <div id="importPreviewBox" class="preview-block is-hidden">
+          <div class="card-label text-accent">校验通过 · 还原出的账号 ID</div>
+          <div id="importPreviewId" class="session-id-box"></div>
+        </div>
+        <div id="importErrorText" class="inline-error is-hidden"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-label">本机设备昵称</div>
+        <input id="importDisplayName" class="input" type="text" placeholder="例如：Neo-Mobile" value="AetherPhone" />
+      </div>
+
+      <button id="btnConfirmImport" type="button" class="btn btn-primary btn-lg">恢复账号并上线</button>
+    </div>
+  </section>
+</div>
+
+<!-- Unified Responsive App Shell -->
+<div id="appShell" class="app">
+  <!-- Desktop Left Sidebar (dark tech textured) -->
+  <aside id="sidebar" class="sidebar">
+    <div class="brand">
+      <div class="brand-left">
+        <div id="brandBreakoutWrap" class="brand-icon-wrap" title="点击重播破狱动画">
+          <div id="brandJailBg" class="brand-jail-bg"></div>
+          <svg id="brandFreeformSvg" viewBox="0 0 1024 1024" aria-hidden="true">
+            <defs>
+              <linearGradient id="amFLeft" x1="20%" y1="10%" x2="75%" y2="92%"><stop offset="0%" stop-color="#E0F2FE"/><stop offset="22%" stop-color="#38BDF8"/><stop offset="68%" stop-color="#6366F1"/><stop offset="100%" stop-color="#1E1B4B"/></linearGradient>
+              <linearGradient id="amFRight" x1="80%" y1="10%" x2="30%" y2="92%"><stop offset="0%" stop-color="#CCFBF1"/><stop offset="26%" stop-color="#2DD4BF"/><stop offset="70%" stop-color="#0284C7"/><stop offset="100%" stop-color="#0F172A"/></linearGradient>
+              <linearGradient id="amFBridge" x1="0%" y1="50%" x2="100%" y2="50%"><stop offset="0%" stop-color="#38BDF8"/><stop offset="50%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#2DD4BF"/></linearGradient>
+              <linearGradient id="amOrbit" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#38BDF8"/><stop offset="50%" stop-color="#818CF8"/><stop offset="100%" stop-color="#2DD4BF"/></linearGradient>
+            </defs>
+            <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(-24 512 548)" fill="none" stroke="url(#amOrbit)" stroke-width="18"/>
+            <ellipse cx="512" cy="548" rx="456" ry="148" transform="rotate(24 512 548)" fill="none" stroke="#2DD4BF" stroke-opacity="0.9" stroke-width="14"/>
+            <polygon points="512,76 892,892 712,892 512,418 312,892 132,892" fill="#060A14" stroke="#0F172A" stroke-width="20" stroke-linejoin="round"/>
+            <polygon points="512,96 512,296 300,872 154,872" fill="url(#amFLeft)"/>
+            <polygon points="512,96 512,188 228,872 154,872" fill="#FFFFFF" fill-opacity="0.22"/>
+            <polygon points="512,96 870,872 724,872 512,296" fill="url(#amFRight)"/>
+            <polygon points="512,188 512,296 724,872 790,872" fill="#020617" fill-opacity="0.34"/>
+            <polygon points="334,624 690,624 728,696 296,696" fill="url(#amFBridge)"/>
+            <polygon points="512,358 638,624 386,624" fill="#050811" stroke="#38BDF8" stroke-width="8"/>
+            <circle cx="512" cy="96" r="22" fill="#FFFFFF" stroke="#38BDF8" stroke-width="6"/>
+            <circle cx="512" cy="514" r="24" fill="#FFFFFF" stroke="#38BDF8" stroke-width="6"/>
+            <circle cx="928" cy="364" r="24" fill="#2DD4BF" stroke="#060A14" stroke-width="6"/>
+            <circle cx="96" cy="364" r="24" fill="#38BDF8" stroke="#060A14" stroke-width="6"/>
+          </svg>
+          <canvas id="brandBreakoutCanvas" width="168" height="168"></canvas>
+        </div>
+        <div class="brand-meta">
+          <div class="brand-title">AetherMesh <span id="dot" class="logo-dot"></span></div>
+          <div id="selfName" class="brand-sub">准备就绪</div>
+        </div>
+      </div>
+      <button id="connBtn" type="button" class="btn btn-sm btn-primary">连接</button>
+    </div>
+
+    <div class="sec-title">
+      <span>在线设备</span>
+      <span id="peerCount" class="pill pill-muted">0</span>
+    </div>
+    <div id="peerList" class="peer-list"></div>
+
+    <nav id="sidebarNav" class="nav" aria-label="主导航">
+      <button type="button" class="nav-btn active" data-tab="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览与隧道</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="topology">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><line x1="10.7" y1="7.2" x2="6.3" y2="15.8"/><line x1="13.3" y1="7.2" x2="17.7" y2="15.8"/><line x1="7.5" y1="18" x2="16.5" y2="18"/></svg>
+        <span>设备与拓扑</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="console">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>终端与命令</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="desktop" data-cap="remote_desktop">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        <span>远程桌面</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="chat" data-cap="chat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>端到端聊天</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>账号与设置</span>
+      </button>
+    </nav>
+  </aside>
+
+  <!-- Main Column -->
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="mobileAvatarBtn" type="button" class="avatar avatar-btn narrow-only" title="查看账号 ID">A</button>
+        <div class="narrow-only topbar-mobile-info">
+          <div id="topbarMobileTitle" class="topbar-mobile-title">总览</div>
+          <div class="topbar-mobile-sub">
+            <span id="onlineDot" class="logo-dot"></span>
+            <span id="onlineStatusText">正在连接...</span>
+          </div>
+        </div>
+        <div class="desktop-only topbar-target-group">
+          <span class="topbar-label">目标</span>
+          <strong id="selTarget" class="topbar-target">未选择设备</strong>
+          <span id="selRoute" class="pill pill-muted"></span>
+          <span id="selProto" class="pill pill-muted is-hidden"></span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="topbarVipPill" class="pill pill-blue mono is-hidden" title="本机虚拟 IP"></span>
+        <button id="topbarAccountPill" type="button" class="pill pill-muted mono pill-btn is-hidden" title="点击复制账号 ID"></button>
+        <span id="transportBadge" class="pill pill-muted">Real TCP</span>
+        <span id="vpnTopPill" class="pill pill-muted" data-cap="mobile_vpn">VPN 未开启</span>
+        <span id="peerCountTopPill" class="pill pill-green narrow-only">0 台在线</span>
+        <span id="tunBadge" class="pill pill-muted desktop-only" data-cap="tun_desktop">TUN 未开</span>
+        <button id="tunTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="tun_desktop">虚拟网卡</button>
+        <span id="agentBadge" class="pill pill-muted desktop-only" data-cap="tun_desktop">Agent未开</span>
+        <button id="agentTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="tun_desktop">Agent</button>
+        <button id="dockReplayTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="dock_replay" title="重播 Dock 破狱动画">重播动效</button>
+        <button id="connBtnTopNarrow" type="button" class="btn btn-sm btn-primary narrow-only desktop-profile-only">连接</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <!-- Desktop Daemon Upgrade Banner -->
+      <div id="daemonUpgradeBanner" class="alert-banner alert-info is-hidden" data-cap="daemon_service">
+        <div>
+          <div class="alert-title">检测到后台特权服务版本落后</div>
+          <div class="alert-desc">后台 root 守护进程位于 /Library/Application Support/AetherMesh/aethermesh-daemon，命令行更新前端 .app 不会越权静默覆盖它。点击右侧授权升级一次后，后续仅更新界面将不再提示。</div>
+        </div>
+        <div class="alert-actions">
+          <button id="upgradeDaemonBannerBtn" type="button" class="btn btn-sm btn-primary">立即升级后台服务</button>
+          <button id="dismissUpgradeBannerBtn" type="button" class="btn btn-sm btn-ghost">暂不提示</button>
+        </div>
+      </div>
+
+      <!-- Desktop VisionTCP Privilege Banner -->
+      <div id="visiontcpBanner" class="alert-banner alert-warn is-hidden" data-cap="daemon_service">
+        <div>
+          <div class="alert-title">当前以普通用户权限运行，已自动退回 Real TCP</div>
+          <div id="visiontcpHintText" class="alert-desc"></div>
+        </div>
+        <div class="alert-actions">
+          <button id="installDaemonBtn" type="button" class="btn btn-sm btn-primary is-hidden">一次授权后台服务</button>
+          <button id="copySudoBtn" type="button" class="btn btn-sm btn-ghost">复制 sudo 命令</button>
+        </div>
+      </div>
+
+      <!-- VIEW 1: Overview & VPN / Tunnel -->
+      <section id="view-overview" class="view active">
+        <!-- Mobile System VPN Centerpiece -->
+        <div id="mobileVpnSection" class="stack-gap" data-cap="mobile_vpn">
+          <div class="card vpn-hero">
+            <button id="vpnPowerBtn" type="button" class="vpn-power-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <path d="M9 12l2 2 4-4"/>
+              </svg>
+              <span id="vpnPowerLabel" class="vpn-power-label">点击开启</span>
+            </button>
+            <div id="vpnStatusTitle" class="vpn-status-title">系统 VPN 隧道未开启</div>
+            <div id="vpnStatusSub" class="vpn-status-sub">10.24.0.2/16 · MTU 1360 · DNS 10.24.0.1</div>
+          </div>
+
+          <div class="card">
+            <div class="card-label">路由模式</div>
+            <div class="seg-group">
+              <button id="modeGlobalBtn" type="button" class="seg-btn active">
+                <span class="seg-title">全局加密出口</span>
+                <span class="seg-desc">接管全机流量经出口设备加密转发 + 防泄漏 DNS</span>
+              </button>
+              <button id="modeSplitBtn" type="button" class="seg-btn">
+                <span class="seg-title">Mesh 智能分流</span>
+                <span class="seg-desc">仅接管 10.24.0.0/16 与 *.mesh 内网直连</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-label">实时隧道遥测</div>
+            <div class="metric-grid">
+              <div class="metric-box">
+                <div class="metric-label">本机虚拟 IP</div>
+                <div id="vpnMetricVip" class="metric-val text-green">10.24.0.2</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-label">当前加密出口</div>
+                <div id="vpnMetricExit" class="metric-val">自动选择</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-label">上行 / 下行流量</div>
+                <div id="vpnMetricTraffic" class="metric-val">0 B / 0 B</div>
+              </div>
+              <div class="metric-box">
+                <div class="metric-label">数据包 / 活跃流</div>
+                <div id="vpnMetricFlows" class="metric-val">0 包 · 0 流</div>
+              </div>
+            </div>
+            <div class="probe-row">
+              <button id="btnVpnProbe" type="button" class="btn btn-ghost btn-sm flex-1">隧道连通性自检</button>
+              <span id="vpnProbeBadge" class="pill pill-muted">未探测</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-label">选择 Mesh 出口设备</div>
+            <div id="vpnExitList"></div>
+          </div>
+
+          <div id="vpnRootCard" class="card is-hidden" data-cap="mobile_root_prompt">
+            <div class="card-head-row">
+              <div class="card-label no-margin">原生 VisionTCP 传输（Root 权限）</div>
+              <span id="vpnRootBadge" class="pill pill-amber">普通权限</span>
+            </div>
+            <p id="vpnRootDesc" class="muted-note">
+              原生 VisionTCP 需原始套接字与内核防火墙拦截 RST。已 Root 设备授权后即可直连公网对端启用 VisionTCP。
+            </p>
+            <div class="row-actions">
+              <button id="vpnRootActionBtn" type="button" class="btn btn-primary btn-sm flex-1">授予 Root 并开启 VisionTCP</button>
+              <button id="vpnRootDisableBtn" type="button" class="btn btn-ghost btn-sm is-hidden">切回普通模式</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Desktop Overview KPIs & Agent -->
+        <div id="desktopOverviewSection" class="stack-gap" data-cap="tun_desktop">
+          <div class="grid-3">
+            <div class="card kpi-card">
+              <div class="card-title">Mesh 网络状态</div>
+              <div id="kpiConn" class="card-big">离线</div>
+              <div id="kpiStatus" class="card-sub">等待连接去中心化盲中继网络</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="card-title">本地双协议Agent (SOCKS5 / HTTP)</div>
+              <div id="kpiAgent" class="card-big">未启动</div>
+              <div class="card-sub">
+                <span>地址：<code id="agentListenCode" class="mono text-blue">127.0.0.1:10808</code></span>
+                <button id="btnCopyAgentAddr" type="button" class="btn btn-sm btn-ghost">复制</button>
+              </div>
+            </div>
+            <div class="card kpi-card">
+              <div class="card-title">当前选中设备</div>
+              <div id="kpiTarget" class="card-big">—</div>
+              <div id="kpiTargetSub" class="card-sub">点击设备列表或拓扑即可切换目标</div>
+              <div id="kpiTargetProto" class="card-sub"></div>
+              <div id="kpiTargetVIP" class="card-sub"></div>
+            </div>
+          </div>
+
+          <div id="desktopExitCard" class="card">
+            <div class="card-head-row">
+              <div>
+                <div class="card-title">一键切换智能Agent出口设备</div>
+                <div class="muted-note no-margin">访问 <code class="mono">*.mesh:&lt;端口&gt;</code> 会自动直连对应设备；其它流量走下方选中的出口设备</div>
+              </div>
+            </div>
+            <div id="exitGrid" class="exit-grid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">快捷操作</div>
+            <div class="quick-actions-row">
+              <button id="btnQuickConsole" type="button" class="btn btn-primary">打开当前设备终端</button>
+              <button id="btnQuickSysinfo" type="button" class="btn btn-ghost">查询设备系统详情</button>
+              <button id="btnQuickChat" type="button" class="btn btn-ghost">发送端到端消息</button>
+              <button id="btnQuickDesktop" type="button" class="btn btn-ghost" data-cap="remote_desktop">打开远程桌面</button>
+              <button id="overviewMnemonicBtn" type="button" class="btn btn-ghost" data-cap="account_session">查看本机助记词</button>
+              <button id="btnCopyRouterAddr" type="button" class="btn btn-ghost">复制路由器地址 192.168.1.1</button>
+              <button id="btnCopyMeshHost" type="button" class="btn btn-ghost">复制 .mesh 魔法域名</button>
+            </div>
+            <div id="overviewMnemonicPanel" class="sub-panel is-hidden">
+              <div class="card-head-row">
+                <div class="sub-panel-title">本机恢复助记词（Android / iOS 手机端导入即可同步加入当前加密 Mesh）</div>
+                <button id="btnHideOverviewMnemonic" type="button" class="btn btn-sm btn-ghost">隐藏</button>
+              </div>
+              <div id="overviewMnemonicGrid" class="mnemonic-grid"></div>
+              <div class="row-actions">
+                <button id="btnCopyOverviewMnemonic" type="button" class="btn btn-primary btn-sm">复制全部助记词</button>
+                <button id="btnCopyOverviewAccountId" type="button" class="btn btn-sm btn-ghost">复制 05... 账号 ID</button>
+                <span class="muted-note no-margin">切勿截图外泄，导入手机端后即可互通电脑、路由与云主机</span>
+              </div>
+            </div>
+            <pre id="sysinfoBox" class="mono-box is-hidden"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Devices & Solid-Line Topology -->
+      <section id="view-topology" class="view">
+        <div class="topo-toolbar">
+          <div class="topo-metrics">
+            <div class="topo-metric"><span>在线对端</span><strong id="topoTotalCount">0</strong></div>
+            <div class="topo-metric"><span>直连链路</span><strong id="topoDirectCount" class="text-green">0</strong></div>
+            <div class="topo-metric"><span>多跳链路</span><strong id="topoRelayCount" class="text-amber">0</strong></div>
+            <div class="topo-metric"><span>本机虚拟 IP</span><code id="topoSelfVIP">未分配</code></div>
+          </div>
+          <div class="topo-controls">
+            <div class="topo-legend">
+              <span class="topo-legend-item"><span class="topo-swatch swatch-vision"></span>VisionTCP</span>
+              <span class="topo-legend-item"><span class="topo-swatch swatch-tcp"></span>Real TCP</span>
+              <span class="topo-legend-item"><span class="topo-swatch swatch-rtc"></span>WebRTC</span>
+              <span class="topo-legend-item"><span class="topo-swatch swatch-relay"></span>多跳中继</span>
+            </div>
+            <div id="topoViewModeGroup" class="pill-switch" role="group" aria-label="视图切换">
+              <button id="btnTopoModeSplit" type="button" class="pill-switch-btn active">并排</button>
+              <button id="btnTopoModeGraph" type="button" class="pill-switch-btn">拓扑</button>
+              <button id="btnTopoModeList" type="button" class="pill-switch-btn">列表</button>
+            </div>
+            <button id="btnResetTopoLayout" type="button" class="btn btn-sm btn-ghost">重置布局</button>
+          </div>
+        </div>
+
+        <!-- Mobile 5G Bootstrap Seeds Card -->
+        <div id="bootstrapSeedsCard" class="card" data-cap="bootstrap_seeds">
+          <div class="card-head-row">
+            <div class="card-title no-margin">5G / 公网直连引导地址</div>
+            <span class="pill pill-blue">免 UDP DHT</span>
+          </div>
+          <p class="muted-note">
+            5G 运营商常屏蔽 UDP 6881 DHT。填写任意公网 VPS 地址（如 203.0.113.10:9528），连上一次后即自动缓存全网公网端点。
+          </p>
+          <div class="inline-form-row">
+            <input id="bootstrapAddrInput" class="input input-mono" placeholder="例如 203.0.113.10:9528" />
+            <button id="btnSaveBootstrap" type="button" class="btn btn-primary btn-sm">保存并直连</button>
+          </div>
+        </div>
+
+        <!-- Mobile Local Termux Quick Card -->
+        <div id="termuxQuickCard" class="card" data-cap="termux_wizard">
+          <div class="card-head-row">
+            <div class="card-title no-margin">本机终端 · Termux Shell</div>
+            <span id="termuxQuickBadge" class="pill pill-amber">检测中</span>
+          </div>
+          <p id="termuxQuickDesc" class="muted-note">
+            桌面端远程终端接入本手机或手机本地打开终端时，将优先直连本机 Termux（127.0.0.1:8022）。
+          </p>
+          <div class="row-actions">
+            <button id="btnOpenLocalTerm" type="button" class="btn btn-primary btn-sm flex-1">打开本机终端</button>
+            <button id="btnOpenTermuxSetup" type="button" class="btn btn-ghost btn-sm flex-1">Termux 直连配置</button>
+          </div>
+        </div>
+
+        <div id="topoBody" class="topo-body">
+          <div id="topoStage" class="topo-stage">
+            <canvas id="topologyCanvas"></canvas>
+            <div class="topo-stage-hint">实线拓扑 · 点击或拖拽任意设备查看链路详情与快捷操作</div>
+          </div>
+          <aside id="topoDetailCard" class="topo-detail-card"></aside>
+        </div>
+
+        <div id="deviceCardsSection" class="device-cards-section">
+          <div class="sec-title">
+            <span>设备明细清单</span>
+            <span id="deviceListCountBadge" class="pill pill-muted">0 台</span>
+          </div>
+          <div id="deviceCardsList" class="device-cards-grid"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Unified Terminal & Quick Command -->
+      <section id="view-console" class="view">
+        <div id="consoleRemoteSwitch" class="narrow-subswitch" data-cap="remote_desktop">
+          <button id="btnSwitchSubTerminal" type="button" class="subswitch-btn active">交互终端</button>
+          <button id="btnSwitchSubDesktop" type="button" class="subswitch-btn">远程桌面</button>
+        </div>
+
+        <div class="term-wrap">
+          <div id="ptyTabBar" class="pty-tabs"></div>
+          <div class="term-bar">
+            <div class="term-bar-group">
+              <label for="ptyTargetSelect" class="topbar-label">目标</label>
+              <select id="ptyTargetSelect" class="input input-compact"></select>
+              <strong id="ptyTargetName" class="term-target-name is-hidden">未选择</strong>
+              <select id="ptyShellSel" class="input input-compact">
+                <option value="auto">auto</option>
+                <option value="pwsh">pwsh</option>
+                <option value="powershell">powershell</option>
+                <option value="cmd">cmd</option>
+                <option value="bash">bash</option>
+                <option value="sh">sh</option>
+                <option value="zsh">zsh</option>
+              </select>
+              <button id="btnOpenNewPTY" type="button" class="btn btn-sm btn-primary">+ 新建终端</button>
+            </div>
+            <div class="term-bar-group">
+              <button id="btnOpenTermuxWizardFromConsole" type="button" class="btn btn-sm btn-ghost" data-cap="termux_wizard">Termux 配置</button>
+              <button id="btnReconnectPTY" type="button" class="btn btn-sm btn-ghost">恢复/重连</button>
+              <button id="btnClearPTY" type="button" class="btn btn-sm btn-ghost">清屏</button>
+              <button id="btnClosePTY" type="button" class="btn btn-sm btn-danger is-hidden">关闭</button>
+            </div>
+          </div>
+          <div id="ptyStatusStrip" class="pty-status-strip">
+            <span id="ptyStatusDot" class="pty-dot dead"></span>
+            <span id="ptyStatusText" class="mono">等待建立交互式终端会话</span>
+          </div>
+          <div id="xtermHost" class="xterm-host"></div>
+
+          <!-- Touch Shortcut Keybar (for Mobile / Narrow / Tablet) -->
+          <div id="termTouchKeys" class="term-keys">
+            <button type="button" class="term-key-btn" data-ctrl="esc">Esc</button>
+            <button type="button" class="term-key-btn" data-ctrl="tab">Tab</button>
+            <button type="button" class="term-key-btn" data-ctrl="ctrl+c">Ctrl+C</button>
+            <button type="button" class="term-key-btn" data-ctrl="up">↑</button>
+            <button type="button" class="term-key-btn" data-ctrl="down">↓</button>
+            <button type="button" class="term-key-btn" data-ctrl="left">←</button>
+            <button type="button" class="term-key-btn" data-ctrl="right">→</button>
+            <button type="button" class="term-key-btn" data-ctrl="ctrl+d">Ctrl+D</button>
+            <button type="button" class="term-key-btn" data-ctrl="ctrl+l">清屏</button>
+            <button type="button" class="term-key-btn" data-text="/">/</button>
+            <button type="button" class="term-key-btn" data-text="-">-</button>
+            <button type="button" class="term-key-btn" data-text="~">~</button>
+          </div>
+          <div id="termLineComposer" class="term-in-row">
+            <span class="term-prompt">$</span>
+            <input id="termCmdInput" class="input input-mono" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入终端命令并回车发送，例如 uname -a" />
+            <button id="btnSendTermLine" type="button" class="btn btn-primary btn-sm">发送</button>
+          </div>
+        </div>
+
+        <!-- Quick Single Command Execution & SysInfo -->
+        <div id="quickCmdCard" class="card quick-cmd-card">
+          <div class="card-head-row">
+            <div class="card-title no-margin">快捷命令与系统详情 — <span id="quickCmdTargetLabel" class="text-blue">未选择</span></div>
+            <button id="btnRunQuickSysinfo" type="button" class="btn btn-sm btn-ghost">系统信息</button>
+          </div>
+          <div class="inline-form-row">
+            <input id="quickExecCmd" class="input input-mono" placeholder="输入单条远端命令，例如 uptime 或 ls -la" />
+            <button id="btnRunQuickExec" type="button" class="btn btn-primary btn-sm">执行命令</button>
+          </div>
+          <pre id="quickCmdOutput" class="mono-box is-hidden"></pre>
+        </div>
+      </section>
+
+      <!-- VIEW 4: Remote Desktop (Desktop Capability) -->
+      <section id="view-desktop" class="view" data-cap="remote_desktop">
+        <div id="desktopRemoteSwitch" class="narrow-subswitch">
+          <button id="btnSwitchBackToTerminal" type="button" class="subswitch-btn">交互终端</button>
+          <button id="btnSwitchStayDesktop" type="button" class="subswitch-btn active">远程桌面</button>
+        </div>
+        <div class="term-wrap">
+          <div class="term-bar">
+            <div class="term-bar-group">
+              <span class="topbar-label">目标：<strong id="desktopTargetName">未选择</strong></span>
+              <select id="desktopFPS" class="input input-compact">
+                <option value="5">5 FPS</option>
+                <option value="8" selected>8 FPS</option>
+                <option value="15">15 FPS</option>
+              </select>
+              <select id="desktopQuality" class="input input-compact">
+                <option value="45">流畅画质</option>
+                <option value="65" selected>均衡画质</option>
+                <option value="85">高清画质</option>
+              </select>
+              <button id="desktopToggleBtn" type="button" class="btn btn-sm btn-primary">开始控制</button>
+            </div>
+            <div class="term-bar-group">
+              <span id="desktopDimLabel" class="muted-note no-margin">未连接画面</span>
+              <button id="desktopFullscreenBtn" type="button" class="btn btn-sm btn-ghost">全屏</button>
+            </div>
+          </div>
+          <div id="desktopStage" class="desktop-stage">
+            <canvas id="desktopCanvas" tabindex="0"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: E2E Encrypted Chat & Contacts -->
+      <section id="view-chat" class="view" data-cap="chat">
+        <div class="narrow-subswitch chat-settings-switch">
+          <button type="button" class="subswitch-btn active" data-cs-tab="chat">加密消息</button>
+          <button type="button" class="subswitch-btn" data-cs-tab="settings">账号与设置</button>
+        </div>
+
+        <div id="chatSplit" class="chat-split">
+          <div id="chatConvPane" class="chat-conv-pane">
+            <div class="term-bar">
+              <span class="pane-title">加密会话</span>
+              <button id="btnOpenAddContact" type="button" class="btn btn-sm btn-primary" data-cap="contacts_manager">+ 添加好友</button>
+            </div>
+            <div id="chatConvList" class="chat-conv-list"></div>
+          </div>
+
+          <div id="chatRoomPane" class="chat-wrap">
+            <div class="term-bar">
+              <div class="term-bar-group">
+                <button id="chatBackToListBtn" type="button" class="icon-btn narrow-only" aria-label="返回会话列表">←</button>
+                <div>
+                  <div class="pane-title">端到端加密聊天 — <span id="chatTargetLabel">未选择</span></div>
+                  <div id="chatRoomSub" class="muted-note no-margin">端到端加密会话</div>
+                </div>
+              </div>
+              <div class="term-bar-group">
+                <span id="chatRoomProto" class="pill pill-green is-hidden"></span>
+                <span class="pill pill-green">AES-256-GCM E2E</span>
+              </div>
+            </div>
+            <div id="chatBody" class="chat-body"></div>
+            <div class="term-in-row">
+              <input id="chatInput" class="input" placeholder="输入端到端加密消息并按回车发送..." />
+              <button id="btnSendChat" type="button" class="btn btn-primary">发送</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: Account & Settings -->
+      <section id="view-settings" class="view">
+        <div class="narrow-subswitch chat-settings-switch">
+          <button type="button" class="subswitch-btn" data-cs-tab="chat">加密消息</button>
+          <button type="button" class="subswitch-btn active" data-cs-tab="settings">账号与设置</button>
+        </div>
+
+        <!-- Account Identity & 12-Word Mnemonic -->
+        <div id="accountIdentityCard" class="card">
+          <div class="account-hero-row">
+            <div id="accountIdenticon" class="identicon-box"></div>
+            <div class="account-hero-meta">
+              <div id="accountNameLabel" class="account-hero-name">—</div>
+              <div id="accountVipLabel" class="account-hero-vip mono"></div>
+              <div id="profileEditRow" class="inline-form-row" data-cap="account_onboarding">
+                <input id="profileNameInput" class="input input-compact" placeholder="修改设备显示名称" />
+                <button id="btnSaveProfileName" type="button" class="btn btn-sm btn-ghost">保存名称</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card-title">匿名账号 ID（05... 公钥）与 12 词恢复助记词</div>
+          <p class="muted-note">
+            66 位十六进制公开账号 ID（<code>05...</code>）可直接发给好友添加端到端信任；同一组助记词在桌面端、Android 与 iOS 导入后自动还原一致身份并互通设备。
+          </p>
+
+          <div class="field field-full">
+            <label for="sessionIdBox">本机公开账号 ID (Account ID)</label>
+            <div class="inline-form-row">
+              <input id="sessionIdBox" type="text" readonly class="input input-mono" placeholder="等待上线或新建 ID..." />
+              <button id="btnCopyAccountId" type="button" class="btn btn-ghost">复制 ID</button>
+              <button id="btnShareAccountId" type="button" class="btn btn-ghost" data-cap="account_onboarding">分享 ID</button>
+            </div>
+          </div>
+
+          <div class="row-actions">
+            <button id="revealMnemonicBtn" type="button" class="btn btn-primary">查看本机助记词</button>
+            <button id="btnToggleImportMnemonic" type="button" class="btn btn-ghost">导入助记词/密钥恢复</button>
+            <button id="btnCreateAccountId" type="button" class="btn btn-ghost">新建账号 ID</button>
+            <button id="btnLogoutAccount" type="button" class="btn btn-danger" data-cap="account_onboarding">清除本机账号并退出</button>
+          </div>
+
+          <div id="mnemonicBackupBox" class="sub-panel is-hidden">
+            <div class="card-head-row">
+              <div class="sub-panel-title">本机恢复助记词（请离线妥善保存，切勿泄露）</div>
+              <button id="btnHideMnemonic" type="button" class="btn btn-sm btn-ghost">隐藏</button>
+            </div>
+            <div id="mnemonicWordGrid" class="mnemonic-grid"></div>
+            <div id="mnemonicWordsText" class="mono-select-text"></div>
+            <button id="btnCopyMnemonic" type="button" class="btn btn-primary btn-sm">复制全部助记词</button>
+          </div>
+
+          <div id="mnemonicImportBox" class="sub-panel is-hidden">
+            <label for="importMnemonicInput" class="card-label">输入 12 词助记词（空格分隔）或 16+ 位私钥</label>
+            <textarea id="importMnemonicInput" rows="2" class="input input-mono" placeholder="word1 word2 word3 ... word12"></textarea>
+            <div class="row-actions">
+              <button id="btnSubmitImportMnemonic" type="button" class="btn btn-primary btn-sm">验证并导入恢复</button>
+              <button id="btnCancelImportMnemonic" type="button" class="btn btn-sm btn-ghost">取消</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mobile Contacts Manager -->
+        <div id="contactsManagerCard" class="card" data-cap="contacts_manager">
+          <div class="card-head-row">
+            <div class="card-title no-margin">可信联系人管理</div>
+            <button id="btnAddContactFromSettings" type="button" class="btn btn-sm btn-primary">+ 添加好友</button>
+          </div>
+          <div id="settingsContactsList" class="contacts-list"></div>
+        </div>
+
+        <!-- Mobile Bootstrap & Termux Card -->
+        <div id="mobileSettingsToolsCard" class="card" data-cap="bootstrap_seeds">
+          <div class="card-title">5G 公网引导与本机 Termux</div>
+          <div class="field field-full">
+            <label for="settingsBootstrapInput">引导地址（多个以逗号分隔，例如 203.0.113.10:9528）</label>
+            <div class="inline-form-row">
+              <input id="settingsBootstrapInput" class="input input-mono" placeholder="203.0.113.10:9528" />
+              <button id="btnSettingsBootstrapSave" type="button" class="btn btn-primary btn-sm">保存并直连</button>
+            </div>
+          </div>
+          <div class="row-actions" data-cap="termux_wizard">
+            <button id="btnSettingsTermuxWizard" type="button" class="btn btn-ghost btn-sm">打开 Termux SSH PTY 配置向导</button>
+          </div>
+        </div>
+
+        <!-- Desktop Mesh Network Configuration -->
+        <div id="desktopMeshConfigCard" class="card" data-cap="account_session">
+          <div class="card-title">设备身份与去中心化网络配置</div>
+          <div class="form-grid">
+            <div class="field field-full">
+              <label for="cfgKey">个人主密钥 (UserKey — 同密钥设备自动全互通)</label>
+              <div class="inline-form-row">
+                <input id="cfgKey" type="password" class="input input-mono" />
+                <button id="btnToggleKeyVis" type="button" class="btn btn-ghost">显示/隐藏</button>
+                <button id="btnCopyUserKey" type="button" class="btn btn-ghost">复制</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cfgName">本机设备名称 (Device Name)</label>
+              <input id="cfgName" class="input" />
+            </div>
+            <div class="field">
+              <label for="cfgAgentListen">本地Agent监听地址</label>
+              <input id="cfgAgentListen" class="input input-mono" />
+            </div>
+            <div class="field field-full">
+              <label for="cfgTrust">好友 / 单向受控密钥 (每行或逗号分隔，支持 :chat / :tcp / :control / :all)</label>
+              <input id="cfgTrust" class="input input-mono" placeholder="例如：aether-peer-xxx:control" />
+            </div>
+            <div class="field field-full">
+              <label for="cfgSignals">去中心化引导通道 (Bonjour mDNS / BT Mainline DHT)</label>
+              <input id="cfgSignals" class="input input-mono" />
+            </div>
+            <div class="field field-full">
+              <label class="checkbox-label">
+                <input id="cfgDisableLAN" type="checkbox" />
+                <span>静默局域网发现（在严格企业内网关闭 mDNS 局域网广播，仅走公网加密引导）</span>
+              </label>
+            </div>
+            <div class="field field-full">
+              <label class="checkbox-label">
+                <input id="cfgHideRelay" type="checkbox" />
+                <span>隐藏中继身份（隐身模式 — 零入站监听端口，不向对端列表暴露身份与地址）</span>
+              </label>
+            </div>
+          </div>
+          <div class="row-actions">
+            <button id="btnSaveAndReconnect" type="button" class="btn btn-primary">保存并重新连接</button>
+          </div>
+        </div>
+
+        <!-- Desktop Advanced Service & Dock Card -->
+        <div id="advancedDesktopCard" class="card is-hidden" data-cap="daemon_service">
+          <div class="card-title">高级设置与桌面外观</div>
+          <p class="muted-note">管理桌面外观动效与一次授权系统后台特权服务（VisionTCP + 虚拟网卡免重复提权）。</p>
+          <div class="row-actions">
+            <button id="replayDockBtn" type="button" class="btn btn-ghost is-hidden" data-cap="dock_replay">重播 Dock 破狱动画</button>
+            <button id="installDaemonSettingsBtn" type="button" class="btn btn-primary is-hidden">一次授权后台服务</button>
+            <button id="uninstallDaemonBtn" type="button" class="btn btn-danger is-hidden">卸载系统后台服务</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Mobile / Narrow Bottom 4-Tab Bar -->
+    <nav id="bottomNav" class="bottom-nav" aria-label="移动导航">
+      <button type="button" class="bottom-nav-item active" data-mobile-tab="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>总览/VPN</span>
+      </button>
+      <button type="button" class="bottom-nav-item" data-mobile-tab="topology">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        <span>设备与拓扑</span>
+      </button>
+      <button type="button" class="bottom-nav-item" data-mobile-tab="console">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>终端与命令</span>
+      </button>
+      <button type="button" class="bottom-nav-item" data-mobile-tab="chat-settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>消息与设置</span>
+      </button>
+    </nav>
+  </main>
+</div>
+
+<!-- Bottom Sheet: Android Root Permission Prompt for VisionTCP -->
+<div id="rootPromptSheet" class="modal-backdrop">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">授予 Root 权限以启用原生 VisionTCP</div>
+    <div class="sheet-desc">
+      原生 VisionTCP 需要在内核层创建原始 TCP 套接字并通过防火墙拦截系统 RST 包，因此需要 Root（UID 0）权限：
+      <br/>• <strong>Magisk / Alpha</strong>：点击下方按钮后在弹出的超级用户窗口点「允许」；
+      <br/>• <strong>KernelSU / APatch</strong>：先在管理器中为 <strong>AetherMesh</strong> 开启超级用户权限，再点击下方按钮；
+      <br/>• <strong>未 Root 手机</strong>：直接点击「暂不开启」，将自动使用 Real TCP 与 WebRTC 加密互联。
+    </div>
+    <div id="rootPromptError" class="inline-error-box is-hidden"></div>
+    <div class="sheet-actions-col">
+      <button id="btnGrantRootNow" type="button" class="btn btn-primary">立即授予 Root 权限并启用 VisionTCP</button>
+      <button id="btnDismissRootPrompt" type="button" class="btn btn-ghost">暂不开启（使用 Real TCP）</button>
+    </div>
+  </div>
+</div>
+
+<!-- Bottom Sheet: Termux Direct Shell Setup -->
+<div id="termuxSetupSheet" class="modal-backdrop">
+  <div class="sheet sheet-scrollable">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">本机 Termux Shell 直连配置</div>
+    <div class="card-head-row">
+      <span class="muted-note no-margin">当前接入状态</span>
+      <span id="termuxSheetBadge" class="pill pill-muted">检测中...</span>
+    </div>
+    <p class="muted-note no-margin">
+      未 Root 手机通过本机回环 SSH（127.0.0.1:8022）直连 Termux，已自动生成专属 Ed25519 公钥。在 Termux 中粘贴执行下方一键命令即可永久启用：
+    </p>
+    <div id="termuxSetupCmdBox" class="term-cmd-box">正在生成配置命令...</div>
+    <div class="row-actions">
+      <button id="btnCopyOpenTermux" type="button" class="btn btn-primary btn-sm flex-1">复制命令并打开 Termux</button>
+      <button id="btnWakeTermux" type="button" class="btn btn-ghost btn-sm">唤醒 sshd</button>
+    </div>
+    <div class="sheet-divider">
+      <div class="card-label no-margin">高级参数（仅限本机回环地址）</div>
+      <div class="inline-form-row">
+        <input id="termuxHostPortInput" class="input input-mono" placeholder="127.0.0.1:8022" value="127.0.0.1:8022" />
+        <input id="termuxPassInput" class="input" type="password" placeholder="可选 SSH 密码" />
+      </div>
+      <div class="row-actions">
+        <button id="btnSaveTermux" type="button" class="btn btn-ghost btn-sm flex-1">保存并重新检测</button>
+        <button id="btnOpenTermuxFromSheet" type="button" class="btn btn-primary btn-sm flex-1">立即打开终端</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Bottom Sheet: Add Friend by 05... Account ID -->
+<div id="addContactSheet" class="modal-backdrop">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">添加好友 / 新建加密会话</div>
+    <p class="muted-note no-margin">粘贴对方的 66 位账号 ID（以 05 开头）即可通过去中心化 Mesh 自动交换 X25519 密钥并开启端到端聊天。</p>
+    <textarea id="addContactId" class="textarea input-mono" rows="3" placeholder="05xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"></textarea>
+    <input id="addContactAlias" class="input" type="text" placeholder="备注昵称（选填）" />
+    <select id="addContactScope" class="input">
+      <option value="chat">仅端到端聊天 (chat)</option>
+      <option value="all">完全信任设备 (all)</option>
+    </select>
+    <button id="btnSubmitAddContact" type="button" class="btn btn-primary">确认添加</button>
+  </div>
+</div>
+
+<!-- Bottom Sheet: Device Quick Tools -->
+<div id="deviceToolSheet" class="modal-backdrop">
+  <div class="sheet sheet-scrollable">
+    <div class="sheet-handle"></div>
+    <div id="toolSheetTitle" class="sheet-title">设备管理</div>
+    <div id="toolSheetMeta" class="mono muted-note no-margin"></div>
+    <div id="toolSheetBadges" class="topo-detail-badges"></div>
+    <div class="row-actions wrap">
+      <button id="btnToolTerminal" type="button" class="btn btn-primary btn-sm flex-1">交互式终端</button>
+      <button id="btnToolChat" type="button" class="btn btn-ghost btn-sm flex-1">加密聊天</button>
+      <button id="btnToolDesktop" type="button" class="btn btn-ghost btn-sm flex-1 is-hidden" data-cap="remote_desktop">远控桌面</button>
+      <button id="btnToolSysinfo" type="button" class="btn btn-ghost btn-sm flex-1">系统详情</button>
+    </div>
+    <div class="inline-form-row">
+      <input id="toolExecCmd" class="input input-mono" placeholder="远程命令，例如 uptime" />
+      <button id="btnRunToolExec" type="button" class="btn btn-ghost btn-sm">执行</button>
+    </div>
+    <pre id="toolSheetOutput" class="mono-box is-hidden"></pre>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="/xterm.min.js"></script>
+<script src="/xterm-addon-fit.min.js"></script>
+<script src="/api.js"></script>
+<script src="/topology.js"></script>
+<script src="/terminal.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
