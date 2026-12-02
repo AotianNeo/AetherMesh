@@ -24,9 +24,9 @@ const (
 	FlagACK uint8 = 0x10
 
 	visionTCPHeaderLen        = 20
-	VisionTCPMaxDatagram      = 1280
+	VisionTCPMaxDatagram      = 1340
 	visionTCPWindowSize       = 65535
-	visionTCPDatagramQueueCap = 256
+	visionTCPDatagramQueueCap = 4096
 	visionTCPHalfOpenTTL      = 10 * time.Second
 	visionTCPIdleTimeout      = 45 * time.Second
 )
@@ -146,12 +146,43 @@ func ParseTCPPacket(raw []byte) (TCPPacket, error) {
 	}, nil
 }
 
+// parseLinuxRawIPv4TCPPacket extracts IPv4 addresses and the TCP segment from a raw
+// IPv4 socket frame, guarding against GRO/LRO hardware offloads that set totalLen == 0
+// or malformed IPv4 header lengths.
+func parseLinuxRawIPv4TCPPacket(buf []byte) (srcIP, dstIP net.IP, pkt TCPPacket, ok bool) {
+	n := len(buf)
+	if n < 40 {
+		return nil, nil, TCPPacket{}, false
+	}
+	if buf[0]>>4 != 4 {
+		return nil, nil, TCPPacket{}, false
+	}
+	ihl := int(buf[0]&0x0f) * 4
+	if ihl < 20 || ihl+visionTCPHeaderLen > n {
+		return nil, nil, TCPPacket{}, false
+	}
+	totalLen := int(binary.BigEndian.Uint16(buf[2:4]))
+	if totalLen == 0 || totalLen > n {
+		totalLen = n
+	}
+	if totalLen < ihl+visionTCPHeaderLen {
+		return nil, nil, TCPPacket{}, false
+	}
+	srcIP = net.IPv4(buf[12], buf[13], buf[14], buf[15]).To4()
+	dstIP = net.IPv4(buf[16], buf[17], buf[18], buf[19]).To4()
+	p, err := ParseTCPPacket(buf[ihl:totalLen])
+	if err != nil {
+		return nil, nil, TCPPacket{}, false
+	}
+	return srcIP, dstIP, p, true
+}
+
 // synTCPOptions builds standard MSS=1180 + NOP + WindowScale=7 TCP SYN options (8 bytes).
 func synTCPOptions() []byte {
 	return []byte{
 		0x02, 0x04, 0x04, 0x9c, // MSS = 1180
-		0x01,                   // NOP
-		0x03, 0x03, 0x07,       // Window scale = 7
+		0x01,             // NOP
+		0x03, 0x03, 0x07, // Window scale = 7
 	}
 }
 

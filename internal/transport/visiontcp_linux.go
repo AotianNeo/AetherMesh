@@ -5,7 +5,6 @@ package transport
 import (
 	"bufio"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
@@ -265,6 +264,17 @@ func selectLinuxPhysicalEgress(dst net.IP, isV6 bool) (net.IP, string) {
 	return candIP, ""
 }
 
+func tuneLinuxRawSocketBuffers(fd int) {
+	sizes := []int{8 * 1024 * 1024, 4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024}
+	for _, opt := range []int{syscall.SO_RCVBUF, syscall.SO_SNDBUF} {
+		for _, sz := range sizes {
+			if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, opt, sz) == nil {
+				break
+			}
+		}
+	}
+}
+
 func newLinuxRawSocketIO(localIP net.IP, port uint16, boundIf string, isV6 bool, manageRST bool, sharedAcceptCh chan *VisionTCPConn) (*linuxRawSocketIO, error) {
 	family := syscall.AF_INET
 	if isV6 {
@@ -274,6 +284,7 @@ func newLinuxRawSocketIO(localIP net.IP, port uint16, boundIf string, isV6 bool,
 	if err != nil {
 		return nil, fmt.Errorf("open raw tcp socket: %w", err)
 	}
+	tuneLinuxRawSocketBuffers(fd)
 	if boundIf != "" {
 		if berr := syscall.SetsockoptString(fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, boundIf); berr != nil {
 			_ = syscall.Close(fd)
@@ -340,7 +351,7 @@ func (l *linuxRawSocketIO) removeSession(key string, conn *VisionTCPConn) {
 	l.mu.Unlock()
 }
 
-func (l *linuxRawSocketIO) LocalIP() net.IP     { return l.localIP }
+func (l *linuxRawSocketIO) LocalIP() net.IP   { return l.localIP }
 func (l *linuxRawSocketIO) LocalPort() uint16 { return l.localPort }
 
 func (l *linuxRawSocketIO) SendPacket(dstIP net.IP, dstPort uint16, tcpSegment []byte) error {
@@ -369,7 +380,7 @@ func (l *linuxRawSocketIO) SendPacket(dstIP net.IP, dstPort uint16, tcpSegment [
 }
 
 func (l *linuxRawSocketIO) readLoop() {
-	buf := make([]byte, 4096)
+	buf := make([]byte, 65536)
 	for {
 		n, from, err := syscall.Recvfrom(l.fd, buf, 0)
 		if err != nil {
@@ -404,21 +415,10 @@ func (l *linuxRawSocketIO) readLoop() {
 			}
 			sessLocal = outboundLocalIP(srcIP)
 		} else {
-			if n < 40 {
-				continue
-			}
-			ihl := int(buf[0]&0x0f) * 4
-			if ihl < 20 || ihl+visionTCPHeaderLen > n {
-				continue
-			}
-			totalLen := int(binary.BigEndian.Uint16(buf[2:4]))
-			if totalLen > n {
-				totalLen = n
-			}
-			srcIP = net.IPv4(buf[12], buf[13], buf[14], buf[15]).To4()
-			dstIP := net.IPv4(buf[16], buf[17], buf[18], buf[19]).To4()
-			pkt, perr = ParseTCPPacket(buf[ihl:totalLen])
-			if perr != nil || pkt.DstPort != l.localPort {
+			var dstIP net.IP
+			var ok bool
+			srcIP, dstIP, pkt, ok = parseLinuxRawIPv4TCPPacket(buf[:n])
+			if !ok || pkt.DstPort != l.localPort {
 				continue
 			}
 			if dstIP != nil && !dstIP.IsUnspecified() {
