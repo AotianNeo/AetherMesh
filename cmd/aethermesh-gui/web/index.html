@@ -293,6 +293,145 @@
   }
   .toast.show { opacity: 1; transform: translateY(0); }
 
+  /* Network Topology View */
+  .topo-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px 16px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .topo-metrics {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  }
+  .topo-metric {
+    display: flex; align-items: baseline; gap: 6px;
+    font-size: 12px; color: var(--muted);
+  }
+  .topo-metric strong {
+    font-size: 15px; font-weight: 700; color: var(--text);
+  }
+  .topo-metric code {
+    font-family: var(--mono); font-size: 12px; font-weight: 600;
+    color: var(--blue); background: var(--blue-soft);
+    padding: 2px 7px; border-radius: 6px;
+  }
+  .topo-controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  }
+  .topo-legend {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    font-size: 11.5px; color: var(--muted);
+  }
+  .topo-legend-item {
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .topo-swatch {
+    width: 16px; height: 3px; border-radius: 99px; display: inline-block;
+  }
+  .topo-swatch-dash {
+    width: 16px; height: 0; border-top: 2px dashed #64748b; display: inline-block;
+  }
+  .topo-body {
+    flex: 1; min-height: 0;
+    display: flex; gap: 14px;
+  }
+  .topo-stage {
+    flex: 1; min-width: 0; min-height: 360px;
+    position: relative;
+    background:
+      radial-gradient(circle at 50% 50%, rgba(37, 99, 235, 0.035), transparent 68%),
+      radial-gradient(#cbd5e1 1px, transparent 1px),
+      #ffffff;
+    background-size: 100% 100%, 22px 22px, 100% 100%;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  #desktopTopologyCanvas {
+    display: block; width: 100%; height: 100%;
+    user-select: none; -webkit-user-select: none;
+  }
+  .topo-stage-hint {
+    position: absolute; left: 14px; bottom: 12px;
+    background: rgba(255, 255, 255, 0.9);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 11px; color: var(--muted);
+    pointer-events: none;
+    backdrop-filter: blur(4px);
+  }
+  .topo-detail-card {
+    width: 312px; min-width: 280px; max-width: 340px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex; flex-direction: column; gap: 12px;
+    overflow-y: auto;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .topo-detail-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+    padding-bottom: 10px; border-bottom: 1px solid var(--border);
+  }
+  .topo-detail-name {
+    font-size: 15px; font-weight: 700; color: var(--text);
+    word-break: break-all; line-height: 1.3;
+  }
+  .topo-detail-sub {
+    font-size: 11.5px; color: var(--muted); margin-top: 3px;
+  }
+  .topo-detail-badges {
+    display: flex; flex-wrap: wrap; gap: 6px;
+  }
+  .topo-kv-list {
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .topo-kv {
+    display: flex; flex-direction: column; gap: 2px;
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+  }
+  .topo-kv-label {
+    font-size: 11px; color: var(--muted); font-weight: 600;
+  }
+  .topo-kv-val {
+    font-size: 12.5px; color: var(--text); word-break: break-all;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .topo-kv-mono {
+    font-family: var(--mono); font-size: 12px;
+  }
+  .topo-nbr-list {
+    display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px;
+  }
+  .topo-nbr-chip {
+    border: 1px solid var(--border); background: #ffffff; color: var(--text);
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500;
+    cursor: pointer; transition: all .15s;
+  }
+  .topo-nbr-chip:hover { border-color: var(--blue); color: var(--blue); background: var(--blue-soft); }
+  .topo-detail-actions {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .topo-detail-actions .btn {
+    justify-content: center; width: 100%;
+  }
+  @media (max-width: 960px) {
+    .topo-body { flex-direction: column; }
+    .topo-detail-card { width: 100%; max-width: none; }
+  }
+
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.2); border-radius: 99px; }
 </style>
@@ -345,6 +484,10 @@
       <button class="nav-btn active" data-tab="overview" onclick="switchTab('overview', this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
         <span>总览与智能Agent</span>
+      </button>
+      <button class="nav-btn" data-tab="topology" onclick="switchTab('topology', this)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><line x1="10.7" y1="7.2" x2="6.3" y2="15.8"/><line x1="13.3" y1="7.2" x2="17.7" y2="15.8"/><line x1="7.5" y1="18" x2="16.5" y2="18"/></svg>
+        <span>网络拓扑</span>
       </button>
       <button class="nav-btn" data-tab="desktop" onclick="switchTab('desktop', this)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
@@ -461,6 +604,34 @@
             </div>
           </div>
           <pre id="sysinfoBox" style="display:none;margin-top:12px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:12px;font-family:var(--mono);font-size:12px;color:#0f172a;overflow-x:auto;"></pre>
+        </div>
+      </section>
+
+      <!-- Network Topology -->
+      <section id="view-topology" class="view">
+        <div class="topo-toolbar">
+          <div class="topo-metrics">
+            <div class="topo-metric"><span>在线对端</span><strong id="topoTotalCount">0</strong></div>
+            <div class="topo-metric"><span>直连链路</span><strong id="topoDirectCount" style="color:#10b981;">0</strong></div>
+            <div class="topo-metric"><span>多跳链路</span><strong id="topoRelayCount" style="color:#f59e0b;">0</strong></div>
+            <div class="topo-metric"><span>本机虚拟 IP</span><code id="topoSelfVIP">未分配</code></div>
+          </div>
+          <div class="topo-controls">
+            <div class="topo-legend">
+              <span class="topo-legend-item"><span class="topo-swatch" style="background:#10b981;"></span>VisionTCP</span>
+              <span class="topo-legend-item"><span class="topo-swatch" style="background:#3b82f6;"></span>Real TCP</span>
+              <span class="topo-legend-item"><span class="topo-swatch" style="background:#f59e0b;"></span>WebRTC</span>
+              <span class="topo-legend-item"><span class="topo-swatch-dash"></span>跨设备互联</span>
+            </div>
+            <button class="btn btn-sm" onclick="resetTopologyLayout()">重置布局</button>
+          </div>
+        </div>
+        <div class="topo-body">
+          <div id="topoStage" class="topo-stage">
+            <canvas id="desktopTopologyCanvas"></canvas>
+            <div class="topo-stage-hint">拖拽任意设备圆点自定义位置 · 点击圆点查看完整链路与快捷操作</div>
+          </div>
+          <aside id="topoDetailCard" class="topo-detail-card"></aside>
         </div>
       </section>
 
@@ -669,6 +840,23 @@ function switchTab(name, btn) {
       syncRemotePTY(selectedNode);
     }, 30);
   }
+  if (name === 'topology') {
+    startTopologyLoop();
+    requestAnimationFrame(() => {
+      syncTopologyCanvasSize();
+      updateTopologyMetrics();
+      renderTopologyDetail(true);
+      renderDesktopTopology();
+    });
+    setTimeout(() => {
+      if (currentTab === 'topology') {
+        syncTopologyCanvasSize();
+        renderDesktopTopology();
+      }
+    }, 60);
+  } else {
+    stopTopologyLoop();
+  }
 }
 
 function switchTabByName(name) {
@@ -814,6 +1002,8 @@ async function api(url, body) {
 
 function selectPeer(id) {
   selectedNode = id;
+  topoSelectedId = id;
+  topoDetailLastKey = '';
   document.getElementById('sysinfoBox').style.display = 'none';
   render();
   if (state.connected) {
@@ -1661,6 +1851,12 @@ function render() {
     document.getElementById('cfgDisableLAN').checked = !!state.config.disable_lan;
     document.getElementById('cfgHideRelay').checked = !!state.config.hide_relay;
   }
+
+  updateTopologyMetrics();
+  renderTopologyDetail(false);
+  if (currentTab === 'topology') {
+    renderDesktopTopology();
+  }
 }
 
 async function refresh() {
@@ -1788,6 +1984,881 @@ function fullscreenDesktop() {
   const el = document.getElementById('desktopStage');
   if (el && el.requestFullscreen) el.requestFullscreen();
 }
+
+/* ==================== Real-Time Network Topology ==================== */
+const TOPO_SELF_KEY = '__self__';
+let topoSelectedId = '';
+let topoHoverId = '';
+let topoCustomPos = new Map();
+let topoDrawnItems = [];
+let topoDrag = null;
+let topoRaf = 0;
+let topoCanvasW = 0;
+let topoCanvasH = 0;
+let topoDetailLastKey = '';
+
+function topoProtocolStyle(transport, direct) {
+  const tr = String(transport || '').toLowerCase();
+  if (tr === 'visiontcp') {
+    return { color: '#10b981', soft: 'rgba(16, 185, 129, 0.14)', label: 'VisionTCP', short: 'VTCP' };
+  }
+  if (tr === 'tcp') {
+    return { color: '#3b82f6', soft: 'rgba(59, 130, 246, 0.14)', label: 'Real TCP', short: 'TCP' };
+  }
+  if (tr === 'webrtc') {
+    return { color: '#f59e0b', soft: 'rgba(245, 158, 11, 0.14)', label: 'WebRTC', short: 'RTC' };
+  }
+  return {
+    color: direct ? '#64748b' : '#94a3b8',
+    soft: 'rgba(100, 116, 139, 0.12)',
+    label: tr ? tr.toUpperCase() : '中继',
+    short: tr ? tr.toUpperCase() : '中继'
+  };
+}
+
+function topoRoundRect(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function topoDrawEdgeLabel(ctx, mx, my, text, fgColor, borderColor, bgColor) {
+  if (!text) return;
+  ctx.save();
+  ctx.font = '600 10px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
+  const tw = ctx.measureText(text).width;
+  const padX = 6;
+  const bw = tw + padX * 2;
+  const bh = 17;
+  topoRoundRect(ctx, mx - bw / 2, my - bh / 2, bw, bh, 8.5);
+  ctx.fillStyle = bgColor || 'rgba(255, 255, 255, 0.94)';
+  ctx.fill();
+  ctx.strokeStyle = borderColor || 'rgba(203, 213, 225, 0.9)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = fgColor || '#475569';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, mx, my + 0.5);
+  ctx.restore();
+}
+
+function updateTopologyMetrics() {
+  const peers = state.peers || [];
+  const directCnt = peers.filter(p => p.direct).length;
+  const relayCnt = peers.filter(p => !p.direct).length;
+  const totalEl = document.getElementById('topoTotalCount');
+  const directEl = document.getElementById('topoDirectCount');
+  const relayEl = document.getElementById('topoRelayCount');
+  const vipEl = document.getElementById('topoSelfVIP');
+  if (totalEl) totalEl.textContent = String(peers.length);
+  if (directEl) directEl.textContent = String(directCnt);
+  if (relayEl) relayEl.textContent = String(relayCnt);
+  if (vipEl) vipEl.textContent = state.virtual_ip || (state.connected ? '未开启虚拟网卡' : '未连接');
+}
+
+function syncTopologyCanvasSize() {
+  const stage = document.getElementById('topoStage');
+  const canvas = document.getElementById('desktopTopologyCanvas');
+  if (!stage || !canvas) return false;
+  const rect = stage.getBoundingClientRect();
+  const w = Math.floor(rect.width);
+  const h = Math.floor(rect.height);
+  if (w < 20 || h < 20) return false;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pw = Math.round(w * dpr);
+  const ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph || topoCanvasW !== w || topoCanvasH !== h) {
+    canvas.width = pw;
+    canvas.height = ph;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    topoCanvasW = w;
+    topoCanvasH = h;
+  }
+  return true;
+}
+
+function clampTopoCoord(x, y, w, h) {
+  const padX = Math.min(54, w * 0.14);
+  const padY = Math.min(48, h * 0.14);
+  return {
+    x: Math.max(padX, Math.min(w - padX, x)),
+    y: Math.max(padY, Math.min(h - padY, y))
+  };
+}
+
+function resetTopologyLayout() {
+  topoCustomPos.clear();
+  renderDesktopTopology();
+  toast('已重置网络拓扑布局');
+}
+
+function focusTopologyDevice(id) {
+  if (!id) return;
+  const selfId = state.node_id || '';
+  topoSelectedId = (id === selfId) ? TOPO_SELF_KEY : id;
+  topoDetailLastKey = '';
+  renderTopologyDetail(true);
+  renderDesktopTopology();
+}
+
+function topoSetCurrentTarget(id) {
+  if (!id) return;
+  selectPeer(id);
+  toast('已设为当前目标：' + id);
+}
+
+function topoOpenConsole(id) {
+  if (!id) return;
+  selectPeer(id);
+  switchTabByName('console');
+}
+
+function topoOpenChat(id) {
+  if (!id) return;
+  selectPeer(id);
+  switchTabByName('chat');
+}
+
+function renderTopologyDetail(force) {
+  const card = document.getElementById('topoDetailCard');
+  if (!card) return;
+  const peers = state.peers || [];
+  const selfId = state.node_id || '本机';
+
+  if (topoSelectedId && topoSelectedId !== TOPO_SELF_KEY && !peers.some(p => p.node_id === topoSelectedId)) {
+    topoSelectedId = '';
+  }
+  if (!topoSelectedId) {
+    if (selectedNode && peers.some(p => p.node_id === selectedNode)) {
+      topoSelectedId = selectedNode;
+    } else if (peers.length > 0) {
+      topoSelectedId = peers[0].node_id;
+    } else {
+      topoSelectedId = TOPO_SELF_KEY;
+    }
+  }
+
+  const peer = topoSelectedId === TOPO_SELF_KEY ? null : peers.find(p => p.node_id === topoSelectedId);
+  const snapshotKey = peer
+    ? JSON.stringify([
+        peer.node_id, peer.direct, peer.transport, peer.hops, peer.route,
+        peer.display_neighbors, peer.virtual_ip, peer.remote_addr,
+        peer.os, peer.arch, peer.lan, peer.friend, peer.scope, selectedNode
+      ])
+    : JSON.stringify([
+        TOPO_SELF_KEY, state.connected, selfId, state.virtual_ip,
+        state.visiontcp_supported, state.tun_active, state.tun_iface,
+        state.session_id, peers.length, peers.filter(p => p.direct).length
+      ]);
+
+  if (!force && snapshotKey === topoDetailLastKey) return;
+  topoDetailLastKey = snapshotKey;
+
+  if (!peer) {
+    const directCnt = peers.filter(p => p.direct).length;
+    const relayCnt = peers.filter(p => !p.direct).length;
+    const shortSid = state.session_id ? (state.session_id.slice(0, 14) + '…' + state.session_id.slice(-8)) : '—';
+    card.innerHTML = `
+      <div class="topo-detail-head">
+        <div>
+          <div class="topo-detail-name">${escHTML(selfId)}</div>
+          <div class="topo-detail-sub">中心本机端点</div>
+        </div>
+        <span class="pill ${state.connected ? 'pill-green' : 'pill-muted'}">${state.connected ? '在线' : '离线'}</span>
+      </div>
+      <div class="topo-detail-badges">
+        <span class="pill ${state.visiontcp_supported ? 'pill-green' : 'pill-blue'}">${state.visiontcp_supported ? 'VisionTCP 就绪' : 'Real TCP'}</span>
+        <span class="pill ${state.tun_active ? 'pill-green' : 'pill-muted'}">${state.tun_active ? escHTML((state.tun_iface || 'TUN') + ' 运行中') : '虚拟网卡未开'}</span>
+      </div>
+      <div class="topo-kv-list">
+        <div class="topo-kv">
+          <div class="topo-kv-label">本机虚拟 IP</div>
+          <div class="topo-kv-val">
+            <span class="topo-kv-mono" style="color:var(--blue);">${escHTML(state.virtual_ip || '未分配')}</span>
+            ${state.virtual_ip ? '<button class="btn btn-sm" data-action="copy-self-vip" style="padding:2px 7px;">复制</button>' : ''}
+          </div>
+        </div>
+        <div class="topo-kv">
+          <div class="topo-kv-label">链路统计</div>
+          <div class="topo-kv-val">共 ${peers.length} 台对端 · ${directCnt} 直连 / ${relayCnt} 多跳</div>
+        </div>
+        <div class="topo-kv">
+          <div class="topo-kv-label">公开账号 ID</div>
+          <div class="topo-kv-val">
+            <span class="topo-kv-mono">${escHTML(shortSid)}</span>
+            ${state.session_id ? '<button class="btn btn-sm" data-action="copy-sid" style="padding:2px 7px;">复制</button>' : ''}
+          </div>
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--muted);line-height:1.5;">
+        点击画布中的任意对端设备圆点，可查看完整传输链路、互联邻居与一键操作。
+      </div>
+    `;
+    const copyVipBtn = card.querySelector('[data-action="copy-self-vip"]');
+    if (copyVipBtn) copyVipBtn.onclick = () => copyText(state.virtual_ip);
+    const copySidBtn = card.querySelector('[data-action="copy-sid"]');
+    if (copySidBtn) copySidBtn.onclick = () => copySessionID();
+    return;
+  }
+
+  const proto = formatPeerTransport(peer);
+  const hopBadge = peer.direct
+    ? (peer.lan ? '<span class="pill pill-green">局域网直连</span>' : '<span class="pill pill-green">直连 1 跳</span>')
+    : (peer.hops > 0 ? '<span class="pill pill-amber">多跳中继 ' + Number(peer.hops) + ' 跳</span>' : '<span class="pill pill-muted">等待打洞</span>');
+  let roleBadge = '<span class="pill pill-blue">自有设备</span>';
+  if (peer.friend) {
+    roleBadge = peer.scope === 'control'
+      ? '<span class="pill pill-amber">单向受控</span>'
+      : '<span class="pill pill-muted">好友:' + escHTML(peer.scope || 'chat') + '</span>';
+  }
+  const isCurrentTarget = selectedNode === peer.node_id;
+  const routeText = peer.direct
+    ? (selfId + ' → ' + peer.node_id)
+    : (Array.isArray(peer.route) && peer.route.length ? peer.route.join(' → ') : (peer.next_hop ? (selfId + ' → ' + peer.next_hop + ' → ' + peer.node_id) : '多跳加密隧道'));
+  const nbrs = Array.isArray(peer.display_neighbors) ? peer.display_neighbors : [];
+
+  card.innerHTML = `
+    <div class="topo-detail-head">
+      <div>
+        <div class="topo-detail-name">${escHTML(peer.node_id)}</div>
+        <div class="topo-detail-sub">${escHTML(peer.os || '?')} / ${escHTML(peer.arch || '?')}${isCurrentTarget ? ' · 当前目标' : ''}</div>
+      </div>
+      ${hopBadge}
+    </div>
+    <div class="topo-detail-badges">
+      ${proto.label ? '<span class="pill ' + proto.cls + '">' + escHTML(proto.label) + '</span>' : ''}
+      ${roleBadge}
+      ${peer.lan ? '<span class="pill pill-green">LAN</span>' : ''}
+    </div>
+    <div class="topo-kv-list">
+      <div class="topo-kv">
+        <div class="topo-kv-label">虚拟 IP</div>
+        <div class="topo-kv-val">
+          <span class="topo-kv-mono" style="color:var(--blue);">${escHTML(peer.virtual_ip || '未分配')}</span>
+          ${peer.virtual_ip ? '<button class="btn btn-sm" data-action="copy-vip" style="padding:2px 7px;">复制</button>' : ''}
+        </div>
+      </div>
+      <div class="topo-kv">
+        <div class="topo-kv-label">魔法域名</div>
+        <div class="topo-kv-val">
+          <span class="topo-kv-mono">${escHTML(peer.node_id + '.mesh')}</span>
+          <button class="btn btn-sm" data-action="copy-mesh" style="padding:2px 7px;">复制</button>
+        </div>
+      </div>
+      <div class="topo-kv">
+        <div class="topo-kv-label">远端地址</div>
+        <div class="topo-kv-val"><span class="topo-kv-mono">${escHTML(peer.remote_addr || '中继/隐身隧道')}</span></div>
+      </div>
+      <div class="topo-kv">
+        <div class="topo-kv-label">路由路径${peer.hops > 0 ? ' (' + Number(peer.hops) + ' 跳)' : ''}</div>
+        <div class="topo-kv-val"><span class="topo-kv-mono">${escHTML(routeText)}</span></div>
+      </div>
+      <div class="topo-kv">
+        <div class="topo-kv-label">互联邻居 (${nbrs.length})</div>
+        <div class="topo-nbr-list" id="topoNbrList"></div>
+      </div>
+    </div>
+    <div class="topo-detail-actions">
+      <button class="btn ${isCurrentTarget ? '' : 'btn-primary'}" data-action="set-target">${isCurrentTarget ? '已是当前目标' : '设为当前目标'}</button>
+      <button class="btn" data-action="open-console">打开远程终端</button>
+      <button class="btn" data-action="open-chat">发送加密消息</button>
+    </div>
+  `;
+
+  const nbrContainer = card.querySelector('#topoNbrList');
+  if (nbrContainer) {
+    if (nbrs.length === 0) {
+      nbrContainer.innerHTML = '<span style="font-size:11.5px;color:var(--muted);">暂无上报互联邻居</span>';
+    } else {
+      nbrs.forEach(nb => {
+        const chip = document.createElement('button');
+        chip.className = 'topo-nbr-chip';
+        chip.textContent = nb;
+        chip.title = '查看 ' + nb;
+        chip.onclick = () => focusTopologyDevice(nb);
+        nbrContainer.appendChild(chip);
+      });
+    }
+  }
+
+  const copyVip = card.querySelector('[data-action="copy-vip"]');
+  if (copyVip) copyVip.onclick = () => copyText(peer.virtual_ip);
+  const copyMesh = card.querySelector('[data-action="copy-mesh"]');
+  if (copyMesh) copyMesh.onclick = () => copyText(peer.node_id + '.mesh');
+  const btnTarget = card.querySelector('[data-action="set-target"]');
+  if (btnTarget) btnTarget.onclick = () => topoSetCurrentTarget(peer.node_id);
+  const btnConsole = card.querySelector('[data-action="open-console"]');
+  if (btnConsole) btnConsole.onclick = () => topoOpenConsole(peer.node_id);
+  const btnChat = card.querySelector('[data-action="open-chat"]');
+  if (btnChat) btnChat.onclick = () => topoOpenChat(peer.node_id);
+}
+
+function renderDesktopTopology(nowTs) {
+  const canvas = document.getElementById('desktopTopologyCanvas');
+  if (!canvas) return;
+  if (!syncTopologyCanvasSize()) return;
+
+  const w = topoCanvasW;
+  const h = topoCanvasH;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const now = typeof nowTs === 'number' ? nowTs : performance.now();
+  const peers = state.peers || [];
+  const selfId = state.node_id || '本机';
+  const selfVIP = state.virtual_ip || (state.connected ? '未开虚拟网卡' : '离线');
+  const directPeers = peers.filter(p => p.direct);
+  const relayPeers = peers.filter(p => !p.direct);
+
+  const cx = w / 2;
+  const cy = h / 2;
+  const minDim = Math.min(w, h);
+  const innerR = Math.max(78, Math.min(minDim * (relayPeers.length > 0 ? 0.27 : 0.34), Math.min(w, h) * 0.36));
+  const outerR = Math.max(innerR + 54, Math.min(minDim * 0.42, Math.min(w, h) * 0.44));
+
+  // Subtle concentric orbit guides around center
+  ctx.save();
+  ctx.setLineDash([4, 6]);
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.26)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+  ctx.stroke();
+  if (relayPeers.length > 0) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Compute coordinates (custom dragged positions take precedence)
+  const posByKey = new Map();
+  const drawnItems = [];
+
+  let selfPos = { x: cx, y: cy };
+  if (topoCustomPos.has(TOPO_SELF_KEY)) {
+    const cp = topoCustomPos.get(TOPO_SELF_KEY);
+    selfPos = clampTopoCoord(cp.nx * w, cp.ny * h, w, h);
+  }
+  posByKey.set(TOPO_SELF_KEY, selfPos);
+  if (state.node_id) posByKey.set(state.node_id, selfPos);
+  drawnItems.push({
+    id: TOPO_SELF_KEY,
+    self: true,
+    x: selfPos.x,
+    y: selfPos.y,
+    r: 26,
+    label: selfId,
+    vip: selfVIP
+  });
+
+  directPeers.forEach((p, idx) => {
+    const ang = -Math.PI / 2 + (idx * 2 * Math.PI) / Math.max(1, directPeers.length);
+    let pt = clampTopoCoord(cx + Math.cos(ang) * innerR, cy + Math.sin(ang) * innerR, w, h);
+    if (topoCustomPos.has(p.node_id)) {
+      const cp = topoCustomPos.get(p.node_id);
+      pt = clampTopoCoord(cp.nx * w, cp.ny * h, w, h);
+    }
+    posByKey.set(p.node_id, pt);
+    drawnItems.push({
+      id: p.node_id,
+      self: false,
+      x: pt.x,
+      y: pt.y,
+      r: 21,
+      label: p.node_id,
+      vip: p.virtual_ip || '',
+      peer: p
+    });
+  });
+
+  const relayOffset = directPeers.length > 0 ? Math.PI / Math.max(2, directPeers.length) : Math.PI / 4;
+  relayPeers.forEach((p, idx) => {
+    const ang = -Math.PI / 2 + relayOffset + (idx * 2 * Math.PI) / Math.max(1, relayPeers.length);
+    let pt = clampTopoCoord(cx + Math.cos(ang) * outerR, cy + Math.sin(ang) * outerR, w, h);
+    if (topoCustomPos.has(p.node_id)) {
+      const cp = topoCustomPos.get(p.node_id);
+      pt = clampTopoCoord(cp.nx * w, cp.ny * h, w, h);
+    }
+    posByKey.set(p.node_id, pt);
+    drawnItems.push({
+      id: p.node_id,
+      self: false,
+      x: pt.x,
+      y: pt.y,
+      r: 19,
+      label: p.node_id,
+      vip: p.virtual_ip || '',
+      peer: p
+    });
+  });
+
+  topoDrawnItems = drawnItems;
+
+  const canonicalKey = (a, b) => [a, b].sort().join('\0');
+  const normId = id => (id === state.node_id ? TOPO_SELF_KEY : id);
+  const edgeSeen = new Set();
+  const connectedPeerSet = new Set();
+
+  // Reserve local direct edges so dashed edges do not draw underneath them
+  directPeers.forEach(p => {
+    edgeSeen.add(canonicalKey(TOPO_SELF_KEY, p.node_id));
+    connectedPeerSet.add(p.node_id);
+  });
+
+  // 1. Cross-device interconnect dashed edges (display_neighbors)
+  peers.forEach(p => {
+    const fromPos = posByKey.get(p.node_id);
+    if (!fromPos) return;
+    const nbrs = Array.isArray(p.display_neighbors) ? p.display_neighbors : [];
+    nbrs.forEach(nb => {
+      const nbId = normId(nb);
+      if (!nbId || nbId === TOPO_SELF_KEY || nbId === p.node_id) return;
+      const toPos = posByKey.get(nbId);
+      if (!toPos) return;
+      const key = canonicalKey(p.node_id, nbId);
+      if (edgeSeen.has(key)) return;
+      edgeSeen.add(key);
+      connectedPeerSet.add(p.node_id);
+      connectedPeerSet.add(nbId);
+
+      const isHi = topoSelectedId === p.node_id || topoSelectedId === nbId;
+      ctx.save();
+      ctx.beginPath();
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = isHi ? 'rgba(71, 85, 105, 0.85)' : 'rgba(100, 116, 139, 0.45)';
+      ctx.lineWidth = isHi ? 2.1 : 1.5;
+      ctx.moveTo(fromPos.x, fromPos.y);
+      ctx.lineTo(toPos.x, toPos.y);
+      ctx.stroke();
+      ctx.restore();
+
+      const dist = Math.hypot(toPos.x - fromPos.x, toPos.y - fromPos.y);
+      if (dist >= 92) {
+        topoDrawEdgeLabel(
+          ctx,
+          (fromPos.x + toPos.x) / 2,
+          (fromPos.y + toPos.y) / 2,
+          '互联',
+          isHi ? '#334155' : '#64748b',
+          isHi ? 'rgba(100, 116, 139, 0.55)' : 'rgba(203, 213, 225, 0.8)',
+          'rgba(248, 250, 252, 0.94)'
+        );
+      }
+    });
+  });
+
+  // 2. Multi-hop route dashed edges (route / next_hop fallback)
+  relayPeers.forEach(p => {
+    const isSel = topoSelectedId === p.node_id;
+    const chain = Array.isArray(p.route) && p.route.length >= 2 ? p.route : [];
+    let drewForPeer = false;
+
+    for (let i = 0; i < chain.length - 1; i++) {
+      const aId = normId(chain[i]);
+      const bId = normId(chain[i + 1]);
+      if (!aId || !bId || aId === bId) continue;
+      const aPos = posByKey.get(aId);
+      const bPos = posByKey.get(bId);
+      if (!aPos || !bPos) continue;
+      const key = canonicalKey(aId, bId);
+      if (aId === TOPO_SELF_KEY || bId === TOPO_SELF_KEY) {
+        if (edgeSeen.has(key)) continue;
+      }
+      if (!edgeSeen.has(key) || isSel) {
+        edgeSeen.add(key);
+        drewForPeer = true;
+        connectedPeerSet.add(p.node_id);
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = isSel ? '#d97706' : 'rgba(245, 158, 11, 0.68)';
+        ctx.lineWidth = isSel ? 2.3 : 1.7;
+        ctx.moveTo(aPos.x, aPos.y);
+        ctx.lineTo(bPos.x, bPos.y);
+        ctx.stroke();
+        ctx.restore();
+
+        const dist = Math.hypot(bPos.x - aPos.x, bPos.y - aPos.y);
+        if (dist >= 78) {
+          const hopLbl = (bId === p.node_id && p.hops > 0) ? (p.hops + '跳中继') : '中继';
+          topoDrawEdgeLabel(
+            ctx,
+            (aPos.x + bPos.x) / 2,
+            (aPos.y + bPos.y) / 2,
+            hopLbl,
+            '#b45309',
+            'rgba(245, 158, 11, 0.5)',
+            'rgba(255, 251, 235, 0.96)'
+          );
+        }
+      }
+    }
+
+    if (!drewForPeer && !connectedPeerSet.has(p.node_id)) {
+      const viaId = p.next_hop && posByKey.has(normId(p.next_hop)) ? normId(p.next_hop) : TOPO_SELF_KEY;
+      const fromPos = posByKey.get(viaId);
+      const toPos = posByKey.get(p.node_id);
+      if (fromPos && toPos) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = isSel ? '#d97706' : 'rgba(148, 163, 184, 0.58)';
+        ctx.lineWidth = isSel ? 2.1 : 1.5;
+        ctx.moveTo(fromPos.x, fromPos.y);
+        ctx.lineTo(toPos.x, toPos.y);
+        ctx.stroke();
+        ctx.restore();
+
+        const lbl = p.hops > 0 ? (p.hops + '跳中继') : '等待打洞';
+        topoDrawEdgeLabel(
+          ctx,
+          (fromPos.x + toPos.x) / 2,
+          (fromPos.y + toPos.y) / 2,
+          lbl,
+          p.hops > 0 ? '#b45309' : '#64748b',
+          p.hops > 0 ? 'rgba(245, 158, 11, 0.45)' : 'rgba(203, 213, 225, 0.85)',
+          'rgba(255, 255, 255, 0.94)'
+        );
+      }
+    }
+  });
+
+  // 3. Direct solid lines from center local endpoint
+  directPeers.forEach((p, idx) => {
+    const pt = posByKey.get(p.node_id);
+    if (!pt) return;
+    const tr = String(p.transport || '').toLowerCase();
+    const st = topoProtocolStyle(p.transport, true);
+    const isSel = topoSelectedId === p.node_id || topoHoverId === p.node_id;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.strokeStyle = st.color;
+    ctx.lineWidth = (tr === 'visiontcp' ? 2.6 : 2.1) + (isSel ? 0.9 : 0);
+    ctx.lineCap = 'round';
+    ctx.moveTo(selfPos.x, selfPos.y);
+    ctx.lineTo(pt.x, pt.y);
+    ctx.stroke();
+    ctx.restore();
+
+    // Flowing light-dot animation for VisionTCP links
+    if (tr === 'visiontcp') {
+      const dx = pt.x - selfPos.x;
+      const dy = pt.y - selfPos.y;
+      for (let k = 0; k < 2; k++) {
+        const phase = ((now / 1850) + idx * 0.23 + k * 0.5) % 1;
+        const fx = selfPos.x + dx * phase;
+        const fy = selfPos.y + dy * phase;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(fx, fy, 6.8, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.28)';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(fx, fy, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#10b981';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(fx, fy, 1.3, 0, Math.PI * 2);
+        ctx.fillStyle = '#ecfdf5';
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Midpoint protocol badge
+    const dist = Math.hypot(pt.x - selfPos.x, pt.y - selfPos.y);
+    const lbl = dist >= 122 ? st.label : st.short;
+    topoDrawEdgeLabel(
+      ctx,
+      (selfPos.x + pt.x) / 2,
+      (selfPos.y + pt.y) / 2,
+      lbl,
+      st.color,
+      st.color,
+      'rgba(255, 255, 255, 0.96)'
+    );
+  });
+
+  // 4. Draw device circles & labels
+  drawnItems.forEach(item => {
+    const isSel = topoSelectedId === item.id;
+    const isHover = topoHoverId === item.id;
+    const isGlobalTarget = !item.self && selectedNode === item.id;
+
+    ctx.save();
+    if (item.self) {
+      const pulse = 0.5 + 0.5 * Math.sin(now / 700);
+      const glowColor = state.connected
+        ? (state.visiontcp_supported ? '16, 185, 129' : '37, 99, 235')
+        : '148, 163, 184';
+      const strokeCol = state.connected
+        ? (state.visiontcp_supported ? '#10b981' : '#2563eb')
+        : '#94a3b8';
+
+      // Soft pulsing glow ring
+      const glowR = item.r + 9 + pulse * 6;
+      const grad = ctx.createRadialGradient(item.x, item.y, item.r * 0.6, item.x, item.y, glowR);
+      grad.addColorStop(0, `rgba(${glowColor}, ${(0.24 + 0.08 * pulse).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${glowColor}, 0)`);
+      ctx.beginPath();
+      ctx.arc(item.x, item.y, glowR, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      if (isSel || isHover) {
+        ctx.beginPath();
+        ctx.arc(item.x, item.y, item.r + 5, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(${glowColor}, 0.55)`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      const bgGrad = ctx.createLinearGradient(item.x - item.r, item.y - item.r, item.x + item.r, item.y + item.r);
+      if (state.connected && state.visiontcp_supported) {
+        bgGrad.addColorStop(0, '#ecfdf5');
+        bgGrad.addColorStop(1, '#d1fae5');
+      } else if (state.connected) {
+        bgGrad.addColorStop(0, '#eff6ff');
+        bgGrad.addColorStop(1, '#dbeafe');
+      } else {
+        bgGrad.addColorStop(0, '#f8fafc');
+        bgGrad.addColorStop(1, '#e2e8f0');
+      }
+      ctx.beginPath();
+      ctx.arc(item.x, item.y, item.r, 0, Math.PI * 2);
+      ctx.fillStyle = bgGrad;
+      ctx.fill();
+      ctx.strokeStyle = strokeCol;
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+
+      ctx.fillStyle = strokeCol;
+      ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('本机', item.x, item.y + 0.5);
+    } else {
+      const p = item.peer;
+      const st = topoProtocolStyle(p.transport, p.direct);
+      const borderCol = p.direct ? st.color : (p.hops > 0 ? '#f59e0b' : '#94a3b8');
+
+      if (isSel || isGlobalTarget) {
+        ctx.beginPath();
+        ctx.arc(item.x, item.y, item.r + 5.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isSel ? '#2563eb' : 'rgba(37, 99, 235, 0.35)';
+        ctx.lineWidth = isSel ? 2.4 : 1.6;
+        ctx.stroke();
+      }
+
+      ctx.shadowColor = isHover || isSel ? 'rgba(15, 23, 42, 0.14)' : 'rgba(15, 23, 42, 0.08)';
+      ctx.shadowBlur = isHover || isSel ? 12 : 6;
+      ctx.shadowOffsetY = 2;
+
+      ctx.beginPath();
+      ctx.arc(item.x, item.y, item.r, 0, Math.PI * 2);
+      ctx.fillStyle = isSel ? '#f8fbff' : '#ffffff';
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = borderCol;
+      ctx.lineWidth = isSel ? 2.6 : 2.1;
+      ctx.stroke();
+
+      // Status dot at top-right of circle
+      const dotX = item.x + item.r * 0.72;
+      const dotY = item.y - item.r * 0.72;
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = p.direct ? '#10b981' : (p.hops > 0 ? '#f59e0b' : '#94a3b8');
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      const monogram = (item.label || '?').slice(0, 2).toUpperCase();
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '700 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(monogram, item.x, item.y + 0.5);
+    }
+
+    // Label & sub-label beneath circle with clean white backdrop
+    const nameStr = item.label.length > 16 ? item.label.slice(0, 15) + '…' : item.label;
+    const subStr = item.self
+      ? item.vip
+      : (item.vip || ((item.peer.os || '') + (item.peer.arch ? '/' + item.peer.arch : '')));
+
+    ctx.font = item.self
+      ? '700 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif'
+      : '600 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
+    const nameW = ctx.measureText(nameStr).width;
+    const ly = item.y + item.r + 14;
+    topoRoundRect(ctx, item.x - nameW / 2 - 5, ly - 8, nameW + 10, 16, 6);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(nameStr, item.x, ly);
+
+    if (subStr) {
+      ctx.font = '500 10.5px "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace';
+      const subW = ctx.measureText(subStr).width;
+      const sy = ly + 14;
+      topoRoundRect(ctx, item.x - subW / 2 - 4, sy - 7, subW + 8, 14, 5);
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.88)';
+      ctx.fill();
+      ctx.fillStyle = item.vip ? '#2563eb' : '#64748b';
+      ctx.fillText(subStr, item.x, sy);
+    }
+    ctx.restore();
+  });
+
+  if (peers.length === 0) {
+    ctx.save();
+    ctx.font = '500 12.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
+    ctx.fillStyle = '#64748b';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(
+      state.connected ? '当前暂无其他在线对端设备，等待同密钥设备上线...' : '尚未连接去中心化 Mesh，点击左上角「连接」上线',
+      w / 2,
+      Math.min(h - 46, cy + 78)
+    );
+    ctx.restore();
+  }
+}
+
+function startTopologyLoop() {
+  if (topoRaf) return;
+  const tick = ts => {
+    if (currentTab !== 'topology') {
+      topoRaf = 0;
+      return;
+    }
+    renderDesktopTopology(ts);
+    topoRaf = requestAnimationFrame(tick);
+  };
+  topoRaf = requestAnimationFrame(tick);
+}
+
+function stopTopologyLoop() {
+  if (topoRaf) {
+    cancelAnimationFrame(topoRaf);
+    topoRaf = 0;
+  }
+}
+
+function hitTestTopology(x, y) {
+  for (let i = topoDrawnItems.length - 1; i >= 0; i--) {
+    const item = topoDrawnItems[i];
+    if (Math.hypot(x - item.x, y - item.y) <= item.r + 6) {
+      return item;
+    }
+  }
+  return null;
+}
+
+(function bindDesktopTopologyCanvas() {
+  const canvas = document.getElementById('desktopTopologyCanvas');
+  const stage = document.getElementById('topoStage');
+  if (!canvas || !stage) return;
+
+  const getLocalPt = ev => {
+    const r = canvas.getBoundingClientRect();
+    return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+  };
+
+  canvas.addEventListener('mousedown', ev => {
+    if (ev.button !== 0) return;
+    const pt = getLocalPt(ev);
+    const hit = hitTestTopology(pt.x, pt.y);
+    if (!hit) return;
+    topoDrag = {
+      id: hit.id,
+      startX: pt.x,
+      startY: pt.y,
+      offX: hit.x - pt.x,
+      offY: hit.y - pt.y,
+      moved: false
+    };
+    canvas.style.cursor = 'grabbing';
+  });
+
+  canvas.addEventListener('mousemove', ev => {
+    const pt = getLocalPt(ev);
+    if (topoDrag) {
+      if (Math.hypot(pt.x - topoDrag.startX, pt.y - topoDrag.startY) > 4) {
+        topoDrag.moved = true;
+      }
+      if (topoDrag.moved && topoCanvasW > 0 && topoCanvasH > 0) {
+        const clamped = clampTopoCoord(pt.x + topoDrag.offX, pt.y + topoDrag.offY, topoCanvasW, topoCanvasH);
+        topoCustomPos.set(topoDrag.id, { nx: clamped.x / topoCanvasW, ny: clamped.y / topoCanvasH });
+        renderDesktopTopology();
+      }
+      canvas.style.cursor = 'grabbing';
+      return;
+    }
+    const hit = hitTestTopology(pt.x, pt.y);
+    const nextHover = hit ? hit.id : '';
+    if (nextHover !== topoHoverId) {
+      topoHoverId = nextHover;
+    }
+    canvas.style.cursor = hit ? 'grab' : 'default';
+  });
+
+  const finishDrag = ev => {
+    if (!topoDrag) return;
+    const drag = topoDrag;
+    topoDrag = null;
+    if (!drag.moved) {
+      topoSelectedId = drag.id;
+      topoDetailLastKey = '';
+      renderTopologyDetail(true);
+      renderDesktopTopology();
+    }
+    if (ev) {
+      const pt = getLocalPt(ev);
+      const hit = hitTestTopology(pt.x, pt.y);
+      canvas.style.cursor = hit ? 'grab' : 'default';
+    } else {
+      canvas.style.cursor = 'default';
+    }
+  };
+
+  canvas.addEventListener('mouseup', finishDrag);
+  canvas.addEventListener('mouseleave', () => {
+    topoHoverId = '';
+    finishDrag(null);
+  });
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      if (currentTab === 'topology') {
+        syncTopologyCanvasSize();
+        renderDesktopTopology();
+      }
+    });
+    ro.observe(stage);
+  }
+  window.addEventListener('resize', () => {
+    if (currentTab === 'topology') {
+      syncTopologyCanvasSize();
+      renderDesktopTopology();
+    }
+  });
+})();
 
 refresh();
 loadPTYTabs();

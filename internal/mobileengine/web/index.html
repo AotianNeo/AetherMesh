@@ -358,6 +358,18 @@
     padding: 10px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
     color: #b7f7d8; word-break: break-all; max-height: 120px; overflow-y: auto;
   }
+  .topo-canvas-wrap {
+    position: relative; width: 100%; height: 228px;
+    background: radial-gradient(circle at 50% 48%, #161b26 0%, #0b0d13 100%);
+    border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+  }
+  .topo-canvas-wrap canvas { width: 100%; height: 100%; display: block; }
+  .topo-legend {
+    display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px;
+    font-size: 11px; color: var(--muted);
+  }
+  .topo-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .topo-swatch { width: 12px; height: 2.5px; border-radius: 2px; display: inline-block; }
 </style>
 </head>
 <body>
@@ -538,12 +550,58 @@
         <div class="card-label">选择 Mesh 出口设备</div>
         <div id="vpnExitList"></div>
       </div>
+
+      <div id="vpnRootCard" class="card" style="display:none;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+          <div class="card-label" style="margin:0;">原生 VisionTCP 传输（Root 权限）</div>
+          <span id="vpnRootBadge" class="pill pill-amber">普通权限</span>
+        </div>
+        <div id="vpnRootDesc" style="font-size:12px;color:var(--muted);line-height:1.5;margin-bottom:10px;">
+          原生 VisionTCP 需原始套接字与内核防火墙抑制 RST。已 Root 设备授权后即可直连公网对端启用 VisionTCP。
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="vpnRootActionBtn" class="btn btn-primary btn-sm" style="flex:1;" onclick="requestAndroidRootVisionTCP()">授予 Root 并开启 VisionTCP</button>
+          <button id="vpnRootDisableBtn" class="btn btn-ghost btn-sm" style="display:none;" onclick="disableAndroidRootVisionTCP()">切回普通模式</button>
+        </div>
+      </div>
     </div>
   </div>
 
   <!-- Tab 3: Devices / Mesh -->
   <div id="tab-devices" class="tab-pane">
-    <div id="deviceListBody" class="scroll-body"></div>
+    <div class="scroll-body">
+      <div class="card" style="padding:14px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+          <div style="font-weight:800;font-size:14.5px;">实时网络拓扑</div>
+          <span id="mobileTopoMeta" class="pill pill-green">0 台对端</span>
+        </div>
+        <div class="topo-canvas-wrap">
+          <canvas id="mobileTopoCanvas"></canvas>
+        </div>
+        <div class="topo-legend">
+          <span class="topo-legend-item"><span class="topo-swatch" style="background:#00f782;"></span>VisionTCP</span>
+          <span class="topo-legend-item"><span class="topo-swatch" style="background:#4da3ff;"></span>Real TCP</span>
+          <span class="topo-legend-item"><span class="topo-swatch" style="background:#ffb020;"></span>WebRTC</span>
+          <span class="topo-legend-item"><span class="topo-swatch" style="background:#8b93a7;border-top:1px dashed #8b93a7;height:0;"></span>跨设备互联</span>
+        </div>
+      </div>
+
+      <div class="card" style="padding:14px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <div style="font-weight:800;font-size:14px;">5G / 公网直连引导地址</div>
+          <span class="pill pill-blue">免 UDP DHT</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);line-height:1.45;margin-bottom:9px;">
+          5G 运营商常屏蔽 UDP 6881 DHT。填写任意公网 VPS 地址（如 203.0.113.10:9528），连上一次后即自动缓存全网公网端点。
+        </div>
+        <div style="display:flex;gap:8px;">
+          <input id="bootstrapAddrInput" class="input" style="padding:9px 12px;font-family:var(--mono);font-size:12.5px;" placeholder="例如 203.0.113.10:9528" />
+          <button class="btn btn-primary btn-sm" style="white-space:nowrap;" onclick="saveAndDialBootstrap()">保存并直连</button>
+        </div>
+      </div>
+
+      <div id="deviceListBody" style="display:flex;flex-direction:column;gap:12px;"></div>
+    </div>
   </div>
 
   <!-- Tab 4: Account ID -->
@@ -644,6 +702,25 @@
   </div>
 </section>
 
+<!-- Sheet: Android Root Permission Prompt for VisionTCP -->
+<div id="rootPromptSheet" class="modal-backdrop" onclick="if(event.target===this)dismissRootPrompt(false)">
+  <div class="sheet">
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">授予 Root 权限以启用原生 VisionTCP</div>
+    <div style="font-size:12.5px;color:var(--muted);line-height:1.6;">
+      原生 VisionTCP 需要在内核层创建原始 TCP 套接字并通过防火墙拦截系统 RST 包，因此需要 Root（UID 0）权限：
+      <br/>• <strong>Magisk / Alpha</strong>：点击下方按钮后在弹出的超级用户窗口点「允许」；
+      <br/>• <strong>KernelSU / APatch</strong>：先在管理器中为 <strong>AetherMesh</strong> 开启超级用户权限，再点击下方按钮；
+      <br/>• <strong>未 Root 手机</strong>：直接点击「暂不开启」，将自动使用 Real TCP 与 WebRTC 加密互联。
+    </div>
+    <div id="rootPromptError" style="display:none;font-size:12px;color:var(--danger);background:var(--danger-dim);border-radius:10px;padding:9px 11px;line-height:1.5;"></div>
+    <div style="display:flex;flex-direction:column;gap:9px;margin-top:4px;">
+      <button id="btnGrantRootNow" class="btn btn-primary" onclick="requestAndroidRootVisionTCP()">立即授予 Root 权限并启用 VisionTCP</button>
+      <button class="btn btn-ghost" onclick="dismissRootPrompt(true)">暂不开启（使用 Real TCP）</button>
+    </div>
+  </div>
+</div>
+
 <!-- Sheet: Termux Direct Shell Setup -->
 <div id="termuxSetupSheet" class="modal-backdrop" onclick="if(event.target===this)closeModal('termuxSetupSheet')">
   <div class="sheet" style="max-height:86vh;overflow-y:auto;">
@@ -726,6 +803,9 @@ let termOffset = 0;
 let termPollTimer = null;
 let termLines = [''];
 let termCachedStatus = null;
+let rootPromptAutoChecked = false;
+let mobileTopoNodes = [];
+let bootstrapInputSynced = false;
 
 function escHTML(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
@@ -944,6 +1024,9 @@ function switchMainTab(name, btn) {
   if (btn) btn.classList.add('active');
   const titles = { chats: '会话', vpn: '系统 VPN 隧道', devices: 'Mesh 设备', account: '我的账号 ID' };
   document.getElementById('appBarTitle').textContent = titles[name] || 'AetherMesh';
+  if (name === 'devices') {
+    setTimeout(renderMobileTopology, 30);
+  }
 }
 
 async function toggleSystemVpn() {
@@ -1140,6 +1223,22 @@ function renderAll() {
   document.getElementById('peerCountPill').textContent = peers.length + ' 台在线';
 
   renderVpnTab(peers);
+  renderRootVisionCard();
+
+  if (!bootstrapInputSynced && Array.isArray(appState.bootstrap_addrs) && appState.bootstrap_addrs.length > 0) {
+    const binp = document.getElementById('bootstrapAddrInput');
+    if (binp && !binp.value) {
+      binp.value = appState.bootstrap_addrs.join(', ');
+    }
+    bootstrapInputSynced = true;
+  }
+
+  if (!rootPromptAutoChecked && hasAcc && window.AndroidBridge && typeof window.AndroidBridge.requestRootAndEnableVisionTcp === 'function') {
+    rootPromptAutoChecked = true;
+    if (!appState.visiontcp_supported && localStorage.getItem('aether_hide_root_prompt') !== '1') {
+      setTimeout(() => openModal('rootPromptSheet'), 450);
+    }
+  }
 
   // Account Tab
   document.getElementById('accountNameLabel').textContent = name;
@@ -1260,6 +1359,295 @@ function renderAll() {
 
   if (activeChatTarget && document.getElementById('screen-chat').classList.contains('active')) {
     renderChatMessages(peerById.get(activeChatTarget));
+  }
+  renderMobileTopology();
+}
+
+function renderRootVisionCard() {
+  const card = document.getElementById('vpnRootCard');
+  if (!card) return;
+  const isAndroid = !!(window.AndroidBridge && typeof window.AndroidBridge.requestRootAndEnableVisionTcp === 'function');
+  if (!isAndroid) {
+    card.style.display = 'none';
+    return;
+  }
+  card.style.display = 'block';
+  const badge = document.getElementById('vpnRootBadge');
+  const desc = document.getElementById('vpnRootDesc');
+  const actBtn = document.getElementById('vpnRootActionBtn');
+  const disBtn = document.getElementById('vpnRootDisableBtn');
+  if (appState.visiontcp_supported) {
+    badge.textContent = 'VisionTCP · Root 已激活';
+    badge.className = 'pill pill-green';
+    desc.textContent = '后台引擎正以 Root（UID 0）权限运行，已启用原生 VisionTCP 原始套接字与内核 RST 拦截。';
+    actBtn.style.display = 'none';
+    disBtn.style.display = 'inline-flex';
+  } else {
+    badge.textContent = '普通权限 · Real TCP';
+    badge.className = 'pill pill-amber';
+    desc.textContent = '当前未授予 Root 权限，自动回退 Real TCP / WebRTC。已 Root 手机点击下方授权即可启用原生 VisionTCP。';
+    actBtn.style.display = 'inline-flex';
+    disBtn.style.display = 'none';
+  }
+}
+
+function dismissRootPrompt(remember) {
+  if (remember) {
+    try { localStorage.setItem('aether_hide_root_prompt', '1'); } catch (e) {}
+  }
+  closeModal('rootPromptSheet');
+}
+
+function requestAndroidRootVisionTCP() {
+  if (!window.AndroidBridge || typeof window.AndroidBridge.requestRootAndEnableVisionTcp !== 'function') {
+    return toast('仅 Android 客户端支持 Root 提权');
+  }
+  const btn = document.getElementById('btnGrantRootNow');
+  const vbtn = document.getElementById('vpnRootActionBtn');
+  const errEl = document.getElementById('rootPromptError');
+  if (errEl) errEl.style.display = 'none';
+  if (btn) { btn.disabled = true; btn.textContent = '正在请求 Root 授权，请在弹窗点允许...'; }
+  if (vbtn) { vbtn.disabled = true; vbtn.textContent = '正在提权重启引擎...'; }
+  toast('正在请求 Root 授权，请留意超级用户弹窗...');
+  setTimeout(async () => {
+    try {
+      const raw = window.AndroidBridge.requestRootAndEnableVisionTcp();
+      const res = JSON.parse(raw || '{}');
+      if (res.ok && res.visiontcp_supported) {
+        closeModal('rootPromptSheet');
+        toast('Root 授权成功，原生 VisionTCP 已启用！');
+        await refreshState();
+      } else {
+        const msg = res.error || '未能获取 Root 权限（若使用 KernelSU / APatch 请先在管理器授权 AetherMesh）';
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.style.display = 'block';
+          openModal('rootPromptSheet');
+        }
+        toast('未获取 Root 权限');
+      }
+    } catch (e) {
+      toast('Root 提权异常：' + e);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '立即授予 Root 权限并启用 VisionTCP'; }
+      if (vbtn) { vbtn.disabled = false; vbtn.textContent = '授予 Root 并开启 VisionTCP'; }
+    }
+  }, 60);
+}
+
+function disableAndroidRootVisionTCP() {
+  if (!window.AndroidBridge || typeof window.AndroidBridge.disableRootMode !== 'function') return;
+  toast('正在切回普通权限引擎...');
+  setTimeout(async () => {
+    try {
+      window.AndroidBridge.disableRootMode();
+      toast('已切回普通模式（Real TCP / WebRTC）');
+      await refreshState();
+    } catch (e) {}
+  }, 60);
+}
+
+async function saveAndDialBootstrap() {
+  const inp = document.getElementById('bootstrapAddrInput');
+  const raw = (inp && inp.value || '').trim();
+  const r = await api('/api/bootstrap/configure', { raw });
+  if (r.error) return toast('配置失败：' + r.error);
+  if (r.connected && r.connected.length > 0) {
+    toast('已直连引导地址：' + r.connected[0]);
+  } else if (r.errors && r.errors.length > 0) {
+    toast('已保存地址，拨号提示：' + r.errors[0]);
+  } else {
+    toast('已更新公网引导地址');
+  }
+  await refreshState();
+}
+
+function topoEdgeColor(transport, direct) {
+  const tr = (transport || '').toLowerCase();
+  if (!direct) return '#64748b';
+  if (tr === 'visiontcp') return '#00f782';
+  if (tr === 'tcp') return '#4da3ff';
+  if (tr === 'webrtc') return '#ffb020';
+  return '#38bdf8';
+}
+
+function renderMobileTopology() {
+  const canvas = document.getElementById('mobileTopoCanvas');
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(260, Math.floor(rect.width || 320));
+  const h = Math.max(200, Math.floor(rect.height || 228));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const peers = appState.peers || [];
+  const selfName = appState.node_id || appState.display_name || '本机';
+  const metaEl = document.getElementById('mobileTopoMeta');
+  if (metaEl) {
+    const directCnt = peers.filter(p => p.direct).length;
+    const prefix = appState.visiontcp_supported ? 'VisionTCP Root · ' : '';
+    metaEl.textContent = `${prefix}${peers.length} 台对端 · ${directCnt} 直连`;
+  }
+
+  const cx = w / 2;
+  const cy = h / 2;
+  const directPeers = peers.filter(p => p.direct);
+  const relayPeers = peers.filter(p => !p.direct);
+  const posMap = new Map();
+  const drawnNodes = [];
+
+  posMap.set(selfName, { x: cx, y: cy, self: true, label: selfName, vip: appState.virtual_ip || '' });
+  drawnNodes.push({ x: cx, y: cy, r: 21, self: true, label: selfName, vip: appState.virtual_ip || '' });
+
+  const innerRx = Math.min(w * 0.34, 128);
+  const innerRy = Math.min(h * 0.30, 68);
+  const outerRx = Math.min(w * 0.43, 154);
+  const outerRy = Math.min(h * 0.35, 76);
+  const directBaseAng = (directPeers.length % 2 === 0) ? (-Math.PI * 0.75) : (-Math.PI / 2);
+
+  directPeers.forEach((p, idx) => {
+    const ang = directBaseAng + (idx * 2 * Math.PI) / Math.max(1, directPeers.length);
+    const x = cx + Math.cos(ang) * innerRx;
+    const y = cy + Math.sin(ang) * innerRy;
+    posMap.set(p.node_id, { x, y, peer: p });
+    drawnNodes.push({ x, y, r: 16, peer: p, label: p.node_id });
+  });
+
+  relayPeers.forEach((p, idx) => {
+    const ang = -Math.PI * 0.22 + (idx * 2 * Math.PI) / Math.max(1, relayPeers.length);
+    const x = cx + Math.cos(ang) * outerRx;
+    const y = cy + Math.sin(ang) * outerRy;
+    posMap.set(p.node_id, { x, y, peer: p });
+    drawnNodes.push({ x, y, r: 14, peer: p, label: p.node_id });
+  });
+
+  mobileTopoNodes = drawnNodes;
+
+  // Draw cross-peer mesh edges first (dashed)
+  const edgeSeen = new Set();
+  peers.forEach(p => {
+    const fromPos = posMap.get(p.node_id);
+    if (!fromPos) return;
+    const nbrs = p.display_neighbors || [];
+    nbrs.forEach(nb => {
+      if (nb === selfName) return;
+      const toPos = posMap.get(nb);
+      if (!toPos) return;
+      const key = [p.node_id, nb].sort().join('|');
+      if (edgeSeen.has(key)) return;
+      edgeSeen.add(key);
+      ctx.save();
+      ctx.beginPath();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.42)';
+      ctx.lineWidth = 1.4;
+      ctx.moveTo(fromPos.x, fromPos.y);
+      ctx.lineTo(toPos.x, toPos.y);
+      ctx.stroke();
+      ctx.restore();
+    });
+    // Also connect multi-hop route edges if display_neighbors is missing
+    if (!p.direct && Array.isArray(p.route) && p.route.length >= 2) {
+      for (let i = 0; i < p.route.length - 1; i++) {
+        const a = posMap.get(p.route[i]);
+        const b = posMap.get(p.route[i + 1]);
+        if (!a || !b) continue;
+        const key = [p.route[i], p.route[i + 1]].sort().join('|');
+        if (edgeSeen.has(key)) continue;
+        edgeSeen.add(key);
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(255, 176, 32, 0.55)';
+        ctx.lineWidth = 1.6;
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  });
+
+  // Draw direct edges from self
+  directPeers.forEach(p => {
+    const pt = posMap.get(p.node_id);
+    if (!pt) return;
+    const col = topoEdgeColor(p.transport, true);
+    ctx.save();
+    ctx.beginPath();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = (p.transport || '').toLowerCase() === 'visiontcp' ? 2.6 : 2.0;
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(pt.x, pt.y);
+    ctx.stroke();
+    ctx.restore();
+
+    // Small protocol label at midpoint
+    const mx = cx + (pt.x - cx) * 0.54;
+    const my = cy + (pt.y - cy) * 0.54;
+    const shortTr = (p.transport || '').toLowerCase() === 'visiontcp' ? 'VTCP' : ((p.transport || '').toLowerCase() === 'tcp' ? 'TCP' : ((p.transport || '').toLowerCase() === 'webrtc' ? 'RTC' : ''));
+    if (shortTr) {
+      ctx.fillStyle = '#0b0d13';
+      ctx.fillRect(mx - 16, my - 7, 32, 14);
+      ctx.fillStyle = col;
+      ctx.font = '700 9.5px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(shortTr, mx, my);
+    }
+  });
+
+  // Draw device circles
+  drawnNodes.forEach(nd => {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+    if (nd.self) {
+      ctx.fillStyle = '#0f2b1f';
+      ctx.strokeStyle = '#00f782';
+      ctx.lineWidth = 2.2;
+    } else {
+      const col = topoEdgeColor(nd.peer.transport, nd.peer.direct);
+      ctx.fillStyle = '#181c26';
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+    }
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = nd.self ? '#00f782' : '#f3f6fb';
+    ctx.font = nd.self ? '800 12px sans-serif' : '700 11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText((nd.label || '?')[0].toUpperCase(), nd.x, nd.y);
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '600 10.5px sans-serif';
+    const shortName = nd.label.length > 13 ? nd.label.slice(0, 12) + '…' : nd.label;
+    const labelY = (!nd.self && nd.y < cy - 18) ? (nd.y - nd.r - 10) : (nd.y + nd.r + 12);
+    ctx.fillText(shortName, nd.x, labelY);
+    ctx.restore();
+  });
+
+  if (!canvas._boundClick) {
+    canvas._boundClick = true;
+    canvas.addEventListener('click', ev => {
+      const r = canvas.getBoundingClientRect();
+      const x = ev.clientX - r.left;
+      const y = ev.clientY - r.top;
+      for (const nd of mobileTopoNodes) {
+        if (!nd.self && nd.peer && Math.hypot(x - nd.x, y - nd.y) <= nd.r + 10) {
+          openDeviceTool(nd.peer);
+          return;
+        }
+      }
+    });
   }
 }
 
@@ -1612,6 +2000,9 @@ async function runDeviceExec() {
 }
 
 window.handleAndroidBack = function() {
+  if (document.getElementById('rootPromptSheet').classList.contains('open')) {
+    dismissRootPrompt(false); return true;
+  }
   if (document.getElementById('termuxSetupSheet').classList.contains('open')) {
     closeModal('termuxSetupSheet'); return true;
   }
