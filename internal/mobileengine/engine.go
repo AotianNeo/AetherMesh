@@ -80,10 +80,12 @@ type Engine struct {
 	lastRefreshIface string
 	lastRefreshAt    time.Time
 
-	ptyBridge     *mobilePTYBridge
-	termuxCacheMu sync.Mutex
-	termuxCache   executor.TermuxStatus
-	termuxCacheAt time.Time
+	ptyBridge             *mobilePTYBridge
+	desktopBridge         *mobileDesktopBridge
+	desktopClientOverride desktopMeshClient
+	termuxCacheMu         sync.Mutex
+	termuxCache           executor.TermuxStatus
+	termuxCacheAt         time.Time
 }
 
 func generateMobileToken() string {
@@ -283,8 +285,9 @@ func NewEngine(dataDir, token string) *Engine {
 		vpnMode:      "global",
 		vpnExitPeer:  "auto",
 		vpnPipeConns: make(map[net.Conn]struct{}),
-		netMonStop:   make(chan struct{}),
-		ptyBridge:    newMobilePTYBridge(dataDir),
+		netMonStop:    make(chan struct{}),
+		ptyBridge:     newMobilePTYBridge(dataDir),
+		desktopBridge: newMobileDesktopBridge(),
 	}
 	e.loadContactsLocked()
 	e.loadVPNSettingsLocked()
@@ -703,7 +706,22 @@ func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
 	return nil
 }
 
+func (e *Engine) activeDesktopClient() desktopMeshClient {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.desktopClientOverride != nil {
+		return e.desktopClientOverride
+	}
+	if e.node == nil {
+		return nil
+	}
+	return e.node
+}
+
 func (e *Engine) validToken(r *http.Request) bool {
+	if e.sessionToken == "" {
+		return false
+	}
 	if tok := r.Header.Get("X-Aether-Token"); tok != "" {
 		return subtle.ConstantTimeCompare([]byte(tok), []byte(e.sessionToken)) == 1
 	}
@@ -712,6 +730,11 @@ func (e *Engine) validToken(r *http.Request) bool {
 			if subtle.ConstantTimeCompare([]byte(c.Value), []byte(e.sessionToken)) == 1 {
 				return true
 			}
+		}
+	}
+	if r.URL != nil && r.URL.Path == "/api/desktop/ws" {
+		if tok := r.URL.Query().Get("token"); tok != "" {
+			return subtle.ConstantTimeCompare([]byte(tok), []byte(e.sessionToken)) == 1
 		}
 	}
 	return false
@@ -767,6 +790,7 @@ func (e *Engine) Close() error {
 	srv := e.httpSrv
 	pipeLn := e.vpnPipeLn
 	ptyBr := e.ptyBridge
+	deskBr := e.desktopBridge
 	e.closeRouterLocked()
 	e.stopNodeLocked()
 	if e.account != nil {
@@ -778,6 +802,9 @@ func (e *Engine) Close() error {
 	if netMonStop != nil {
 		close(netMonStop)
 		e.netMonWg.Wait()
+	}
+	if deskBr != nil {
+		deskBr.CloseAll()
 	}
 	if ptyBr != nil {
 		ptyBr.CloseAll()
@@ -871,6 +898,8 @@ func (e *Engine) Handler() http.Handler {
 			"ui_profile": "mobile",
 			"ui_capabilities": map[string]bool{
 				"terminal_poll":      true,
+				"remote_desktop":     true,
+				"file_transfer":      true,
 				"mobile_vpn":         true,
 				"mobile_root_prompt": true,
 				"termux_wizard":      true,
@@ -1159,7 +1188,11 @@ func (e *Engine) Handler() http.Handler {
 		e.statusText = "已退出账号"
 		_ = os.Remove(e.accountPath())
 		_ = os.Remove(e.contactsPath())
+		deskBr := e.desktopBridge
 		e.mu.Unlock()
+		if deskBr != nil {
+			deskBr.CloseAll()
+		}
 		writeMobileJSON(w, 200, map[string]any{"ok": true})
 	})
 
@@ -1607,6 +1640,16 @@ func (e *Engine) Handler() http.Handler {
 		e.ptyBridge.CloseSession(req.SessionID)
 		writeMobileJSON(w, 200, map[string]any{"ok": true})
 	})
+
+	mux.HandleFunc("/api/desktop/start", e.handleDesktopStart)
+	mux.HandleFunc("/api/desktop/stop", e.handleDesktopStop)
+	mux.HandleFunc("/api/desktop/input", e.handleDesktopInput)
+	mux.HandleFunc("/api/desktop/ws", e.handleDesktopWS)
+	mux.HandleFunc("/api/desktop/clipboard", e.handleDesktopClipboard)
+	mux.HandleFunc("/api/desktop/action", e.handleDesktopAction)
+	mux.HandleFunc("/api/files/list", e.handleFilesList)
+	mux.HandleFunc("/api/files/read", e.handleFilesRead)
+	mux.HandleFunc("/api/files/write", e.handleFilesWrite)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", mobileContentSecurityPolicy)

@@ -103,7 +103,7 @@ func (f *frontendShell) forwardAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, strings.NewReader(string(bodyBytes)))
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(bodyBytes))
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
@@ -187,8 +187,8 @@ func (f *frontendShell) forwardWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = clientConn.CloseNow() }()
 
-	clientConn.SetReadLimit(4 << 20)
-	backendConn.SetReadLimit(4 << 20)
+	clientConn.SetReadLimit(8 << 20)
+	backendConn.SetReadLimit(8 << 20)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -206,8 +206,19 @@ func (f *frontendShell) forwardWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	go relay(backendConn, clientConn)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		relay(backendConn, clientConn)
+		_ = backendConn.CloseNow()
+		_ = clientConn.CloseNow()
+	}()
 	relay(clientConn, backendConn)
+	cancel()
+	_ = backendConn.CloseNow()
+	_ = clientConn.CloseNow()
+	wg.Wait()
 }
 
 func (f *frontendShell) routes() http.Handler {
