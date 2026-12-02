@@ -4406,7 +4406,7 @@ func (n *Node) deliverLocalEnvelope(pkt Packet, peerScope string) {
 				_ = n.ptySup.ResizeFor(p.PTYID, pkt.Src, p.Cols, p.Rows)
 			}
 		case protocol.EventDesktopInput:
-			if peerScope != "all" || n.cfg.RelayOnly || !n.hasUserKey() {
+			if peerScope != "all" || n.cfg.RelayOnly || !n.hasUserKey() || n.desktopMgr == nil {
 				return
 			}
 			var p protocol.DesktopInputEvent
@@ -4419,7 +4419,7 @@ func (n *Node) deliverLocalEnvelope(pkt Packet, peerScope string) {
 			if !isSub || subSessID != p.SessionID {
 				return
 			}
-			_ = n.desktopMgr.InjectInput(p)
+			_ = n.desktopMgr.InjectInputFor(pkt.Src, p)
 		case protocol.EventTCPData:
 			if peerScope == "tcp" || peerScope == "all" {
 				var p protocol.TCPDataEvent
@@ -4690,6 +4690,9 @@ func (n *Node) executeLocalRPC(ctx context.Context, srcNode, scope string, req p
 		}
 		return okResp(map[string]any{"closed": true})
 	case protocol.MethodDesktopStart:
+		if n.desktopMgr == nil {
+			return errResp("desktop manager unavailable")
+		}
 		var p protocol.DesktopStartRequest
 		if len(req.Params) > 0 {
 			if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -4705,11 +4708,39 @@ func (n *Node) executeLocalRPC(ctx context.Context, srcNode, scope string, req p
 		n.desktopMu.Unlock()
 		return okResp(res)
 	case protocol.MethodDesktopStop:
-		n.desktopMgr.Stop(srcNode)
+		if n.desktopMgr != nil {
+			n.desktopMgr.Stop(srcNode)
+		}
 		n.desktopMu.Lock()
 		delete(n.desktopSubs, srcNode)
 		n.desktopMu.Unlock()
 		return okResp(map[string]any{"stopped": true})
+	case protocol.MethodDesktopClipboard:
+		if n.desktopMgr == nil {
+			return errResp("desktop manager unavailable")
+		}
+		var p protocol.DesktopClipboardRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid desktop_clipboard params: " + err.Error())
+		}
+		res, err := n.desktopMgr.Clipboard(p)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
+	case protocol.MethodDesktopAction:
+		if n.desktopMgr == nil {
+			return errResp("desktop manager unavailable")
+		}
+		var p protocol.DesktopActionRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp("invalid desktop_action params: " + err.Error())
+		}
+		res, err := n.desktopMgr.Action(p)
+		if err != nil {
+			return errResp(err.Error())
+		}
+		return okResp(res)
 	default:
 		return errResp("unknown mesh method: " + req.Method)
 	}

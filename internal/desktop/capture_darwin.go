@@ -1,25 +1,50 @@
-//go:build darwin && !router
+//go:build darwin && !router && !ios
 
 package desktop
 
 import (
 	"bytes"
+	"fmt"
 	"image/jpeg"
 	"os"
-	"os/exec"
+	"path/filepath"
+	"strings"
 )
 
-func capturePlatformScreen(maxWidth, quality int) ([]byte, int, int, error) {
-	f, err := os.CreateTemp("", "am-cap-*.jpg")
-	if err != nil {
-		return nil, 0, 0, err
+func capturePlatformScreen(maxWidth, quality int, showCursor bool) ([]byte, int, int, error) {
+	var (
+		dir string
+		err error
+	)
+	if uid, ok := consoleUserUID(); ok {
+		// LaunchDaemon runs as root with a root-only TMPDIR; create a console-user-accessible dir in /tmp.
+		dir, err = os.MkdirTemp("/tmp", "am-cap-*")
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		_ = os.Chown(dir, uid, -1)
+	} else {
+		dir, err = os.MkdirTemp("", "am-cap-*")
+		if err != nil {
+			return nil, 0, 0, err
+		}
 	}
-	tmpPath := f.Name()
-	_ = f.Close()
-	defer func() { _ = os.Remove(tmpPath) }()
+	defer func() { _ = os.RemoveAll(dir) }()
 
-	if err := exec.Command("screencapture", "-x", "-t", "jpg", "-C", tmpPath).Run(); err != nil {
-		return nil, 0, 0, err
+	tmpPath := filepath.Join(dir, "frame.jpg")
+	args := []string{"-x", "-m", "-r", "-t", "jpg"}
+	if showCursor {
+		args = append(args, "-C")
+	}
+	args = append(args, tmpPath)
+
+	cmd := consoleCmd("screencapture", args...)
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return nil, 0, 0, fmt.Errorf("screencapture failed: %w: %s", runErr, msg)
+		}
+		return nil, 0, 0, fmt.Errorf("screencapture failed: %w", runErr)
 	}
 	raw, err := os.ReadFile(tmpPath)
 	if err != nil {
