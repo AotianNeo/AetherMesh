@@ -572,7 +572,11 @@ func (n *Node) probeRelayedPeersForDirectUpgrade() {
 		if !rec.lastSeen.IsZero() && now.Sub(rec.lastSeen) > 90*time.Second {
 			continue
 		}
-		if n.cfg.NodeID > routeID && now.Sub(n.reverseDialAt[routeID]) >= 15*time.Second {
+		minRetry := 10 * time.Second
+		if n.cfg.NodeID < routeID {
+			minRetry = 14 * time.Second
+		}
+		if now.Sub(n.reverseDialAt[routeID]) >= minRetry {
 			n.reverseDialAt[routeID] = now
 			targets = append(targets, routeID)
 		}
@@ -912,7 +916,7 @@ func (n *Node) recordPeerMetaWithHiddenLocked(routeID, osName, archName string, 
 	}
 }
 
-var reverseDirectFallbackDelay = 3500 * time.Millisecond
+var reverseDirectFallbackDelay = 1500 * time.Millisecond
 
 func (n *Node) handleAnnounce(msg signal.Message) {
 	if n.cfg.PrivateOnly && n.hasE2E() {
@@ -1239,6 +1243,17 @@ func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
 					addAddr(a)
 				}
 			}
+			if len(addrs) == 0 {
+				// Fallback for Android API 30+ where netlink InterfaceAddrs is restricted.
+				if c, err := net.Dial("udp4", "1.1.1.1:53"); err == nil {
+					if ua, ok := c.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
+						if v4 := ua.IP.To4(); v4 != nil && !v4.IsLoopback() && !isMeshOverlayIP(v4) {
+							addAddr(net.JoinHostPort(v4.String(), fmt.Sprintf("%d", tcpPort)))
+						}
+					}
+					_ = c.Close()
+				}
+			}
 		}
 	}
 	return addrs, fakePort
@@ -1285,28 +1300,110 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 			return
 		}
 	}
+	// Guard against rapid parallel dial race: if an active direct link to this peer
+	// was already established within the last 3 seconds, keep the winner instead of
+	// overwriting it with a duplicate candidate that the dialer is about to close.
+	n.mu.RLock()
+	existing := n.neighbors[remoteID]
+	rec := n.peers[remoteID]
+	recentDirect := existing != nil && existing.tunnel != nil && rec != nil && !rec.directUpdatedAt.IsZero() && time.Since(rec.directUpdatedAt) < 3*time.Second
+	n.mu.RUnlock()
+	if recentDirect {
+		_ = fc.Close()
+		return
+	}
 	tunnel := n.wrapFrameConnAsTunnel(remoteID, fc)
 	n.registerNeighbor(remoteID, tunnel)
 	log.Printf("[mesh:%s] inbound direct %s neighbor UP: %s (%s)", n.cfg.NodeID, fc.TransportName(), remoteID, fc.RemoteAddr())
 }
 
+func localHasQEMUGuestSubnet() bool {
+	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+		for _, ia := range ifAddrs {
+			var ip net.IP
+			switch v := ia.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if v4 := ip.To4(); v4 != nil && v4[0] == 10 && v4[1] == 0 && v4[2] == 2 {
+				return true
+			}
+		}
+	}
+	if c, err := net.Dial("udp4", "10.0.2.2:53"); err == nil {
+		defer c.Close()
+		if ua, ok := c.LocalAddr().(*net.UDPAddr); ok && ua.IP != nil {
+			if v4 := ua.IP.To4(); v4 != nil && v4[0] == 10 && v4[1] == 0 && v4[2] == 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2p.Tunnel, error) {
 	n.mu.RLock()
 	rec := n.peers[targetNodeID]
-	var addrs []string
+	var rawAddrs []string
 	var fakePort int
 	if rec != nil {
-		addrs = append(addrs, rec.directAddrs...)
+		rawAddrs = append(rawAddrs, rec.directAddrs...)
 		fakePort = rec.visionTCPPort
 	}
 	n.mu.RUnlock()
 
-	if len(addrs) == 0 {
+	if len(rawAddrs) == 0 {
 		return nil, fmt.Errorf("no direct addresses advertised")
 	}
+
+	ownTCPPort := 0
+	if n.directSrv != nil {
+		ownTCPPort = n.directSrv.TCPPort()
+	}
+	seenPorts := make(map[string]struct{})
+	var uniquePorts []string
+	for _, a := range rawAddrs {
+		if _, pStr, err := net.SplitHostPort(a); err == nil && pStr != "" {
+			if _, ok := seenPorts[pStr]; !ok {
+				seenPorts[pStr] = struct{}{}
+				uniquePorts = append(uniquePorts, pStr)
+			}
+		}
+	}
+
+	seenCand := make(map[string]struct{}, len(rawAddrs)+4)
+	addrs := make([]string, 0, len(rawAddrs)+4)
+	pushCand := func(a string) {
+		if a == "" {
+			return
+		}
+		if _, ok := seenCand[a]; !ok {
+			seenCand[a] = struct{}{}
+			addrs = append(addrs, a)
+		}
+	}
+	// Inside Android QEMU Emulator (10.0.2.15/24), host services are reachable via 10.0.2.2:<port>.
+	if localHasQEMUGuestSubnet() {
+		for _, pStr := range uniquePorts {
+			pushCand(net.JoinHostPort("10.0.2.2", pStr))
+		}
+	}
+	for _, a := range rawAddrs {
+		pushCand(a)
+	}
+	// Co-hosted processes (e.g. Desktop <-> iOS Simulator) can always reach each other via 127.0.0.1.
+	for _, pStr := range uniquePorts {
+		if ownTCPPort > 0 && pStr == fmt.Sprintf("%d", ownTCPPort) {
+			continue
+		}
+		pushCand(net.JoinHostPort("127.0.0.1", pStr))
+	}
+
 	limit := len(addrs)
-	if limit > 8 {
-		limit = 8
+	if limit > 10 {
+		limit = 10
 	}
 	candidates := addrs[:limit]
 	raceCtx, raceCancel := context.WithCancel(ctx)
@@ -1322,8 +1419,19 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 	linkKey := n.stealthLinkKeyForPeer(targetNodeID)
 	mode := n.transportMode
 
-	for _, tcpAddr := range candidates {
-		go func(targetAddr string) {
+	for idx, tcpAddr := range candidates {
+		go func(order int, targetAddr string) {
+			// Happy-Eyeballs stagger (500ms per candidate) so a fast reachable LAN/loopback/QEMU
+			// candidate finishes handshake and cancels remaining dials before duplicate sockets open.
+			if order > 0 {
+				delay := time.Duration(order) * 500 * time.Millisecond
+				select {
+				case <-raceCtx.Done():
+					resCh <- dialAttempt{err: raceCtx.Err()}
+					return
+				case <-time.After(delay):
+				}
+			}
 			fakeAddr := ""
 			if fakePort > 0 {
 				if host, _, err := net.SplitHostPort(targetAddr); err == nil {
@@ -1350,7 +1458,7 @@ func (n *Node) dialDirectNeighbor(ctx context.Context, targetNodeID string) (*p2
 				return
 			}
 			resCh <- dialAttempt{fc: fc, tcpAddr: targetAddr}
-		}(tcpAddr)
+		}(idx, tcpAddr)
 	}
 
 	var lastErr error
@@ -1453,10 +1561,12 @@ func (n *Node) registerNeighbor(remoteID string, t *p2p.Tunnel) {
 	n.mu.Lock()
 	old := n.neighbors[remoteID]
 	n.neighbors[remoteID] = &neighborLink{nodeID: remoteID, tunnel: t}
+	now := time.Now()
 	if rec, ok := n.peers[remoteID]; ok {
-		rec.lastSeen = time.Now()
+		rec.lastSeen = now
+		rec.directUpdatedAt = now
 	} else {
-		n.peers[remoteID] = &peerRecord{nodeID: remoteID, canRelay: true, lastSeen: time.Now()}
+		n.peers[remoteID] = &peerRecord{nodeID: remoteID, canRelay: true, lastSeen: now, directUpdatedAt: now}
 	}
 	n.mu.Unlock()
 
