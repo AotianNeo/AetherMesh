@@ -54,8 +54,14 @@ type RPCChannel struct {
 	eventMu       sync.RWMutex
 	eventHandler  func(Envelope)
 	pendingEvents []Envelope
-	closed        atomic.Bool
-	closeCh       chan struct{}
+
+	binaryMu       sync.RWMutex
+	binaryHandler  func([]byte)
+	pendingBinary  [][]byte
+	maxDirectFrame atomic.Int32
+
+	closed  atomic.Bool
+	closeCh chan struct{}
 }
 
 // SetEventHandler registers a callback for incoming one-way event frames (e.g. PTY streams).
@@ -72,6 +78,52 @@ func (c *RPCChannel) SetEventHandler(fn func(Envelope)) {
 		fn(ev)
 	}
 	c.eventMu.Unlock()
+}
+
+// SetBinaryHandler registers a callback for incoming compact binary Mesh data frames (0xAE 0x01).
+// Any early binary frames received before a handler was registered (up to maxPendingEvents) are flushed in FIFO order.
+func (c *RPCChannel) SetBinaryHandler(fn func([]byte)) {
+	c.binaryMu.Lock()
+	c.binaryHandler = fn
+	var queued [][]byte
+	if fn != nil && len(c.pendingBinary) > 0 {
+		queued = c.pendingBinary
+		c.pendingBinary = nil
+	}
+	for _, b := range queued {
+		fn(b)
+	}
+	c.binaryMu.Unlock()
+}
+
+// SetMaxDirectFrame sets the maximum binary payload size transmitted directly without
+// 16-byte chunk headers (e.g. 16 MiB on FrameConn transports; 16 KiB default on WebRTC).
+func (c *RPCChannel) SetMaxDirectFrame(limit int) {
+	if limit <= 0 {
+		limit = maxChunkPayload
+	}
+	c.maxDirectFrame.Store(int32(limit))
+}
+
+// SendBinary sends a compact binary Mesh data frame (starting with 0xAE 0x01).
+func (c *RPCChannel) SendBinary(data []byte) error {
+	if c.closed.Load() {
+		return errors.New("rpc channel is closed")
+	}
+	if !IsBinaryFrame(data) {
+		return errors.New("binary frame must start with 0xAE 0x01 magic")
+	}
+	limit := int(c.maxDirectFrame.Load())
+	if limit <= 0 {
+		limit = maxChunkPayload
+	}
+	if len(data) <= limit {
+		c.sendMu.Lock()
+		err := c.sendFn(data)
+		c.sendMu.Unlock()
+		return err
+	}
+	return c.sendChunkedPayload(data)
 }
 
 // SendEvent sends a one-way event frame without waiting for a response.
@@ -96,13 +148,15 @@ func (c *RPCChannel) SendEvent(method string, params any) error {
 
 // NewRPCChannel creates a new multiplexed RPC channel.
 func NewRPCChannel(sendFn TransportSendFunc, handler RequestHandler) *RPCChannel {
-	return &RPCChannel{
+	c := &RPCChannel{
 		sendFn:  sendFn,
 		pending: make(map[uint32]*reassembly),
 		calls:   make(map[string]chan Envelope),
 		handler: handler,
 		closeCh: make(chan struct{}),
 	}
+	c.maxDirectFrame.Store(maxChunkPayload)
+	return c
 }
 
 // Close marks the channel closed and unblocks all pending RPC calls.
@@ -120,10 +174,26 @@ func (c *RPCChannel) Close() {
 	c.eventMu.Lock()
 	c.pendingEvents = nil
 	c.eventMu.Unlock()
+	c.binaryMu.Lock()
+	c.pendingBinary = nil
+	c.binaryMu.Unlock()
 }
 
-// OnFrame ingests a raw binary frame received from WebRTC DataChannel.OnMessage.
+// OnFrame ingests a raw frame received from the underlying transport or WebRTC DataChannel.
+// Frames starting with 0xAE 0x01 take the zero-Base64 compact binary path; frames starting
+// with '{' or standard 16-byte chunk headers follow the JSON RPC/Event channel (or chunked binary).
 func (c *RPCChannel) OnFrame(frame []byte) {
+	if len(frame) == 0 {
+		return
+	}
+	if IsBinaryFrame(frame) {
+		c.dispatchBinary(frame)
+		return
+	}
+	if frame[0] == '{' {
+		c.dispatchJSON(frame)
+		return
+	}
 	if len(frame) < frameHeaderSize {
 		return
 	}
@@ -192,7 +262,37 @@ func (c *RPCChannel) OnFrame(frame []byte) {
 	if complete == nil {
 		return
 	}
+	if IsBinaryFrame(complete) {
+		c.dispatchBinary(complete)
+		return
+	}
+	c.dispatchJSON(complete)
+}
 
+func (c *RPCChannel) dispatchBinary(frame []byte) {
+	c.binaryMu.RLock()
+	bh := c.binaryHandler
+	c.binaryMu.RUnlock()
+	if bh != nil {
+		bh(frame)
+		return
+	}
+	c.binaryMu.Lock()
+	bh = c.binaryHandler
+	if bh == nil {
+		if !c.closed.Load() && len(c.pendingBinary) < maxPendingEvents {
+			cp := make([]byte, len(frame))
+			copy(cp, frame)
+			c.pendingBinary = append(c.pendingBinary, cp)
+		}
+		c.binaryMu.Unlock()
+		return
+	}
+	c.binaryMu.Unlock()
+	bh(frame)
+}
+
+func (c *RPCChannel) dispatchJSON(complete []byte) {
 	var env Envelope
 	if err := json.Unmarshal(complete, &env); err != nil {
 		return
@@ -303,12 +403,27 @@ func (c *RPCChannel) Call(ctx context.Context, method string, params any, out an
 	}
 }
 
+func (c *RPCChannel) nextMsgID() uint32 {
+	for {
+		id := c.msgSeq.Add(1)
+		top := byte(id >> 24)
+		// Avoid colliding with first-byte unframed dispatch (0xAE binary magic or '{' JSON).
+		if top != BinaryMagic0 && top != '{' {
+			return id
+		}
+	}
+}
+
 func (c *RPCChannel) sendEnvelope(env Envelope) error {
 	data, err := json.Marshal(env)
 	if err != nil {
 		return err
 	}
-	msgID := c.msgSeq.Add(1)
+	return c.sendChunkedPayload(data)
+}
+
+func (c *RPCChannel) sendChunkedPayload(data []byte) error {
+	msgID := c.nextMsgID()
 	total := uint32((len(data) + maxChunkPayload - 1) / maxChunkPayload)
 	if total == 0 {
 		total = 1

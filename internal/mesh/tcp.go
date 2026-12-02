@@ -3,8 +3,6 @@ package mesh
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"sync"
@@ -25,8 +23,7 @@ const (
 
 type tcpSendChunk struct {
 	seq       uint64
-	dataB64   string
-	rawBytes  int
+	data      []byte
 	createdAt time.Time
 }
 
@@ -69,7 +66,8 @@ func (w *tcpSendWindow) signalSpace() {
 
 // Append stores a newly sequenced outbound chunk into the sliding unacked buffer,
 // applying backpressure (bounded by tcpHandoverGraceWindow) if the window is full.
-func (w *tcpSendWindow) Append(ctx context.Context, seq uint64, dataB64 string, rawBytes int) error {
+func (w *tcpSendWindow) Append(ctx context.Context, seq uint64, data []byte) error {
+	rawBytes := len(data)
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -89,8 +87,7 @@ func (w *tcpSendWindow) Append(ctx context.Context, seq uint64, dataB64 string, 
 		if len(w.chunks) == 0 || (len(w.chunks) < tcpStreamWindowMaxChunks && w.bufferedBytes+rawBytes <= w.maxBytes) {
 			w.chunks = append(w.chunks, tcpSendChunk{
 				seq:       seq,
-				dataB64:   dataB64,
-				rawBytes:  rawBytes,
+				data:      data,
 				createdAt: time.Now(),
 			})
 			w.bufferedBytes += rawBytes
@@ -131,7 +128,7 @@ func (w *tcpSendWindow) Ack(ackSeq uint64) {
 	w.ackedSeq = ackSeq
 	drop := 0
 	for drop < len(w.chunks) && w.chunks[drop].seq <= ackSeq {
-		w.bufferedBytes -= w.chunks[drop].rawBytes
+		w.bufferedBytes -= len(w.chunks[drop].data)
 		drop++
 	}
 	if drop > 0 {
@@ -354,37 +351,10 @@ func (n *Node) DialTCP(ctx context.Context, dstNodeID, targetAddr string) (io.Re
 		notifyCh:   make(chan struct{}, 1),
 	}
 	s.ackTracker = newTCPAckTracker(func(ackSeq uint64) {
-		_ = n.sendTCPEventFast(dstRouteID, protocol.EventTCPAck, protocol.TCPAckEvent{
-			StreamID: resp.StreamID,
-			AckSeq:   ackSeq,
-		}, 0)
+		_ = n.sendTCPAckFast(dstRouteID, resp.StreamID, ackSeq)
 	})
 
 	n.registerClientTCPStream(s)
-
-	subKey := "tcp:" + resp.StreamID
-	unsub := n.SubscribeEvents(subKey, func(pkt Packet) {
-		switch pkt.Envelope.Method {
-		case protocol.EventTCPData:
-			var ev protocol.TCPDataEvent
-			if json.Unmarshal(pkt.Envelope.Params, &ev) == nil && ev.StreamID == resp.StreamID {
-				if raw, err := base64.StdEncoding.DecodeString(ev.DataBase64); err == nil && len(raw) > 0 {
-					s.pushSeqData(ev.Seq, raw)
-				}
-			}
-		case protocol.EventTCPAck:
-			var ev protocol.TCPAckEvent
-			if json.Unmarshal(pkt.Envelope.Params, &ev) == nil && ev.StreamID == resp.StreamID {
-				s.txWin.Ack(ev.AckSeq)
-			}
-		case protocol.EventTCPClose:
-			var ev protocol.TCPCloseEvent
-			if json.Unmarshal(pkt.Envelope.Params, &ev) == nil && ev.StreamID == resp.StreamID {
-				s.handleRemoteClose(ev.FinalSeq, ev.Error)
-			}
-		}
-	})
-	s.unsub = unsub
 	go s.retransmitWatchdog()
 	return s, nil
 }
@@ -524,20 +494,12 @@ func (s *meshTCPStream) replayOnReconnect() {
 	}
 	chunks, hasClose, finalSeq, closeErr := s.txWin.SnapshotForReplay()
 	for _, ch := range chunks {
-		if err := s.node.sendTCPEventFast(s.dstRouteID, protocol.EventTCPData, protocol.TCPDataEvent{
-			StreamID:   s.streamID,
-			Seq:        ch.seq,
-			DataBase64: ch.dataB64,
-		}, ch.seq); err != nil {
+		if err := s.node.sendTCPDataFast(s.dstRouteID, s.streamID, ch.seq, ch.data); err != nil {
 			return
 		}
 	}
 	if hasClose {
-		_ = s.node.sendTCPEventFast(s.dstRouteID, protocol.EventTCPClose, protocol.TCPCloseEvent{
-			StreamID: s.streamID,
-			FinalSeq: finalSeq,
-			Error:    closeErr,
-		}, 0)
+		_ = s.node.sendTCPCloseFast(s.dstRouteID, s.streamID, finalSeq, closeErr)
 	}
 }
 
@@ -590,7 +552,7 @@ func (s *meshTCPStream) Write(p []byte) (int, error) {
 	if closed {
 		return 0, io.ErrClosedPipe
 	}
-	const maxChunk = 10 * 1024
+	const maxChunk = 32 * 1024
 	total := 0
 	for len(p) > 0 {
 		chunk := p
@@ -598,18 +560,15 @@ func (s *meshTCPStream) Write(p []byte) (int, error) {
 			chunk = p[:maxChunk]
 		}
 		seq := s.txSeq.Add(1)
-		b64 := base64.StdEncoding.EncodeToString(chunk)
-		if err := s.txWin.Append(s.node.ctx, seq, b64, len(chunk)); err != nil {
+		owned := make([]byte, len(chunk))
+		copy(owned, chunk)
+		if err := s.txWin.Append(s.node.ctx, seq, owned); err != nil {
 			return total, err
 		}
 		// Best-effort immediate send; if the old interface is mid-handover and temporarily
 		// unreachable, keep the chunk safely in txWin so registerNeighbor replays it seamlessly
 		// without returning an error that would cause upper layers to RST the application socket.
-		if err := s.node.sendTCPEventFast(s.dstRouteID, protocol.EventTCPData, protocol.TCPDataEvent{
-			StreamID:   s.streamID,
-			Seq:        seq,
-			DataBase64: b64,
-		}, seq); err != nil {
+		if err := s.node.sendTCPDataFast(s.dstRouteID, s.streamID, seq, owned); err != nil {
 			s.node.triggerHandoverReconnect(s.dstRouteID)
 		}
 		total += len(chunk)
@@ -632,10 +591,7 @@ func (s *meshTCPStream) Close() error {
 		}
 		s.node.unregisterClientTCPStream(s.streamID)
 		s.txWin.ClearAndClose()
-		_ = s.node.sendTCPEventFast(s.dstRouteID, protocol.EventTCPClose, protocol.TCPCloseEvent{
-			StreamID: s.streamID,
-			FinalSeq: finalSeq,
-		}, 0)
+		_ = s.node.sendTCPCloseFast(s.dstRouteID, s.streamID, finalSeq, "")
 	})
 	return nil
 }

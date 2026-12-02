@@ -56,6 +56,8 @@ type pfsSlot struct {
 	keyID           string
 	txKey           []byte
 	rxKey           []byte
+	txAEAD          cipher.AEAD
+	rxAEAD          cipher.AEAD
 	txCounter       uint64
 	rxMaxSeq        uint64
 	rxBitmap        [pfsReplayWindowWords]uint64
@@ -74,6 +76,40 @@ func (s *pfsSlot) wipe() {
 	clear(s.rxKey)
 	s.txKey = nil
 	s.rxKey = nil
+	s.txAEAD = nil
+	s.rxAEAD = nil
+}
+
+func (s *pfsSlot) ensureTXAEADLocked() (cipher.AEAD, error) {
+	if s.txAEAD != nil {
+		return s.txAEAD, nil
+	}
+	block, err := aes.NewCipher(s.txKey)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	s.txAEAD = aead
+	return aead, nil
+}
+
+func (s *pfsSlot) ensureRXAEADLocked() (cipher.AEAD, error) {
+	if s.rxAEAD != nil {
+		return s.rxAEAD, nil
+	}
+	block, err := aes.NewCipher(s.rxKey)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	s.rxAEAD = aead
+	return aead, nil
 }
 
 func (s *pfsSlot) checkReplayWindow(seq uint64) bool {
@@ -661,37 +697,53 @@ func (m *pfsManager) handleFin(peerID string, expectedPeerPub ed25519.PublicKey,
 }
 
 func (m *pfsManager) seal(peerID, aad string, plain []byte) (keyID string, encoded string, ok bool) {
+	keyID, out, ok := m.sealBinary(peerID, aad, plain)
+	if !ok {
+		return "", "", false
+	}
+	return keyID, base64.StdEncoding.EncodeToString(out), true
+}
+
+func (m *pfsManager) sealBinary(peerID, aad string, plain []byte) (keyID string, raw []byte, ok bool) {
+	return m.sealBinaryWithPrefix(peerID, aad, plain, func(_ string, payloadCap int) ([]byte, error) {
+		return make([]byte, 0, payloadCap), nil
+	})
+}
+
+func (m *pfsManager) sealBinaryWithPrefix(
+	peerID, aad string,
+	plain []byte,
+	makePrefix func(keyID string, payloadCap int) ([]byte, error),
+) (keyID string, out []byte, ok bool) {
 	m.mu.Lock()
 	st := m.peers[peerID]
 	if st == nil || st.current == nil || len(st.current.txKey) == 0 {
 		m.mu.Unlock()
-		return "", "", false
+		return "", nil, false
 	}
 	slot := st.current
+	aead, err := slot.ensureTXAEADLocked()
+	if err != nil {
+		m.mu.Unlock()
+		return "", nil, false
+	}
 	seq := slot.txCounter
 	slot.txCounter++
 	slot.txBytes += uint64(len(plain))
 	keyID = slot.keyID
-	txKey := make([]byte, len(slot.txKey))
-	copy(txKey, slot.txKey)
 	m.mu.Unlock()
-	defer clear(txKey)
 
-	block, err := aes.NewCipher(txKey)
+	payloadCap := 8 + len(plain) + aead.Overhead()
+	dst, err := makePrefix(keyID, payloadCap)
 	if err != nil {
-		return "", "", false
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", "", false
+		return "", nil, false
 	}
 	var nonce [12]byte
 	binary.BigEndian.PutUint64(nonce[4:], seq)
 
-	out := make([]byte, 8, 8+len(plain)+aead.Overhead())
-	binary.BigEndian.PutUint64(out[:8], seq)
-	out = aead.Seal(out, nonce[:], plain, []byte(aad))
-	return keyID, base64.StdEncoding.EncodeToString(out), true
+	dst = binary.BigEndian.AppendUint64(dst, seq)
+	dst = aead.Seal(dst, nonce[:], plain, []byte(aad))
+	return keyID, dst, true
 }
 
 func (m *pfsManager) open(peerID, keyID, aad, encoded string) ([]byte, error) {
@@ -702,7 +754,14 @@ func (m *pfsManager) open(peerID, keyID, aad, encoded string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) < 8 {
+	return m.openBinary(peerID, keyID, aad, raw)
+}
+
+func (m *pfsManager) openBinary(peerID, keyID, aad string, raw []byte) ([]byte, error) {
+	if keyID == "" || len(raw) < 8 {
+		if keyID == "" {
+			return nil, errors.New("empty pfs key_id or payload")
+		}
 		return nil, errors.New("pfs ciphertext too short")
 	}
 	seq := binary.BigEndian.Uint64(raw[:8])
@@ -731,16 +790,8 @@ func (m *pfsManager) open(peerID, keyID, aad, encoded string) ([]byte, error) {
 		m.mu.Unlock()
 		return nil, errors.New("pfs replay or out-of-window sequence")
 	}
-	rxKey := make([]byte, len(slot.rxKey))
-	copy(rxKey, slot.rxKey)
+	aead, err := slot.ensureRXAEADLocked()
 	m.mu.Unlock()
-	defer clear(rxKey)
-
-	block, err := aes.NewCipher(rxKey)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
 	if err != nil {
 		return nil, err
 	}
