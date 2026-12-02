@@ -22,8 +22,10 @@ const (
 	MethodChatSend      = "chat_send"
 	MethodOTAFetchChunk = "ota_fetch_chunk"
 	MethodOTAStatus     = "ota_status"
-	MethodDesktopStart  = "desktop_start"
-	MethodDesktopStop   = "desktop_stop"
+	MethodDesktopStart     = "desktop_start"
+	MethodDesktopStop      = "desktop_stop"
+	MethodDesktopClipboard = "desktop_clipboard"
+	MethodDesktopAction    = "desktop_action"
 	EventPTYInput       = "pty_input"
 	EventPTYOutput      = "pty_output"
 	EventPTYResize      = "pty_resize"
@@ -311,18 +313,24 @@ type ChatMessage struct {
 	Timestamp int64  `json:"ts"`
 }
 
-// DesktopStartRequest starts or joins a shared remote desktop capture stream.
+// DesktopClipboardMaxBytes limits bidirectional clipboard payloads to 30 KiB.
+const DesktopClipboardMaxBytes = 30 * 1024
+
+// DesktopStartRequest starts or updates a shared remote desktop capture stream.
 type DesktopStartRequest struct {
-	FPS      int `json:"fps,omitempty"`
-	Quality  int `json:"quality,omitempty"`
-	MaxWidth int `json:"max_width,omitempty"`
+	FPS        int   `json:"fps,omitempty"`
+	Quality    int   `json:"quality,omitempty"`
+	MaxWidth   int   `json:"max_width,omitempty"`
+	ViewOnly   bool  `json:"view_only,omitempty"`
+	ShowCursor *bool `json:"show_cursor,omitempty"`
 }
 
-// DesktopStartResponse returns the active desktop session dimensions.
+// DesktopStartResponse returns the active desktop session dimensions and access mode.
 type DesktopStartResponse struct {
 	SessionID string `json:"session_id"`
 	Width     int    `json:"width"`
 	Height    int    `json:"height"`
+	ViewOnly  bool   `json:"view_only,omitempty"`
 }
 
 // DesktopStopRequest unsubscribes a viewer from the remote desktop stream.
@@ -341,16 +349,47 @@ type DesktopFrameEvent struct {
 	Timestamp  int64  `json:"ts"`
 }
 
-// DesktopInputEvent carries normalized (0..1) mouse and keyboard events.
+// DesktopInputEvent carries normalized (0..1) mouse, keyboard, text, and combo events.
 type DesktopInputEvent struct {
-	SessionID string  `json:"session_id,omitempty"`
-	Kind      string  `json:"kind"` // "move" | "down" | "up" | "wheel" | "key"
-	X         float64 `json:"x,omitempty"`
-	Y         float64 `json:"y,omitempty"`
-	Button    int     `json:"button,omitempty"` // 0=left, 1=middle, 2=right
-	DeltaY    int     `json:"delta_y,omitempty"`
-	Key       string  `json:"key,omitempty"`
-	Pressed   bool    `json:"pressed,omitempty"`
+	SessionID string   `json:"session_id,omitempty"`
+	Kind      string   `json:"kind"` // "move" | "rel_move" | "down" | "up" | "dblclick" | "wheel" | "key" | "text" | "combo" | "release_all"
+	X         float64  `json:"x,omitempty"`
+	Y         float64  `json:"y,omitempty"`
+	DX        float64  `json:"dx,omitempty"`
+	DY        float64  `json:"dy,omitempty"`
+	Button    int      `json:"button,omitempty"` // 0=left, 1=middle, 2=right
+	DeltaX    int      `json:"delta_x,omitempty"`
+	DeltaY    int      `json:"delta_y,omitempty"`
+	Key       string   `json:"key,omitempty"`
+	Code      string   `json:"code,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Modifiers []string `json:"modifiers,omitempty"`
+	Combo     string   `json:"combo,omitempty"`
+	Pressed   bool     `json:"pressed,omitempty"`
+}
+
+// DesktopClipboardRequest gets or sets the remote host clipboard (max 30 KiB).
+type DesktopClipboardRequest struct {
+	Op   string `json:"op"` // "get" | "set"
+	Text string `json:"text,omitempty"`
+}
+
+// DesktopClipboardResponse returns the clipboard operation status and text.
+type DesktopClipboardResponse struct {
+	OK   bool   `json:"ok"`
+	Text string `json:"text"`
+}
+
+// DesktopActionRequest triggers a host desktop or power quick action.
+type DesktopActionRequest struct {
+	Action  string `json:"action"` // "lock" | "show_desktop" | "task_manager" | "reboot" | "shutdown"
+	Confirm bool   `json:"confirm,omitempty"`
+}
+
+// DesktopActionResponse reports the result of a desktop quick action.
+type DesktopActionResponse struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
 }
 
 // OTAArtifact describes one platform/variant binary in a signed OTA release.

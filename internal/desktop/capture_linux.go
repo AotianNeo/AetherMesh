@@ -1,4 +1,4 @@
-//go:build linux && !router
+//go:build linux && !router && !android
 
 package desktop
 
@@ -10,7 +10,7 @@ import (
 	"os/exec"
 )
 
-func capturePlatformScreen(maxWidth, quality int) ([]byte, int, int, error) {
+func capturePlatformScreen(maxWidth, quality int, showCursor bool) ([]byte, int, int, error) {
 	f, err := os.CreateTemp("", "am-cap-*.png")
 	if err != nil {
 		return nil, 0, 0, err
@@ -19,12 +19,25 @@ func capturePlatformScreen(maxWidth, quality int) ([]byte, int, int, error) {
 	_ = f.Close()
 	defer func() { _ = os.Remove(tmpPath) }()
 
+	var candidates [][]string
+	if showCursor {
+		candidates = [][]string{
+			{"grim", "-c", tmpPath},
+			{"grim", tmpPath},
+			{"scrot", "-p", "-o", tmpPath},
+			{"scrot", "-o", tmpPath},
+			{"import", "-window", "root", tmpPath},
+		}
+	} else {
+		candidates = [][]string{
+			{"grim", tmpPath},
+			{"scrot", "-o", tmpPath},
+			{"import", "-window", "root", tmpPath},
+		}
+	}
+
 	captured := false
-	for _, cmdArgs := range [][]string{
-		{"grim", tmpPath},
-		{"scrot", "-o", tmpPath},
-		{"import", "-window", "root", tmpPath},
-	} {
+	for _, cmdArgs := range candidates {
 		if _, lookErr := exec.LookPath(cmdArgs[0]); lookErr == nil {
 			if exec.Command(cmdArgs[0], cmdArgs[1:]...).Run() == nil {
 				captured = true
