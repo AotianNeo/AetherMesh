@@ -20,7 +20,8 @@ import (
 // prompt the user to re-authorize root LaunchDaemon installation.
 // v4: bidirectional EventTCPAck sliding window + 2048-packet PFS anti-replay window.
 // v5: zero-base64 binary data plane + VisionTCP v2 BBR/SACK ARQ + multi-TCP underlay pool.
-const currentDaemonFeatureVersion = 5
+// v6: UU-grade remote desktop control, clipboard sync, and system actions.
+const currentDaemonFeatureVersion = 6
 
 // releaseOTAPubKeyHex can be injected at build time via:
 // -ldflags "-X main.releaseOTAPubKeyHex=<64-hex-char-ed25519-pubkey>"

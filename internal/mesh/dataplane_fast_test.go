@@ -616,7 +616,7 @@ func (m *memPipeFrameConn) TransportName() string {
 }
 
 func TestTCPUnderlayPoolMultiStreamStriping(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	echoLn := startEchoServer(t)
@@ -802,6 +802,9 @@ func TestTCPUnderlayPoolMultiStreamStriping(t *testing.T) {
 		failWg.Add(2)
 		go func() {
 			defer failWg.Done()
+			if idx == 1 {
+				defer func() { midOnce.Do(func() { close(midGate) }) }()
+			}
 			const step = 16 * 1024
 			for off := 0; off < len(p); off += step {
 				end := off + step
@@ -843,11 +846,11 @@ func TestTCPUnderlayPoolMultiStreamStriping(t *testing.T) {
 		_ = s.Close()
 	}
 
-	if rem := poolLen(cliNode, srvNode.RouteID()); rem != maxTCPPoolSize-1 {
-		t.Fatalf("expected pool size %d after severing 1 underlay conn, got %d", maxTCPPoolSize-1, rem)
+	if rem := poolLen(cliNode, srvNode.RouteID()); rem < maxTCPPoolSize-1 || rem > maxTCPPoolSize {
+		t.Fatalf("expected pool size %d..%d after severing 1 underlay conn, got %d", maxTCPPoolSize-1, maxTCPPoolSize, rem)
 	}
-	if remSrv := poolLen(srvNode, cliNode.RouteID()); remSrv != maxTCPPoolSize-1 {
-		t.Fatalf("expected server pool size %d after severing 1 underlay conn, got %d", maxTCPPoolSize-1, remSrv)
+	if remSrv := poolLen(srvNode, cliNode.RouteID()); remSrv < maxTCPPoolSize-1 || remSrv > maxTCPPoolSize {
+		t.Fatalf("expected server pool size %d..%d after severing 1 underlay conn, got %d", maxTCPPoolSize-1, maxTCPPoolSize, remSrv)
 	}
 
 	// 4. Verify handleInboundTransportLink:

@@ -3772,6 +3772,13 @@ func (n *Node) relayLoop() {
 	}
 }
 
+type tcpQueuedWriteBatch struct {
+	chunks     [][]byte
+	ackSeq     uint64
+	delivered  int
+	closeAfter bool
+}
+
 type managedMeshTCPConn struct {
 	id                 string
 	conn               net.Conn
@@ -3780,10 +3787,31 @@ type managedMeshTCPConn struct {
 	txWin              *tcpSendWindow
 	ackTracker         *tcpAckTracker
 	remoteClosePending bool
+	writeQueue         []tcpQueuedWriteBatch
+	writeQueueBytes    int
+	writingNow         bool
+	writeWakeCh        chan struct{}
+	writeStopCh        chan struct{}
+	writeStopOnce      sync.Once
 
 	stateMu  sync.Mutex
 	readDone bool
 	finalSeq uint64
+}
+
+func (mc *managedMeshTCPConn) notifyWrite() {
+	select {
+	case mc.writeWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (mc *managedMeshTCPConn) stopWriteQueue() {
+	mc.writeStopOnce.Do(func() {
+		if mc.writeStopCh != nil {
+			close(mc.writeStopCh)
+		}
+	})
 }
 
 type meshTCPManager struct {
@@ -3852,10 +3880,12 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 
 	id := uuid.NewString()[:12]
 	mc := &managedMeshTCPConn{
-		id:      id,
-		conn:    conn,
-		reorder: tunnel.NewReorderBuffer(),
-		txWin:   newTCPSendWindow(tcpStreamWindowMaxBytes),
+		id:          id,
+		conn:        conn,
+		reorder:     tunnel.NewReorderBuffer(),
+		txWin:       newTCPSendWindow(tcpStreamWindowMaxBytes),
+		writeWakeCh: make(chan struct{}, 1),
+		writeStopCh: make(chan struct{}),
 	}
 	mc.ackTracker = newTCPAckTracker(func(ackSeq uint64) {
 		if m.onAck != nil {
@@ -3866,6 +3896,7 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 	m.conns[id] = mc
 	m.mu.Unlock()
 
+	go m.pumpWrite(mc)
 	go m.pumpRead(mc)
 	go m.retransmitWatchdog(mc)
 
@@ -3875,10 +3906,69 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 	}, nil
 }
 
+func (m *meshTCPManager) pumpWrite(mc *managedMeshTCPConn) {
+	for {
+		mc.writeMu.Lock()
+		if len(mc.writeQueue) == 0 {
+			mc.writingNow = false
+			mc.writeMu.Unlock()
+			select {
+			case <-mc.writeStopCh:
+				return
+			case <-m.ctx.Done():
+				return
+			case <-mc.writeWakeCh:
+				continue
+			}
+		}
+		batch := mc.writeQueue[0]
+		if len(mc.writeQueue) == 1 {
+			mc.writeQueue = nil
+		} else {
+			mc.writeQueue = mc.writeQueue[1:]
+		}
+		for _, ch := range batch.chunks {
+			mc.writeQueueBytes -= len(ch)
+		}
+		if mc.writeQueueBytes < 0 {
+			mc.writeQueueBytes = 0
+		}
+		mc.writingNow = true
+		mc.writeMu.Unlock()
+
+		var writeFailed bool
+		for _, ch := range batch.chunks {
+			if _, werr := mc.conn.Write(ch); werr != nil {
+				writeFailed = true
+				break
+			}
+		}
+		if writeFailed {
+			mc.writeMu.Lock()
+			mc.writingNow = false
+			mc.writeMu.Unlock()
+			m.removeIfMatch(mc.id, mc)
+			return
+		}
+		if batch.delivered > 0 && batch.ackSeq > 0 && mc.ackTracker != nil {
+			mc.ackTracker.OnDelivered(batch.ackSeq, batch.delivered)
+		}
+		if batch.closeAfter {
+			mc.writeMu.Lock()
+			mc.writingNow = false
+			mc.writeMu.Unlock()
+			m.removeIfMatch(mc.id, mc)
+			return
+		}
+	}
+}
+
 func (m *meshTCPManager) retransmitWatchdog(mc *managedMeshTCPConn) {
-	ticker := time.NewTicker(1 * time.Second)
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	lastReplay := time.Time{}
+	lastAckSeen := uint64(0)
+	rto := 1500 * time.Millisecond
 	for {
 		select {
 		case <-mc.txWin.ClosedCh():
@@ -3886,9 +3976,17 @@ func (m *meshTCPManager) retransmitWatchdog(mc *managedMeshTCPConn) {
 		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
+			curAck := mc.txWin.AckedSeq()
+			if curAck > lastAckSeen {
+				lastAckSeen = curAck
+				rto = 1500 * time.Millisecond
+			}
 			age := mc.txWin.OldestUnackedAge()
-			if age >= 1500*time.Millisecond && (lastReplay.IsZero() || time.Since(lastReplay) >= 1500*time.Millisecond) {
+			if age >= rto && (lastReplay.IsZero() || time.Since(lastReplay) >= rto) {
 				lastReplay = time.Now()
+				if rto < 12*time.Second {
+					rto *= 2
+				}
 				mc.writeMu.Lock()
 				ackSeq := mc.reorder.AckedSeq()
 				mc.writeMu.Unlock()
@@ -3981,6 +4079,7 @@ func (m *meshTCPManager) WriteSeqBytes(streamID string, seq uint64, raw []byte) 
 		delivered     int
 		shouldClose   bool
 		hasPendingGap bool
+		enqueued      bool
 	)
 	mc.writeMu.Lock()
 	chunks, err := mc.reorder.Push(seq, raw)
@@ -3992,23 +4091,32 @@ func (m *meshTCPManager) WriteSeqBytes(streamID string, seq uint64, raw []byte) 
 	hasPendingGap = mc.reorder.HasPending()
 	delivered = len(chunks)
 	ackSeq = mc.reorder.AckedSeq()
-	for _, ch := range chunks {
-		if _, werr := mc.conn.Write(ch); werr != nil {
-			mc.writeMu.Unlock()
-			return werr
-		}
-	}
 	if mc.remoteClosePending && mc.reorder.IsComplete() {
 		shouldClose = true
 	}
+	if delivered > 0 || shouldClose {
+		addedBytes := 0
+		for _, ch := range chunks {
+			addedBytes += len(ch)
+		}
+		if mc.writeQueueBytes+addedBytes > (16 << 20) {
+			mc.writeMu.Unlock()
+			m.removeIfMatch(streamID, mc)
+			return errors.New("tcp stream inbound write queue limit exceeded")
+		}
+		mc.writeQueueBytes += addedBytes
+		mc.writeQueue = append(mc.writeQueue, tcpQueuedWriteBatch{
+			chunks:     chunks,
+			ackSeq:     ackSeq,
+			delivered:  delivered,
+			closeAfter: shouldClose,
+		})
+		enqueued = true
+	}
 	mc.writeMu.Unlock()
 
-	if delivered > 0 && ackSeq > 0 && mc.ackTracker != nil {
-		mc.ackTracker.OnDelivered(ackSeq, delivered)
-	}
-	if shouldClose {
-		m.removeIfMatch(streamID, mc)
-		return nil
+	if enqueued {
+		mc.notifyWrite()
 	}
 	if hasPendingGap && len(chunks) == 0 && len(raw) > 0 && seq > 0 {
 		time.AfterFunc(16*time.Second, func() {
@@ -4053,13 +4161,21 @@ func (m *meshTCPManager) HandleRemoteClose(streamID string, finalSeq uint64) {
 	if !ok || mc == nil {
 		return
 	}
+	var queuedClose bool
 	mc.writeMu.Lock()
 	mc.reorder.SetFinalSeq(finalSeq)
 	complete := mc.reorder.IsComplete()
 	if !complete {
 		mc.remoteClosePending = true
+	} else if len(mc.writeQueue) > 0 || mc.writingNow {
+		mc.writeQueue = append(mc.writeQueue, tcpQueuedWriteBatch{closeAfter: true})
+		queuedClose = true
 	}
 	mc.writeMu.Unlock()
+	if queuedClose {
+		mc.notifyWrite()
+		return
+	}
 	if complete {
 		m.removeIfMatch(streamID, mc)
 		return
@@ -4112,6 +4228,7 @@ func (m *meshTCPManager) removeIfMatch(streamID string, target *managedMeshTCPCo
 	}
 	m.mu.Unlock()
 	if ok && cur != nil {
+		cur.stopWriteQueue()
 		if cur.ackTracker != nil {
 			cur.ackTracker.Stop()
 		}
@@ -4135,6 +4252,7 @@ func (m *meshTCPManager) CloseAll() {
 	}
 	m.mu.Unlock()
 	for _, mc := range all {
+		mc.stopWriteQueue()
 		if mc.ackTracker != nil {
 			mc.ackTracker.Stop()
 		}
