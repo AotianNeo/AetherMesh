@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	"aethermesh/internal/agent"
 	"aethermesh/internal/config"
 	"aethermesh/internal/executor"
@@ -48,6 +51,7 @@ func desktopUICapabilities() map[string]bool {
 	return map[string]bool{
 		"terminal_ws":     true,
 		"remote_desktop":  true,
+		"file_transfer":   true,
 		"daemon_service":  true,
 		"dock_replay":     true,
 		"tun_desktop":     true,
@@ -203,9 +207,11 @@ type appState struct {
 	agentExit    string
 	meshTUN      *tun.MeshTUN
 	tunIface     string
-	ptyMgr       *ptyManager
-	desktopView  *desktopViewer
-	statusText   string
+	ptyMgr                *ptyManager
+	desktopView           *desktopViewer
+	desktopBridge         *guiDesktopBridge
+	desktopClientOverride guiDesktopMeshClient
+	statusText            string
 	nodeID       string
 	routeID      string
 	virtualIP    string
@@ -225,9 +231,10 @@ func newAppState(cfg guiConfig) *appState {
 		sessionToken: generateSessionToken(),
 		agentListen:  cfg.AgentListen,
 		agentExit:    cfg.AgentExit,
-		ptyMgr:       newPTYManager(),
-		desktopView:  newDesktopViewer(),
-		statusText:   "未连接 — 请在设置中填写 UserKey 后连接",
+		ptyMgr:        newPTYManager(),
+		desktopView:   newDesktopViewer(),
+		desktopBridge: newGUIDesktopBridge(),
+		statusText:    "未连接 — 请在设置中填写 UserKey 后连接",
 	}
 }
 
@@ -345,6 +352,7 @@ func (s *appState) disconnectMesh() {
 	cancel := s.nodeCancel
 	node := s.node
 	pm := s.ptyMgr
+	db := s.desktopBridge
 	s.nodeCancel = nil
 	s.node = nil
 	s.nodeID = ""
@@ -353,6 +361,9 @@ func (s *appState) disconnectMesh() {
 	s.statusText = "已断开连接"
 	s.mu.Unlock()
 
+	if db != nil {
+		db.CloseAll()
+	}
 	if pm != nil {
 		pm.DetachAll()
 	}
@@ -665,57 +676,17 @@ func (s *appState) routes() http.Handler {
 			InsecureSkipVerify: true, // Origin strictly checked above via isSameOrigin
 		})
 	}
-	mux.HandleFunc("/api/desktop/start", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
-			return
-		}
-		var req struct {
-			Target   string `json:"target"`
-			FPS      int    `json:"fps"`
-			Quality  int    `json:"quality"`
-			MaxWidth int    `json:"max_width"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-			return
-		}
-		s.mu.Lock()
-		node := s.node
-		s.mu.Unlock()
-		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
-		defer cancel()
-		resp, err := s.desktopView.Start(ctx, node, req.Target, req.FPS, req.Quality, req.MaxWidth)
-		if err != nil {
-			writeJSON(w, 200, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"session": resp})
-	})
-
-	mux.HandleFunc("/api/desktop/stop", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
-			return
-		}
-		var req struct {
-			Target string `json:"target"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		s.mu.Lock()
-		node := s.node
-		s.mu.Unlock()
-		s.desktopView.Stop(node, req.Target)
-		writeJSON(w, 200, map[string]any{"ok": true})
-	})
-
+	mux.HandleFunc("/api/desktop/start", s.handleDesktopStart)
+	mux.HandleFunc("/api/desktop/stop", s.handleDesktopStop)
+	mux.HandleFunc("/api/desktop/input", s.handleDesktopInput)
 	mux.HandleFunc("/api/desktop/ws", func(w http.ResponseWriter, r *http.Request) {
-		s.desktopView.handleWS(w, r, acceptWS, func() *mesh.Node {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			return s.node
-		})
+		s.handleDesktopWS(w, r, acceptWS)
 	})
+	mux.HandleFunc("/api/desktop/clipboard", s.handleDesktopClipboard)
+	mux.HandleFunc("/api/desktop/action", s.handleDesktopAction)
+	mux.HandleFunc("/api/files/list", s.handleFilesList)
+	mux.HandleFunc("/api/files/read", s.handleFilesRead)
+	mux.HandleFunc("/api/files/write", s.handleFilesWrite)
 
 	mux.HandleFunc("/api/pty/ws", func(w http.ResponseWriter, r *http.Request) {
 		tabID := r.URL.Query().Get("id")
@@ -1245,6 +1216,11 @@ func (s *appState) routes() http.Handler {
 				if tok == "" {
 					tok = r.URL.Query().Get("token")
 				}
+				if tok == "" {
+					if c, err := r.Cookie("aether_token"); err == nil {
+						tok = c.Value
+					}
+				}
 				if !s.validSessionToken(tok) {
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
@@ -1377,4 +1353,859 @@ func probeLocalUIHealthy(addr string) bool {
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
+}
+
+const (
+	guiDesktopClipboardMaxBytes = 30 * 1024
+	guiDesktopFileWriteMaxBytes = 16 * 1024 * 1024
+	guiDesktopSmallBodyMaxBytes = 1 * 1024 * 1024
+	guiDesktopWriteBodyMaxBytes = 24 * 1024 * 1024
+	guiDesktopWSFrameQueueMax   = 3
+	guiDesktopWSWriteTimeout    = 5 * time.Second
+
+	guiMethodDesktopClipboard = "desktop_clipboard"
+	guiMethodDesktopAction    = "desktop_action"
+)
+
+type guiDesktopMeshClient interface {
+	Call(ctx context.Context, dstNodeID, method string, params any, out any) ([]string, error)
+	SendEvent(ctx context.Context, dstNodeID, method string, params any) error
+	SubscribeEvents(key string, fn func(mesh.Packet)) func()
+}
+
+type guiDesktopStartHTTPRequest struct {
+	Target     string `json:"target"`
+	FPS        int    `json:"fps,omitempty"`
+	Quality    int    `json:"quality,omitempty"`
+	MaxWidth   int    `json:"max_width,omitempty"`
+	ViewOnly   bool   `json:"view_only,omitempty"`
+	ShowCursor *bool  `json:"show_cursor,omitempty"`
+}
+
+type guiWireDesktopStartRequest struct {
+	FPS        int   `json:"fps,omitempty"`
+	Quality    int   `json:"quality,omitempty"`
+	MaxWidth   int   `json:"max_width,omitempty"`
+	ViewOnly   bool  `json:"view_only,omitempty"`
+	ShowCursor *bool `json:"show_cursor,omitempty"`
+}
+
+type guiWireDesktopStartResponse struct {
+	SessionID string `json:"session_id"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	ViewOnly  *bool  `json:"view_only,omitempty"`
+}
+
+type guiWireDesktopStopRequest struct {
+	SessionID string `json:"session_id,omitempty"`
+}
+
+type guiDesktopInputPayload struct {
+	Target    string   `json:"target,omitempty"`
+	SessionID string   `json:"session_id,omitempty"`
+	Kind      string   `json:"kind"`
+	X         float64  `json:"x,omitempty"`
+	Y         float64  `json:"y,omitempty"`
+	DX        float64  `json:"dx,omitempty"`
+	DY        float64  `json:"dy,omitempty"`
+	Button    int      `json:"button,omitempty"`
+	DeltaX    int      `json:"delta_x,omitempty"`
+	DeltaY    int      `json:"delta_y,omitempty"`
+	Key       string   `json:"key,omitempty"`
+	Code      string   `json:"code,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Modifiers []string `json:"modifiers,omitempty"`
+	Combo     string   `json:"combo,omitempty"`
+	Pressed   bool     `json:"pressed,omitempty"`
+}
+
+type guiWireDesktopInputEvent struct {
+	SessionID string   `json:"session_id,omitempty"`
+	Kind      string   `json:"kind"`
+	X         float64  `json:"x,omitempty"`
+	Y         float64  `json:"y,omitempty"`
+	DX        float64  `json:"dx,omitempty"`
+	DY        float64  `json:"dy,omitempty"`
+	Button    int      `json:"button,omitempty"`
+	DeltaX    int      `json:"delta_x,omitempty"`
+	DeltaY    int      `json:"delta_y,omitempty"`
+	Key       string   `json:"key,omitempty"`
+	Code      string   `json:"code,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Modifiers []string `json:"modifiers,omitempty"`
+	Combo     string   `json:"combo,omitempty"`
+	Pressed   bool     `json:"pressed,omitempty"`
+}
+
+type guiWireDesktopFrameEvent struct {
+	SessionID  string `json:"session_id"`
+	Seq        uint64 `json:"seq"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Format     string `json:"format"`
+	DataBase64 string `json:"data_b64"`
+	Timestamp  int64  `json:"ts"`
+}
+
+type guiWireDesktopClipboardRequest struct {
+	Op   string `json:"op"`
+	Text string `json:"text,omitempty"`
+}
+
+type guiWireDesktopClipboardResponse struct {
+	OK   bool   `json:"ok"`
+	Text string `json:"text"`
+}
+
+type guiWireDesktopActionRequest struct {
+	Action  string `json:"action"`
+	Confirm bool   `json:"confirm,omitempty"`
+}
+
+type guiWireDesktopActionResponse struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
+}
+
+type guiDesktopWSConnEntry struct {
+	target    string
+	sessionID string
+	cancel    context.CancelFunc
+}
+
+type guiWSFrameQueue struct {
+	mu     sync.Mutex
+	closed bool
+	maxLen int
+	frames [][]byte
+	notify chan struct{}
+}
+
+func newGUIWSFrameQueue(maxLen int) *guiWSFrameQueue {
+	if maxLen <= 0 {
+		maxLen = 2
+	}
+	return &guiWSFrameQueue{
+		maxLen: maxLen,
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (q *guiWSFrameQueue) push(frame []byte) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	for len(q.frames) >= q.maxLen {
+		q.frames[0] = nil
+		q.frames = q.frames[1:]
+	}
+	q.frames = append(q.frames, frame)
+	q.mu.Unlock()
+
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *guiWSFrameQueue) pop(ctx context.Context) ([]byte, bool) {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return nil, false
+		}
+		if len(q.frames) > 0 {
+			frame := q.frames[0]
+			q.frames[0] = nil
+			q.frames = q.frames[1:]
+			q.mu.Unlock()
+			return frame, true
+		}
+		q.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-q.notify:
+		}
+	}
+}
+
+func (q *guiWSFrameQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	for i := range q.frames {
+		q.frames[i] = nil
+	}
+	q.frames = nil
+	q.mu.Unlock()
+}
+
+type guiDesktopBridge struct {
+	mu         sync.Mutex
+	lastTarget string
+	sessions   map[string]string
+	wsConns    map[string]*guiDesktopWSConnEntry
+}
+
+func newGUIDesktopBridge() *guiDesktopBridge {
+	return &guiDesktopBridge{
+		sessions: make(map[string]string),
+		wsConns:  make(map[string]*guiDesktopWSConnEntry),
+	}
+}
+
+func (b *guiDesktopBridge) recordSession(target, sessionID string) {
+	b.mu.Lock()
+	b.lastTarget = target
+	if sessionID != "" {
+		b.sessions[target] = sessionID
+	}
+	b.mu.Unlock()
+}
+
+func (b *guiDesktopBridge) resolveTargetAndSession(target, sessionID string) (string, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if target == "" {
+		target = b.lastTarget
+	}
+	if sessionID == "" && target != "" {
+		sessionID = b.sessions[target]
+	}
+	return target, sessionID
+}
+
+func (b *guiDesktopBridge) clearAndCancelTarget(target, sessionID string) (string, string) {
+	b.mu.Lock()
+	if target == "" {
+		target = b.lastTarget
+	}
+	if sessionID == "" && target != "" {
+		sessionID = b.sessions[target]
+	}
+	if target != "" {
+		delete(b.sessions, target)
+		if b.lastTarget == target {
+			b.lastTarget = ""
+		}
+	}
+	var cancels []context.CancelFunc
+	for id, entry := range b.wsConns {
+		if (target != "" && entry.target == target) || (sessionID != "" && entry.sessionID == sessionID) || (target == "" && sessionID == "") {
+			cancels = append(cancels, entry.cancel)
+			delete(b.wsConns, id)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return target, sessionID
+}
+
+func (b *guiDesktopBridge) registerWS(id, target, sessionID string, cancel context.CancelFunc) {
+	b.mu.Lock()
+	b.wsConns[id] = &guiDesktopWSConnEntry{
+		target:    target,
+		sessionID: sessionID,
+		cancel:    cancel,
+	}
+	b.mu.Unlock()
+}
+
+func (b *guiDesktopBridge) unregisterWS(id string) {
+	b.mu.Lock()
+	delete(b.wsConns, id)
+	b.mu.Unlock()
+}
+
+func (b *guiDesktopBridge) CloseAll() {
+	b.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(b.wsConns))
+	for id, entry := range b.wsConns {
+		cancels = append(cancels, entry.cancel)
+		delete(b.wsConns, id)
+	}
+	b.sessions = make(map[string]string)
+	b.lastTarget = ""
+	b.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (s *appState) activeDesktopClient() guiDesktopMeshClient {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.desktopClientOverride != nil {
+		return s.desktopClientOverride
+	}
+	if s.node == nil {
+		return nil
+	}
+	return s.node
+}
+
+func decodeGUIJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, allowEmpty bool) bool {
+	if maxBytes <= 0 {
+		maxBytes = guiDesktopSmallBodyMaxBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return true
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return false
+	}
+	return true
+}
+
+func toGUIWireDesktopInput(req guiDesktopInputPayload, sessionID string) guiWireDesktopInputEvent {
+	return guiWireDesktopInputEvent{
+		SessionID: sessionID,
+		Kind:      strings.TrimSpace(req.Kind),
+		X:         req.X,
+		Y:         req.Y,
+		DX:        req.DX,
+		DY:        req.DY,
+		Button:    req.Button,
+		DeltaX:    req.DeltaX,
+		DeltaY:    req.DeltaY,
+		Key:       req.Key,
+		Code:      req.Code,
+		Text:      req.Text,
+		Modifiers: append([]string(nil), req.Modifiers...),
+		Combo:     req.Combo,
+		Pressed:   req.Pressed,
+	}
+}
+
+func (s *appState) handleDesktopStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req guiDesktopStartHTTPRequest
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target is required"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	var out guiWireDesktopStartResponse
+	via, err := client.Call(ctx, target, protocol.MethodDesktopStart, guiWireDesktopStartRequest{
+		FPS:        req.FPS,
+		Quality:    req.Quality,
+		MaxWidth:   req.MaxWidth,
+		ViewOnly:   req.ViewOnly,
+		ShowCursor: req.ShowCursor,
+	}, &out)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	viewOnly := req.ViewOnly
+	if out.ViewOnly != nil {
+		viewOnly = *out.ViewOnly
+	}
+	s.desktopBridge.recordSession(target, out.SessionID)
+	sessPayload := map[string]any{
+		"session_id": out.SessionID,
+		"width":      out.Width,
+		"height":     out.Height,
+		"view_only":  viewOnly,
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"session_id": out.SessionID,
+		"width":      out.Width,
+		"height":     out.Height,
+		"view_only":  viewOnly,
+		"via":        via,
+		"session":    sessPayload,
+	})
+}
+
+func (s *appState) handleDesktopStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target    string `json:"target"`
+		SessionID string `json:"session_id"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, true) {
+		return
+	}
+	target, sessionID := s.desktopBridge.clearAndCancelTarget(strings.TrimSpace(req.Target), strings.TrimSpace(req.SessionID))
+	client := s.activeDesktopClient()
+	if client != nil && target != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		var dummy map[string]any
+		_, _ = client.Call(ctx, target, protocol.MethodDesktopStop, guiWireDesktopStopRequest{SessionID: sessionID}, &dummy)
+		cancel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"stopped": true,
+	})
+}
+
+func (s *appState) handleDesktopInput(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req guiDesktopInputPayload
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target, sessionID := s.desktopBridge.resolveTargetAndSession(strings.TrimSpace(req.Target), strings.TrimSpace(req.SessionID))
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target is required"})
+		return
+	}
+	if strings.TrimSpace(req.Kind) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "kind is required"})
+		return
+	}
+	if len(req.Text) > guiDesktopClipboardMaxBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "input text exceeds 30 KiB limit"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := client.SendEvent(ctx, target, protocol.EventDesktopInput, toGUIWireDesktopInput(req, sessionID)); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *appState) handleDesktopWS(w http.ResponseWriter, r *http.Request, accept func(http.ResponseWriter, *http.Request) (*websocket.Conn, error)) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	if r.Header.Get("Origin") == "" || !isSameOrigin(r, s.listenPort) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	target, sessionID := s.desktopBridge.resolveTargetAndSession(
+		strings.TrimSpace(r.URL.Query().Get("target")),
+		strings.TrimSpace(r.URL.Query().Get("session_id")),
+	)
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	conn, err := accept(w, r)
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(1 << 20)
+
+	ctx, cancel := context.WithCancel(r.Context())
+	wsID := uuid.NewString()[:8]
+	s.desktopBridge.registerWS(wsID, target, sessionID, cancel)
+
+	var srcMu sync.Mutex
+	var lastFrameSrc string
+
+	queue := newGUIWSFrameQueue(guiDesktopWSFrameQueueMax)
+	unsub := client.SubscribeEvents("desktop-ws:"+wsID, func(pkt mesh.Packet) {
+		if pkt.Envelope.Method != protocol.EventDesktopFrame {
+			return
+		}
+		var ev guiWireDesktopFrameEvent
+		if json.Unmarshal(pkt.Envelope.Params, &ev) != nil {
+			return
+		}
+		if sessionID != "" && ev.SessionID != sessionID {
+			return
+		}
+		if ev.DataBase64 == "" {
+			return
+		}
+		if ev.Format == "" {
+			ev.Format = "jpeg"
+		}
+		if pkt.Src != "" {
+			srcMu.Lock()
+			lastFrameSrc = pkt.Src
+			srcMu.Unlock()
+		}
+		rawJSON, merr := json.Marshal(ev)
+		if merr != nil {
+			return
+		}
+		queue.push(rawJSON)
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			frame, ok := queue.pop(ctx)
+			if !ok {
+				return
+			}
+			wCtx, wCancel := context.WithTimeout(ctx, guiDesktopWSWriteTimeout)
+			wErr := conn.Write(wCtx, websocket.MessageText, frame)
+			wCancel()
+			if wErr != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+
+	defer func() {
+		cancel()
+		queue.close()
+		if unsub != nil {
+			unsub()
+		}
+		s.desktopBridge.unregisterWS(wsID)
+		_ = conn.CloseNow()
+		wg.Wait()
+	}()
+
+	for {
+		_, msg, rerr := conn.Read(ctx)
+		if rerr != nil {
+			return
+		}
+		var ev guiDesktopInputPayload
+		if json.Unmarshal(msg, &ev) != nil {
+			continue
+		}
+		if strings.TrimSpace(ev.Kind) == "" || len(ev.Text) > guiDesktopClipboardMaxBytes {
+			continue
+		}
+		evTarget := strings.TrimSpace(ev.Target)
+		evSID := strings.TrimSpace(ev.SessionID)
+		if evTarget == "" || evSID == "" {
+			fallbackTarget, fallbackSID := s.desktopBridge.resolveTargetAndSession(target, sessionID)
+			if evTarget == "" {
+				evTarget = fallbackTarget
+			}
+			if evTarget == "" {
+				srcMu.Lock()
+				evTarget = lastFrameSrc
+				srcMu.Unlock()
+			}
+			if evSID == "" {
+				evSID = fallbackSID
+			}
+		}
+		if evTarget == "" {
+			continue
+		}
+		c := s.activeDesktopClient()
+		if c == nil {
+			continue
+		}
+		sendCtx, sendCancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = c.SendEvent(sendCtx, evTarget, protocol.EventDesktopInput, toGUIWireDesktopInput(ev, evSID))
+		sendCancel()
+	}
+}
+
+func (s *appState) handleDesktopClipboard(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+		Op     string `json:"op"`
+		Text   string `json:"text"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target is required"})
+		return
+	}
+	op := strings.ToLower(strings.TrimSpace(req.Op))
+	if op != "get" && op != "set" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "op must be get or set"})
+		return
+	}
+	if len(req.Text) > guiDesktopClipboardMaxBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "clipboard text exceeds 30 KiB limit"})
+		return
+	}
+	text := req.Text
+	if op == "get" {
+		text = ""
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	var out guiWireDesktopClipboardResponse
+	via, err := client.Call(ctx, target, guiMethodDesktopClipboard, guiWireDesktopClipboardRequest{
+		Op:   op,
+		Text: text,
+	}, &out)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   out.OK,
+		"text": out.Text,
+		"via":  via,
+	})
+}
+
+func (s *appState) handleDesktopAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target  string `json:"target"`
+		Action  string `json:"action"`
+		Confirm bool   `json:"confirm"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target is required"})
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "action is required"})
+		return
+	}
+	if (action == "reboot" || action == "shutdown") && !req.Confirm {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reboot and shutdown require confirm=true"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	var out guiWireDesktopActionResponse
+	via, err := client.Call(ctx, target, guiMethodDesktopAction, guiWireDesktopActionRequest{
+		Action:  action,
+		Confirm: req.Confirm,
+	}, &out)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      out.OK,
+		"message": out.Message,
+		"via":     via,
+	})
+}
+
+func (s *appState) handleFilesList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+		Path   string `json:"path"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target is required"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	var out protocol.FileListResponse
+	via, err := client.Call(ctx, target, protocol.MethodFileList, protocol.FileListRequest{
+		Path: req.Path,
+	}, &out)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	entries := out.Entries
+	if entries == nil {
+		entries = []protocol.FileEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":    out.Path,
+		"entries": entries,
+		"via":     via,
+	})
+}
+
+func (s *appState) handleFilesRead(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target   string `json:"target"`
+		Path     string `json:"path"`
+		MaxBytes int    `json:"max_bytes,omitempty"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target is required"})
+		return
+	}
+	if strings.TrimSpace(req.Path) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "path is required"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	var out protocol.FileReadResponse
+	via, err := client.Call(ctx, target, protocol.MethodFileRead, protocol.FileReadRequest{
+		Path:     req.Path,
+		MaxBytes: req.MaxBytes,
+	}, &out)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":           out.Path,
+		"size":           out.Size,
+		"truncated":      out.Truncated,
+		"content_base64": out.ContentBase64,
+		"via":            via,
+	})
+}
+
+func (s *appState) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target        string `json:"target"`
+		Path          string `json:"path"`
+		ContentBase64 string `json:"content_base64"`
+		DataB64       string `json:"data_b64"`
+		CreateDirs    bool   `json:"create_dirs,omitempty"`
+		Append        bool   `json:"append,omitempty"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopWriteBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target is required"})
+		return
+	}
+	if strings.TrimSpace(req.Path) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "path is required"})
+		return
+	}
+	b64 := strings.TrimSpace(req.ContentBase64)
+	if b64 == "" {
+		b64 = strings.TrimSpace(req.DataB64)
+	}
+	maxEncodedLen := base64.StdEncoding.EncodedLen(guiDesktopFileWriteMaxBytes)
+	if len(b64) > maxEncodedLen {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file write payload exceeds 16 MiB limit"})
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid base64 content: " + err.Error()})
+		return
+	}
+	if len(raw) > guiDesktopFileWriteMaxBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file write payload exceeds 16 MiB limit"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	var out protocol.FileWriteResponse
+	via, err := client.Call(ctx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
+		Path:          req.Path,
+		ContentBase64: b64,
+		CreateDirs:    req.CreateDirs,
+		Append:        req.Append,
+	}, &out)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"path":          out.Path,
+		"written":       out.BytesWritten,
+		"bytes_written": out.BytesWritten,
+		"via":           via,
+	})
 }
