@@ -61,14 +61,189 @@
 
   let topoCtrl = null;
   let termCtrl = null;
-  let desktopWS = null;
-  let desktopActive = false;
-  let desktopMoveAt = 0;
+  let desktopCtrl = null;
+  let themeMode = safeLocalGet('aether_theme_mode', 'auto');
+  let uiLang = safeLocalGet('aether_lang', 'zh');
+  if (themeMode !== 'auto' && themeMode !== 'light' && themeMode !== 'dark') themeMode = 'auto';
+  if (uiLang !== 'zh' && uiLang !== 'en') uiLang = 'zh';
   let brandAnimRaf = 0;
   let toastTimer = null;
   let refreshInFlight = false;
 
   const $ = id => document.getElementById(id);
+
+  function safeLocalGet(key, fallback) {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        const v = localStorage.getItem(key);
+        return v === null ? fallback : v;
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  function safeLocalSet(key, val) {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        localStorage.setItem(key, String(val));
+      }
+    } catch (_) {}
+  }
+
+  const UI_I18N = {
+    zh: {
+      nav_overview: '总览与隧道',
+      nav_topology: '设备与拓扑',
+      nav_console: '终端与命令',
+      nav_desktop: '远程桌面',
+      nav_chat: '端到端聊天',
+      nav_settings: '账号与设置',
+      mob_overview: '总览/VPN',
+      mob_topology: '设备与拓扑',
+      mob_console: '终端与命令',
+      mob_chat_settings: '消息与设置',
+      title_overview_vpn: '系统 VPN 隧道',
+      sub_terminal: '交互终端',
+      sub_desktop: '远程桌面',
+      sub_chat: '加密消息',
+      sub_settings: '账号与设置',
+      lbl_target: '目标',
+      btn_start_control: '开始控制',
+      btn_view_only: '只看模式',
+      btn_file_transfer: '文件传输',
+      btn_fullscreen: '全屏',
+      pref_title: '外观主题与界面语言',
+      pref_theme: '外观模式',
+      pref_lang: '界面语言',
+      theme_auto: '跟随系统',
+      theme_light: '浅色',
+      theme_dark: '深色',
+      theme_btn_auto: '◐ 自动',
+      theme_btn_light: '☀ 浅色',
+      theme_btn_dark: '☾ 深色',
+      lang_btn: '中',
+      act_desktop: '远程桌面',
+      act_view_only: '只看模式',
+      act_files: '文件传输',
+      act_term: '终端',
+      act_more: '更多',
+      owner_self: '自有设备',
+      owner_friend: '好友'
+    },
+    en: {
+      nav_overview: 'Overview & Tunnel',
+      nav_topology: 'Devices & Mesh',
+      nav_console: 'Terminal & Exec',
+      nav_desktop: 'Remote Desktop',
+      nav_chat: 'Encrypted Chat',
+      nav_settings: 'Account & Settings',
+      mob_overview: 'Overview/VPN',
+      mob_topology: 'Devices',
+      mob_console: 'Terminal',
+      mob_chat_settings: 'Chat & Settings',
+      title_overview_vpn: 'System VPN Tunnel',
+      sub_terminal: 'Terminal',
+      sub_desktop: 'Remote Desktop',
+      sub_chat: 'Encrypted Chat',
+      sub_settings: 'Settings',
+      lbl_target: 'Target',
+      btn_start_control: 'Control Now',
+      btn_view_only: 'View Only',
+      btn_file_transfer: 'Files',
+      btn_fullscreen: 'Fullscreen',
+      pref_title: 'Appearance & Language',
+      pref_theme: 'Theme Mode',
+      pref_lang: 'Language',
+      theme_auto: 'System',
+      theme_light: 'Light',
+      theme_dark: 'Dark',
+      theme_btn_auto: '◐ Auto',
+      theme_btn_light: '☀ Light',
+      theme_btn_dark: '☾ Dark',
+      lang_btn: 'EN',
+      act_desktop: 'Desktop',
+      act_view_only: 'View Only',
+      act_files: 'Files',
+      act_term: 'Terminal',
+      act_more: 'More',
+      owner_self: 'My Device',
+      owner_friend: 'Contact'
+    }
+  };
+
+  function tr(key) {
+    const dict = UI_I18N[uiLang] || UI_I18N.zh;
+    return dict[key] || UI_I18N.zh[key] || key;
+  }
+
+  function canRemoteDesktop() {
+    return Boolean((state.caps && state.caps.remote_desktop) || state.profile === 'mobile' || state.profile === 'desktop');
+  }
+
+  function canFileTransfer() {
+    return Boolean((state.caps && state.caps.file_transfer) || canRemoteDesktop());
+  }
+
+  function resolveEffectiveTheme(mode, profile) {
+    if (mode === 'light' || mode === 'dark') return mode;
+    let sysDark = false;
+    let sysLight = false;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        sysDark = Boolean(window.matchMedia('(prefers-color-scheme: dark)').matches);
+        sysLight = Boolean(window.matchMedia('(prefers-color-scheme: light)').matches);
+      } catch (_) {}
+    }
+    if (profile === 'mobile') {
+      return sysLight ? 'light' : 'dark';
+    }
+    return sysDark ? 'dark' : 'light';
+  }
+
+  function applyTheme(nextMode, persist) {
+    if (nextMode === 'auto' || nextMode === 'light' || nextMode === 'dark') {
+      themeMode = nextMode;
+      if (persist) safeLocalSet('aether_theme_mode', themeMode);
+    }
+    const profile = state.profile || 'desktop';
+    const effective = resolveEffectiveTheme(themeMode, profile);
+    document.documentElement.dataset.theme = effective;
+
+    document.querySelectorAll('#themeModeGroup [data-theme-opt]').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-theme-opt') === themeMode);
+    });
+    const topBtn = $('topbarThemeBtn');
+    if (topBtn) {
+      topBtn.textContent = tr('theme_btn_' + themeMode);
+    }
+    if (topoCtrl && typeof topoCtrl.update === 'function') {
+      topoCtrl.update(state);
+    }
+  }
+
+  function applyLanguage(nextLang, persist) {
+    if (nextLang === 'zh' || nextLang === 'en') {
+      uiLang = nextLang;
+      if (persist) safeLocalSet('aether_lang', uiLang);
+    }
+    document.documentElement.lang = uiLang === 'en' ? 'en' : 'zh-CN';
+    document.querySelectorAll('[data-i18n]').forEach(el => {
+      const k = el.getAttribute('data-i18n');
+      if (k) el.textContent = tr(k);
+    });
+    if ($('themeOptAuto')) $('themeOptAuto').textContent = tr('theme_auto');
+    if ($('themeOptLight')) $('themeOptLight').textContent = tr('theme_light');
+    if ($('themeOptDark')) $('themeOptDark').textContent = tr('theme_dark');
+    if ($('topbarThemeBtn')) $('topbarThemeBtn').textContent = tr('theme_btn_' + themeMode);
+    if ($('topbarLangBtn')) $('topbarLangBtn').textContent = tr('lang_btn');
+    document.querySelectorAll('#langModeGroup [data-lang-opt]').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-lang-opt') === uiLang);
+    });
+    if (desktopCtrl && typeof desktopCtrl.setLang === 'function') {
+      desktopCtrl.setLang(uiLang);
+    }
+    updateNavIndicators();
+  }
 
   function errMsg(err) {
     if (!err) return '未知错误';
@@ -223,11 +398,13 @@
     const profile = state.profile || 'desktop';
     const caps = state.caps || {};
     document.body.dataset.profile = profile;
-    document.documentElement.dataset.theme = profile === 'mobile' ? 'dark' : 'light';
+    applyTheme(themeMode, false);
 
     document.querySelectorAll('[data-cap]').forEach(el => {
       const cap = el.getAttribute('data-cap');
-      const allowed = Boolean(caps[cap]);
+      let allowed = Boolean(caps[cap]);
+      if (cap === 'remote_desktop') allowed = canRemoteDesktop();
+      else if (cap === 'file_transfer') allowed = canFileTransfer();
       el.classList.toggle('cap-hidden', !allowed);
     });
 
@@ -236,7 +413,7 @@
       mobileToolsCard.classList.toggle('cap-hidden', !(caps.bootstrap_seeds || caps.termux_wizard));
     }
 
-    if (currentTab === 'desktop' && !caps.remote_desktop) {
+    if (currentTab === 'desktop' && !canRemoteDesktop()) {
       switchTab('overview');
     }
     if (currentTab === 'chat' && !caps.chat) {
@@ -263,12 +440,12 @@
     });
 
     const titleMap = {
-      overview: state.caps.mobile_vpn ? '系统 VPN 隧道' : '总览与隧道',
-      topology: '设备与拓扑',
-      console: '终端与命令',
-      desktop: '远程桌面',
-      chat: '端到端消息',
-      settings: '账号与设置'
+      overview: state.caps.mobile_vpn ? tr('title_overview_vpn') : tr('nav_overview'),
+      topology: tr('nav_topology'),
+      console: tr('nav_console'),
+      desktop: tr('nav_desktop'),
+      chat: tr('nav_chat'),
+      settings: tr('nav_settings')
     };
     const mTitle = $('topbarMobileTitle');
     if (mTitle) mTitle.textContent = titleMap[currentTab] || 'AetherMesh';
@@ -276,7 +453,7 @@
 
   function switchTab(name) {
     if (!name) return;
-    if (name === 'desktop' && !state.caps.remote_desktop) name = 'overview';
+    if (name === 'desktop' && !canRemoteDesktop()) name = 'overview';
     if (name === 'chat' || name === 'settings') {
       lastChatSettingsTab = name;
     }
@@ -307,6 +484,10 @@
           syncAndAutoAttach(selectedNode);
         }
       }, 30);
+    }
+
+    if (name === 'desktop') {
+      syncDesktopHub();
     }
 
     if (name === 'chat') {
@@ -1337,24 +1518,171 @@
       selectPeer(peer.node_id);
       toast('已设为当前目标：' + peer.node_id);
     });
+    if (canRemoteDesktop()) {
+      mkActionBtn(tr('act_desktop'), 'btn-primary', () => openRemoteDesktop(peer.node_id, { viewOnly: false }));
+      mkActionBtn(tr('act_view_only'), 'btn-ghost', () => openRemoteDesktop(peer.node_id, { viewOnly: true }));
+    }
+    if (canFileTransfer()) {
+      mkActionBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(peer.node_id));
+    }
     mkActionBtn('打开交互终端', 'btn-ghost', () => openInteractiveTerminal(peer.node_id));
     mkActionBtn('命令执行与系统详情', 'btn-ghost', () => openDeviceTool(peer));
-    if (state.caps.remote_desktop) {
-      mkActionBtn('远程桌面控制', 'btn-ghost', () => {
-        selectPeer(peer.node_id);
-        switchTab('desktop');
-      });
-    }
     if (state.caps.chat) {
       mkActionBtn('发送端到端消息', 'btn-ghost', () => openChatRoom(peer.node_id, peer.node_id));
     }
     card.appendChild(actions);
   }
 
+  function buildOSIconBadge(osName) {
+    const raw = String(osName || '').toLowerCase();
+    const wrap = document.createElement('div');
+    let cls = 'uu-os-badge';
+    if (raw.indexOf('darwin') >= 0 || raw.indexOf('mac') >= 0) cls += ' os-mac';
+    else if (raw.indexOf('win') >= 0) cls += ' os-win';
+    else if (raw.indexOf('android') >= 0 || raw.indexOf('ios') >= 0) cls += ' os-mobile';
+    else cls += ' os-linux';
+    wrap.className = cls;
+
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '20');
+    svg.setAttribute('height', '20');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.9');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+
+    if (raw.indexOf('android') >= 0 || raw.indexOf('ios') >= 0) {
+      const r = document.createElementNS(ns, 'rect');
+      r.setAttribute('x', '6'); r.setAttribute('y', '2'); r.setAttribute('width', '12'); r.setAttribute('height', '20'); r.setAttribute('rx', '2.5');
+      const l = document.createElementNS(ns, 'line');
+      l.setAttribute('x1', '10'); l.setAttribute('y1', '18'); l.setAttribute('x2', '14'); l.setAttribute('y2', '18');
+      svg.appendChild(r); svg.appendChild(l);
+    } else if (raw.indexOf('win') >= 0) {
+      [[3, 3, 8, 8], [13, 3, 8, 8], [3, 13, 8, 8], [13, 13, 8, 8]].forEach(b => {
+        const rect = document.createElementNS(ns, 'rect');
+        rect.setAttribute('x', String(b[0])); rect.setAttribute('y', String(b[1]));
+        rect.setAttribute('width', String(b[2])); rect.setAttribute('height', String(b[3])); rect.setAttribute('rx', '1.5');
+        svg.appendChild(rect);
+      });
+    } else {
+      const r = document.createElementNS(ns, 'rect');
+      r.setAttribute('x', '2'); r.setAttribute('y', '3'); r.setAttribute('width', '20'); r.setAttribute('height', '14'); r.setAttribute('rx', '2.2');
+      const l1 = document.createElementNS(ns, 'line');
+      l1.setAttribute('x1', '8'); l1.setAttribute('y1', '21'); l1.setAttribute('x2', '16'); l1.setAttribute('y2', '21');
+      const l2 = document.createElementNS(ns, 'line');
+      l2.setAttribute('x1', '12'); l2.setAttribute('y1', '17'); l2.setAttribute('x2', '12'); l2.setAttribute('y2', '21');
+      svg.appendChild(r); svg.appendChild(l1); svg.appendChild(l2);
+    }
+    wrap.appendChild(svg);
+    return wrap;
+  }
+
+  function formatLatencyBadge(p) {
+    if (p && p.rtt_ms > 0) return { cls: 'pill-green', text: Math.round(p.rtt_ms) + ' ms' };
+    if (p && p.lan) return { cls: 'pill-green', text: uiLang === 'en' ? 'LAN · <2ms' : '局域网 · <2ms' };
+    if (p && p.direct) return { cls: 'pill-green', text: uiLang === 'en' ? 'P2P · 1 hop' : '直连 · 1跳' };
+    if (p && p.hops > 0) return { cls: 'pill-amber', text: (uiLang === 'en' ? 'Relay · ' : '中继 · ') + p.hops + (uiLang === 'en' ? 'h' : '跳') };
+    return { cls: 'pill-muted', text: formatHopText(p) };
+  }
+
+  function createUUDeviceCard(p) {
+    const card = document.createElement('div');
+    card.className = 'device-card-item uu-device-card' + (p.node_id === selectedNode ? ' selected' : '');
+
+    const head = document.createElement('div');
+    head.className = 'uu-card-head';
+
+    const idWrap = document.createElement('div');
+    idWrap.className = 'uu-card-id-wrap';
+    idWrap.appendChild(buildOSIconBadge(p.os));
+
+    const titleCol = document.createElement('div');
+    titleCol.className = 'uu-card-title-col';
+    const titleRow = document.createElement('div');
+    titleRow.className = 'uu-card-title-row';
+    const dot = document.createElement('span');
+    dot.className = 'logo-dot online';
+    const title = document.createElement('div');
+    title.className = 'device-card-title';
+    title.textContent = p.node_id;
+    titleRow.appendChild(dot);
+    titleRow.appendChild(title);
+
+    const sub = document.createElement('div');
+    sub.className = 'uu-card-sub';
+    const osText = document.createElement('span');
+    osText.textContent = (p.os || '?') + ' / ' + (p.arch || '?');
+    sub.appendChild(osText);
+    if (p.virtual_ip) {
+      const vipBtn = document.createElement('button');
+      vipBtn.type = 'button';
+      vipBtn.className = 'uu-card-vip-btn';
+      vipBtn.textContent = p.virtual_ip;
+      vipBtn.title = '点击复制虚拟 IP';
+      vipBtn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        copyText(p.virtual_ip);
+      });
+      sub.appendChild(vipBtn);
+    }
+    titleCol.appendChild(titleRow);
+    titleCol.appendChild(sub);
+    idWrap.appendChild(titleCol);
+
+    const badges = document.createElement('div');
+    badges.className = 'uu-card-badges';
+    const proto = formatPeerTransport(p);
+    badges.appendChild(makePill(proto.cls, proto.label || 'Mesh', p.remote_addr || ''));
+    const lat = formatLatencyBadge(p);
+    badges.appendChild(makePill(lat.cls, lat.text));
+    head.appendChild(idWrap);
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    const meta = document.createElement('div');
+    meta.className = 'device-card-meta';
+    meta.appendChild(makePill(
+      p.friend ? (p.scope === 'control' ? 'pill-amber' : 'pill-muted') : 'pill-blue',
+      p.friend ? (p.scope === 'control' ? '单向受控' : (tr('owner_friend') + ':' + (p.scope || 'chat'))) : tr('owner_self')
+    ));
+    if (p.remote_addr) {
+      const addrEl = document.createElement('span');
+      addrEl.className = 'mono';
+      addrEl.textContent = p.remote_addr;
+      meta.appendChild(addrEl);
+    }
+    card.appendChild(meta);
+
+    const actRow = document.createElement('div');
+    actRow.className = 'uu-card-actions';
+    const mkBtn = (label, cls, handler) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-xs ' + cls;
+      b.textContent = label;
+      b.addEventListener('click', handler);
+      actRow.appendChild(b);
+    };
+    if (canRemoteDesktop()) {
+      mkBtn(tr('act_desktop'), 'btn-primary', () => openRemoteDesktop(p.node_id, { viewOnly: false }));
+      mkBtn(tr('act_view_only'), 'btn-ghost', () => openRemoteDesktop(p.node_id, { viewOnly: true }));
+    }
+    if (canFileTransfer()) {
+      mkBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(p.node_id));
+    }
+    mkBtn(tr('act_term'), 'btn-ghost', () => openInteractiveTerminal(p.node_id));
+    mkBtn(tr('act_more'), 'btn-ghost', () => openDeviceTool(p));
+    card.appendChild(actRow);
+    return card;
+  }
+
   function renderDeviceCards(peers) {
     const listEl = $('deviceCardsList');
     const countBadge = $('deviceListCountBadge');
-    if (countBadge) countBadge.textContent = peers.length + ' 台';
+    if (countBadge) countBadge.textContent = peers.length + (uiLang === 'en' ? '' : ' 台');
     if (!listEl) return;
     clearNode(listEl);
 
@@ -1369,65 +1697,7 @@
     }
 
     peers.forEach(p => {
-      const card = document.createElement('div');
-      card.className = 'device-card-item' + (p.node_id === selectedNode ? ' selected' : '');
-
-      const top = document.createElement('div');
-      top.className = 'device-card-top';
-      const title = document.createElement('div');
-      title.className = 'device-card-title';
-      title.textContent = p.node_id;
-      const proto = formatPeerTransport(p);
-      top.appendChild(title);
-      top.appendChild(makePill(proto.cls, proto.label || '在线', p.remote_addr || ''));
-      card.appendChild(top);
-
-      const meta = document.createElement('div');
-      meta.className = 'device-card-meta';
-      meta.appendChild(makePill(p.direct ? 'pill-green' : (p.hops > 0 ? 'pill-amber' : 'pill-muted'), formatHopText(p)));
-      const osEl = document.createElement('span');
-      osEl.textContent = (p.os || '?') + '/' + (p.arch || '?');
-      meta.appendChild(osEl);
-      if (p.virtual_ip) {
-        const vipEl = document.createElement('span');
-        vipEl.className = 'mono text-blue';
-        vipEl.textContent = p.virtual_ip;
-        meta.appendChild(vipEl);
-      }
-      if (p.remote_addr) {
-        const addrEl = document.createElement('span');
-        addrEl.className = 'mono';
-        addrEl.textContent = p.remote_addr;
-        meta.appendChild(addrEl);
-      }
-      if (p.friend) {
-        meta.appendChild(makePill(p.scope === 'control' ? 'pill-amber' : 'pill-muted', p.scope === 'control' ? '单向受控' : ('好友:' + (p.scope || 'chat'))));
-      }
-      card.appendChild(meta);
-
-      const actRow = document.createElement('div');
-      actRow.className = 'device-card-actions';
-      const mkBtn = (label, cls, handler) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'btn btn-xs ' + cls;
-        b.textContent = label;
-        b.addEventListener('click', handler);
-        actRow.appendChild(b);
-      };
-      mkBtn('终端', 'btn-primary', () => openInteractiveTerminal(p.node_id));
-      mkBtn('命令/详情', 'btn-ghost', () => openDeviceTool(p));
-      if (state.caps.remote_desktop) {
-        mkBtn('远控', 'btn-ghost', () => {
-          selectPeer(p.node_id);
-          switchTab('desktop');
-        });
-      }
-      if (state.caps.chat) {
-        mkBtn('私聊', 'btn-ghost', () => openChatRoom(p.node_id, p.node_id));
-      }
-      card.appendChild(actRow);
-      listEl.appendChild(card);
+      listEl.appendChild(createUUDeviceCard(p));
     });
   }
 
@@ -1724,129 +1994,85 @@
     }
   }
 
-  /* ==================== Remote Desktop Viewer ==================== */
-  function sendDesktopInput(ev) {
-    if (desktopWS && desktopWS.readyState === WebSocket.OPEN) {
-      desktopWS.send(JSON.stringify(ev));
-    }
-  }
-
-  function normCoords(canvas, e) {
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return { x: 0, y: 0 };
-    return {
-      x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
-      y: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height))
-    };
-  }
-
-  function bindDesktopCanvas() {
-    const c = $('desktopCanvas');
-    if (!c) return;
-    c.addEventListener('contextmenu', e => e.preventDefault());
-    c.addEventListener('mousemove', e => {
-      if (!desktopActive) return;
-      const now = Date.now();
-      if (now - desktopMoveAt < 30) return;
-      desktopMoveAt = now;
-      const p = normCoords(c, e);
-      sendDesktopInput({ kind: 'move', x: p.x, y: p.y });
-    });
-    c.addEventListener('mousedown', e => {
-      if (!desktopActive) return;
-      c.focus();
-      const p = normCoords(c, e);
-      sendDesktopInput({ kind: 'down', x: p.x, y: p.y, button: e.button });
-    });
-    c.addEventListener('mouseup', e => {
-      if (!desktopActive) return;
-      const p = normCoords(c, e);
-      sendDesktopInput({ kind: 'up', x: p.x, y: p.y, button: e.button });
-    });
-    c.addEventListener('wheel', e => {
-      if (!desktopActive) return;
-      e.preventDefault();
-      const p = normCoords(c, e);
-      sendDesktopInput({ kind: 'wheel', x: p.x, y: p.y, delta_y: Math.round(e.deltaY) });
-    }, { passive: false });
-    c.addEventListener('keydown', e => {
-      if (!desktopActive) return;
-      e.preventDefault();
-      sendDesktopInput({ kind: 'key', key: e.key, pressed: true });
-    });
-    c.addEventListener('keyup', e => {
-      if (!desktopActive) return;
-      e.preventDefault();
-      sendDesktopInput({ kind: 'key', key: e.key, pressed: false });
+  /* ==================== Remote Desktop Controller (AetherDesktop) ==================== */
+  function ensureDesktop() {
+    if (desktopCtrl || !window.AetherDesktop) return;
+    desktopCtrl = window.AetherDesktop.create({
+      api: API,
+      lang: uiLang,
+      onToast: toast,
+      getPeer: id => (state.peers || []).find(p => p.node_id === id) || null,
+      onClose: () => render()
     });
   }
 
-  async function toggleDesktop() {
-    const btn = $('desktopToggleBtn');
-    const dimLabel = $('desktopDimLabel');
-    if (desktopActive) {
-      desktopActive = false;
-      if (desktopWS) {
-        try { desktopWS.close(); } catch (_) {}
-        desktopWS = null;
-      }
-      try { await API.stopDesktop(selectedNode); } catch (_) {}
-      if (btn) {
-        btn.textContent = '开始控制';
-        btn.className = 'btn btn-sm btn-primary';
-      }
-      if (dimLabel) dimLabel.textContent = '已断开';
-      return;
+  function syncDesktopHub() {
+    const sel = $('desktopTargetSelect');
+    const peers = state.peers || [];
+    if (sel) {
+      const prev = sel.value;
+      clearNode(sel);
+      peers.forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p.node_id;
+        opt.textContent = p.node_id + (p.os ? ` (${p.os})` : '');
+        sel.appendChild(opt);
+      });
+      const hasOpt = val => Array.from(sel.options).some(o => o.value === val);
+      if (selectedNode && hasOpt(selectedNode)) sel.value = selectedNode;
+      else if (prev && hasOpt(prev)) sel.value = prev;
+      else if (sel.options.length > 0) sel.value = sel.options[0].value;
     }
-    if (!selectedNode) return toast('请先选择一台在线设备');
-    const fps = parseInt(($('desktopFPS') && $('desktopFPS').value) || '8', 10) || 8;
-    const quality = parseInt(($('desktopQuality') && $('desktopQuality').value) || '65', 10) || 65;
-    toast('正在请求 ' + selectedNode + ' 桌面画面...');
-    try {
-      const r = await API.startDesktop(selectedNode, { fps, quality, max_width: 1280 });
-      const canvas = $('desktopCanvas');
-      const ctx = canvas ? canvas.getContext('2d') : null;
-      const sess = r && r.session;
-      if (canvas && sess && sess.width && sess.height) {
-        canvas.width = sess.width;
-        canvas.height = sess.height;
-        if (dimLabel) dimLabel.textContent = `${sess.width}×${sess.height} · ${fps} FPS`;
+
+    const grid = $('desktopLauncherGrid');
+    if (grid) {
+      clearNode(grid);
+      if (peers.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        empty.textContent = state.connected
+          ? '正在等待在线设备上线，上线后即可一键进入全屏远程桌面'
+          : '请先连接 Mesh 网络后选择任意电脑发起远程桌面';
+        grid.appendChild(empty);
+      } else {
+        peers.forEach(p => {
+          grid.appendChild(createUUDeviceCard(p));
+        });
       }
-      const wsURL = API.desktopWSURL(selectedNode, sess && (sess.session_id || sess.id));
-      const ws = new WebSocket(wsURL);
-      ws.binaryType = 'blob';
-      ws.onmessage = async ev => {
-        if (!canvas || !ctx) return;
-        try {
-          const bmp = await createImageBitmap(ev.data);
-          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-            canvas.width = bmp.width;
-            canvas.height = bmp.height;
-            if (dimLabel) dimLabel.textContent = `${bmp.width}×${bmp.height} · ${fps} FPS`;
-          }
-          ctx.drawImage(bmp, 0, 0);
-          bmp.close();
-        } catch (_) {}
-      };
-      ws.onclose = () => {
-        if (desktopActive) {
-          desktopActive = false;
-          if (btn) {
-            btn.textContent = '开始控制';
-            btn.className = 'btn btn-sm btn-primary';
-          }
-        }
-      };
-      desktopWS = ws;
-      desktopActive = true;
-      if (btn) {
-        btn.textContent = '断开画面';
-        btn.className = 'btn btn-sm btn-danger';
-      }
-      if (canvas) canvas.focus();
-    } catch (err) {
-      toast('连接桌面失败：' + errMsg(err));
     }
+
+    if (desktopCtrl && desktopCtrl.isOpen()) {
+      const activePeer = peers.find(p => p.node_id === selectedNode);
+      if (activePeer) desktopCtrl.setPeer(activePeer);
+    }
+  }
+
+  async function openRemoteDesktop(targetOverride, opts) {
+    opts = opts || {};
+    const tgt = targetOverride || ($('desktopTargetSelect') && $('desktopTargetSelect').value) || selectedNode;
+    if (!tgt) return toast('请先选择一台在线设备');
+    selectedNode = tgt;
+    ensureDesktop();
+    if (!desktopCtrl) return toast('远程桌面模块未就绪');
+    const peer = (state.peers || []).find(p => p.node_id === tgt) || tgt;
+    const fps = opts.fps || (parseInt(($('desktopFPS') && $('desktopFPS').value) || '15', 10) || 15);
+    const quality = opts.quality || (parseInt(($('desktopQuality') && $('desktopQuality').value) || '72', 10) || 72);
+    const maxWidth = opts.maxWidth || (parseInt(($('desktopMaxWidth') && $('desktopMaxWidth').value) || '1280', 10) || 1280);
+    await desktopCtrl.open(peer, {
+      viewOnly: Boolean(opts.viewOnly),
+      fps,
+      quality,
+      maxWidth
+    });
+  }
+
+  function openFileTransfer(targetOverride, initialPath) {
+    const tgt = targetOverride || ($('desktopTargetSelect') && $('desktopTargetSelect').value) || selectedNode;
+    if (!tgt) return toast('请先选择一台在线设备');
+    selectedNode = tgt;
+    ensureDesktop();
+    if (!desktopCtrl) return toast('文件传输模块未就绪');
+    desktopCtrl.openFileManager(tgt, initialPath);
   }
 
   /* ==================== E2E Chat & Contacts ==================== */
@@ -2552,8 +2778,9 @@
       renderTopologyDetail();
     }
 
-    // Terminal target selector
+    // Terminal & Remote Desktop target selectors
     syncTerminalTargetSelect();
+    syncDesktopHub();
 
     // Chat & Contacts
     renderChatSection();
@@ -2625,6 +2852,9 @@
   };
 
   window.handleAndroidBack = function () {
+    if (desktopCtrl && desktopCtrl.handleBack()) {
+      return true;
+    }
     const sheets = ['rootPromptSheet', 'termuxSetupSheet', 'addContactSheet', 'deviceToolSheet'];
     for (let i = 0; i < sheets.length; i++) {
       const el = $(sheets[i]);
@@ -2708,7 +2938,7 @@
     if ($('btnQuickConsole')) $('btnQuickConsole').addEventListener('click', () => openInteractiveTerminal(selectedNode));
     if ($('btnQuickSysinfo')) $('btnQuickSysinfo').addEventListener('click', () => runSysInfoTo(selectedNode, $('sysinfoBox')));
     if ($('btnQuickChat')) $('btnQuickChat').addEventListener('click', () => openChatRoom(selectedNode, selectedNode));
-    if ($('btnQuickDesktop')) $('btnQuickDesktop').addEventListener('click', () => switchTab('desktop'));
+    if ($('btnQuickDesktop')) $('btnQuickDesktop').addEventListener('click', () => openRemoteDesktop(selectedNode, { viewOnly: false }));
     if ($('overviewMnemonicBtn')) $('overviewMnemonicBtn').addEventListener('click', toggleOverviewMnemonic);
     if ($('btnHideOverviewMnemonic')) $('btnHideOverviewMnemonic').addEventListener('click', hideMnemonicPanels);
     if ($('btnCopyOverviewMnemonic')) $('btnCopyOverviewMnemonic').addEventListener('click', () => copyText(cachedMnemonic));
@@ -2829,14 +3059,52 @@
       });
     }
 
-    // Remote Desktop
-    bindDesktopCanvas();
-    if ($('desktopToggleBtn')) $('desktopToggleBtn').addEventListener('click', toggleDesktop);
-    if ($('desktopFullscreenBtn')) {
-      $('desktopFullscreenBtn').addEventListener('click', () => {
-        const st = $('desktopStage');
-        if (st && st.requestFullscreen) st.requestFullscreen();
+    // Appearance Theme & Language Controls
+    const cycleTheme = () => {
+      const order = ['auto', 'light', 'dark'];
+      const next = order[(order.indexOf(themeMode) + 1) % order.length];
+      applyTheme(next, true);
+      toast(tr('pref_theme') + ': ' + tr('theme_' + next));
+    };
+    if ($('topbarThemeBtn')) $('topbarThemeBtn').addEventListener('click', cycleTheme);
+    if ($('topbarLangBtn')) {
+      $('topbarLangBtn').addEventListener('click', () => {
+        applyLanguage(uiLang === 'zh' ? 'en' : 'zh', true);
+        render();
       });
+    }
+    document.querySelectorAll('#themeModeGroup [data-theme-opt]').forEach(btn => {
+      btn.addEventListener('click', () => applyTheme(btn.getAttribute('data-theme-opt'), true));
+    });
+    document.querySelectorAll('#langModeGroup [data-lang-opt]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        applyLanguage(btn.getAttribute('data-lang-opt'), true);
+        render();
+      });
+    });
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+        if (mq && typeof mq.addEventListener === 'function') {
+          mq.addEventListener('change', () => {
+            if (themeMode === 'auto') applyTheme('auto', false);
+          });
+        }
+      } catch (_) {}
+    }
+
+    // Remote Desktop Hub
+    if ($('desktopTargetSelect')) {
+      $('desktopTargetSelect').addEventListener('change', () => {
+        const val = $('desktopTargetSelect').value;
+        if (val) selectPeer(val);
+      });
+    }
+    if ($('desktopToggleBtn')) $('desktopToggleBtn').addEventListener('click', () => openRemoteDesktop(null, { viewOnly: false }));
+    if ($('desktopViewOnlyBtn')) $('desktopViewOnlyBtn').addEventListener('click', () => openRemoteDesktop(null, { viewOnly: true }));
+    if ($('desktopOpenFilesBtn')) $('desktopOpenFilesBtn').addEventListener('click', () => openFileTransfer());
+    if ($('desktopFullscreenBtn')) {
+      $('desktopFullscreenBtn').addEventListener('click', () => openRemoteDesktop(null, { viewOnly: false }));
     }
 
     // Chat & Contacts
@@ -2927,6 +3195,7 @@
 
     // Modals Backdrop & Sheet Actions
     document.querySelectorAll('.modal-backdrop').forEach(bd => {
+      if (bd.id === 'uuFileModal' || bd.id === 'uuConfirmModal') return;
       bd.addEventListener('click', ev => {
         if (ev.target === bd) {
           if (bd.id === 'rootPromptSheet') dismissRootPrompt(false);
@@ -2963,10 +3232,19 @@
     if ($('btnToolDesktop')) {
       $('btnToolDesktop').addEventListener('click', () => {
         closeModal('deviceToolSheet');
-        if (activeToolTarget) {
-          selectPeer(activeToolTarget);
-          switchTab('desktop');
-        }
+        if (activeToolTarget) openRemoteDesktop(activeToolTarget, { viewOnly: false });
+      });
+    }
+    if ($('btnToolViewOnly')) {
+      $('btnToolViewOnly').addEventListener('click', () => {
+        closeModal('deviceToolSheet');
+        if (activeToolTarget) openRemoteDesktop(activeToolTarget, { viewOnly: true });
+      });
+    }
+    if ($('btnToolFiles')) {
+      $('btnToolFiles').addEventListener('click', () => {
+        closeModal('deviceToolSheet');
+        if (activeToolTarget) openFileTransfer(activeToolTarget);
       });
     }
     if ($('btnToolSysinfo')) {
@@ -2988,8 +3266,10 @@
   }
 
   function init() {
+    ensureDesktop();
     bindEvents();
     applyCapabilities();
+    applyLanguage(uiLang, false);
     refreshState();
     setInterval(refreshState, 1800);
     setInterval(() => {

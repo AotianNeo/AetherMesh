@@ -5,6 +5,7 @@
     terminal_ws: true,
     terminal_poll: false,
     remote_desktop: true,
+    file_transfer: true,
     daemon_service: true,
     dock_replay: true,
     tun_desktop: true,
@@ -22,7 +23,8 @@
   var MOBILE_DEFAULT_CAPS = {
     terminal_ws: false,
     terminal_poll: true,
-    remote_desktop: false,
+    remote_desktop: true,
+    file_transfer: true,
     daemon_service: false,
     dock_replay: false,
     tun_desktop: false,
@@ -620,19 +622,67 @@
     return await request('POST', '/api/sysinfo', { target: String(target || '').trim() });
   }
 
-  /* Remote Desktop */
+  /* Remote Desktop & File Transfer */
   async function startDesktop(target, opts) {
     opts = opts || {};
-    return await request('POST', '/api/desktop/start', {
+    var payload = {
       target: String(target || '').trim(),
-      fps: Number(opts.fps || 8),
-      quality: Number(opts.quality || 65),
-      max_width: Number(opts.max_width || opts.maxWidth || 1280)
-    });
+      fps: Number(opts.fps || 15),
+      quality: Number(opts.quality || 72),
+      max_width: Number(opts.max_width || opts.maxWidth || 1280),
+      view_only: Boolean(opts.view_only !== undefined ? opts.view_only : opts.viewOnly)
+    };
+    if (opts.show_cursor !== undefined || opts.showCursor !== undefined) {
+      payload.show_cursor = Boolean(opts.show_cursor !== undefined ? opts.show_cursor : opts.showCursor);
+    }
+    var r = await request('POST', '/api/desktop/start', payload);
+    var sess = (r && r.session && typeof r.session === 'object') ? r.session : (r || {});
+    var sid = sess.session_id || sess.id || (r && r.session_id) || '';
+    var width = Number(sess.width || (r && r.width) || 0);
+    var height = Number(sess.height || (r && r.height) || 0);
+    var viewOnly = sess.view_only !== undefined
+      ? Boolean(sess.view_only)
+      : (r && r.view_only !== undefined ? Boolean(r.view_only) : payload.view_only);
+    return {
+      ok: r && r.ok !== undefined ? Boolean(r.ok) : true,
+      session_id: sid,
+      width: width,
+      height: height,
+      view_only: viewOnly,
+      via: (r && r.via) || '',
+      session: {
+        session_id: sid,
+        width: width,
+        height: height,
+        view_only: viewOnly
+      },
+      raw: r
+    };
   }
 
-  async function stopDesktop(target) {
-    return await request('POST', '/api/desktop/stop', { target: String(target || '').trim() });
+  async function stopDesktop(target, sessionId) {
+    var payload = { target: String(target || '').trim() };
+    if (sessionId) {
+      payload.session_id = String(sessionId);
+    }
+    return await request('POST', '/api/desktop/stop', payload);
+  }
+
+  async function sendDesktopInput(target, sessionIdOrEv, maybeEv) {
+    var sid = '';
+    var ev = sessionIdOrEv;
+    if (typeof sessionIdOrEv === 'string') {
+      sid = sessionIdOrEv;
+      ev = maybeEv || {};
+    }
+    ev = (ev && typeof ev === 'object') ? ev : {};
+    var payload = Object.assign({}, ev, {
+      target: String(target || '').trim()
+    });
+    if (sid && !payload.session_id) {
+      payload.session_id = sid;
+    }
+    return await request('POST', '/api/desktop/input', payload);
   }
 
   function desktopWSURL(target, sessionId) {
@@ -642,6 +692,98 @@
     if (target) qs.push('target=' + encodeURIComponent(target));
     if (sessionId) qs.push('session_id=' + encodeURIComponent(sessionId));
     return proto + host + '/api/desktop/ws?' + qs.join('&');
+  }
+
+  async function desktopClipboard(target, op, text) {
+    var payload = {
+      target: String(target || '').trim(),
+      op: String(op || 'get').trim() || 'get'
+    };
+    if (text !== undefined && text !== null) {
+      payload.text = String(text);
+    }
+    var r = await request('POST', '/api/desktop/clipboard', payload);
+    var inner = (r && r.result && typeof r.result === 'object') ? r.result : (r || {});
+    return {
+      ok: r && r.ok !== undefined ? Boolean(r.ok) : (inner.ok !== undefined ? Boolean(inner.ok) : true),
+      text: inner.text !== undefined ? String(inner.text) : (r && r.text !== undefined ? String(r.text) : ''),
+      via: (r && r.via) || '',
+      raw: r
+    };
+  }
+
+  async function desktopAction(target, action, confirm) {
+    var r = await request('POST', '/api/desktop/action', {
+      target: String(target || '').trim(),
+      action: String(action || '').trim(),
+      confirm: Boolean(confirm)
+    });
+    var inner = (r && r.result && typeof r.result === 'object') ? r.result : (r || {});
+    return {
+      ok: r && r.ok !== undefined ? Boolean(r.ok) : (inner.ok !== undefined ? Boolean(inner.ok) : true),
+      message: inner.message || (r && r.message) || '',
+      via: (r && r.via) || '',
+      raw: r
+    };
+  }
+
+  async function listFiles(target, path) {
+    var reqPath = path == null ? '' : String(path);
+    var r = await request('POST', '/api/files/list', {
+      target: String(target || '').trim(),
+      path: reqPath
+    });
+    var inner = (r && r.result && typeof r.result === 'object') ? r.result : (r || {});
+    return {
+      path: inner.path !== undefined ? String(inner.path) : (r && r.path !== undefined ? String(r.path) : reqPath),
+      entries: Array.isArray(inner.entries) ? inner.entries : (Array.isArray(r && r.entries) ? r.entries : []),
+      via: (r && r.via) || '',
+      raw: r
+    };
+  }
+
+  async function readFile(target, path, maxBytes) {
+    var payload = {
+      target: String(target || '').trim(),
+      path: String(path || '')
+    };
+    if (maxBytes !== undefined && maxBytes !== null && Number(maxBytes) > 0) {
+      payload.max_bytes = Number(maxBytes);
+    }
+    var r = await request('POST', '/api/files/read', payload);
+    var inner = (r && r.result && typeof r.result === 'object') ? r.result : (r || {});
+    return {
+      path: inner.path || (r && r.path) || payload.path,
+      size: Number(inner.size !== undefined ? inner.size : (r && r.size) || 0),
+      truncated: Boolean(inner.truncated !== undefined ? inner.truncated : (r && r.truncated)),
+      content_base64: inner.content_base64 || inner.data_b64 || (r && (r.content_base64 || r.data_b64)) || '',
+      via: (r && r.via) || '',
+      raw: r
+    };
+  }
+
+  async function writeFile(target, path, contentBase64, opts) {
+    opts = opts || {};
+    var payload = {
+      target: String(target || '').trim(),
+      path: String(path || ''),
+      content_base64: String(contentBase64 || ''),
+      create_dirs: opts.create_dirs !== undefined ? Boolean(opts.create_dirs) : true,
+      append: Boolean(opts.append)
+    };
+    var r = await request('POST', '/api/files/write', payload);
+    var inner = (r && r.result && typeof r.result === 'object') ? r.result : (r || {});
+    var written = inner.bytes_written !== undefined
+      ? Number(inner.bytes_written)
+      : (inner.written !== undefined ? Number(inner.written) : Number((r && (r.bytes_written || r.written)) || 0));
+    return {
+      ok: r && r.ok !== undefined ? Boolean(r.ok) : true,
+      path: inner.path || (r && r.path) || payload.path,
+      bytes_written: written,
+      written: written,
+      via: (r && r.via) || '',
+      raw: r
+    };
   }
 
   /* Native Bridges */
@@ -858,7 +1000,13 @@
     fetchSysInfo: fetchSysInfo,
     startDesktop: startDesktop,
     stopDesktop: stopDesktop,
+    sendDesktopInput: sendDesktopInput,
     desktopWSURL: desktopWSURL,
+    desktopClipboard: desktopClipboard,
+    desktopAction: desktopAction,
+    listFiles: listFiles,
+    readFile: readFile,
+    writeFile: writeFile,
     isAndroidNative: isAndroidNative,
     isIOSNative: isIOSNative,
     nativeVpnToggle: nativeVpnToggle,
