@@ -19,6 +19,8 @@ import (
 	"aethermesh/internal/transport"
 )
 
+const peerCacheMaxAge = 7 * 24 * time.Hour
+
 type cachedPeerEndpoint struct {
 	RouteID       string   `json:"route_id"`
 	RealNodeID    string   `json:"real_node_id,omitempty"`
@@ -90,9 +92,14 @@ func (n *Node) savePeerCacheSnapshot() {
 		return
 	}
 	n.mu.RLock()
+	now := time.Now()
 	entries := make([]cachedPeerEndpoint, 0, len(n.peers))
 	for routeID, rec := range n.peers {
 		if routeID == "" || routeID == n.cfg.NodeID || rec == nil || rec.hidden || rec.friend {
+			continue
+		}
+		// Never re-persist cold preloaded zombies that were never observed live in this session.
+		if rec.lastSeen.IsZero() || now.Sub(rec.lastSeen) > peerCacheMaxAge {
 			continue
 		}
 		pubAddrs := filterPublicDirectAddrs(rec.directAddrs)
@@ -105,7 +112,7 @@ func (n *Node) savePeerCacheSnapshot() {
 			DirectAddrs:   pubAddrs,
 			VisionTCPPort: rec.visionTCPPort,
 			EncMeta:       rec.encMeta,
-			UpdatedAt:     time.Now().Unix(),
+			UpdatedAt:     rec.lastSeen.Unix(),
 		})
 		if len(entries) >= 32 {
 			break
@@ -123,6 +130,7 @@ func (n *Node) savePeerCacheSnapshot() {
 		return
 	}
 	tmp := path + ".tmp"
+	_ = os.Remove(tmp)
 	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
 		_ = os.Rename(tmp, path)
 	}
@@ -144,9 +152,13 @@ func (n *Node) preloadPeerCache() []string {
 	hasGlobalV6 := hostHasGlobalIPv6()
 	var dialTargets []string
 	seen := make(map[string]struct{})
+	now := time.Now()
 	n.mu.Lock()
 	for _, ent := range entries {
 		if ent.RouteID == "" || ent.RouteID == n.cfg.NodeID || len(ent.DirectAddrs) == 0 {
+			continue
+		}
+		if ent.UpdatedAt > 0 && now.Sub(time.Unix(ent.UpdatedAt, 0)) > peerCacheMaxAge {
 			continue
 		}
 		if n.hasE2E() {
@@ -158,6 +170,11 @@ func (n *Node) preloadPeerCache() []string {
 				continue
 			}
 			n.recordPeerMetaWithHiddenLocked(ent.RouteID, "", "", false, true, false, ent.EncMeta, nil)
+			if rec := n.peers[ent.RouteID]; rec != nil {
+				// Mark as cold preloaded seed (not yet observed live in this session)
+				// so Peers() hides it while unreachable and savePeerCacheSnapshot() will not immortalize it.
+				rec.lastSeen = time.Time{}
+			}
 		}
 		for _, a := range ent.DirectAddrs {
 			if isUnreachableSeedIPv6(a, hasGlobalV6) {

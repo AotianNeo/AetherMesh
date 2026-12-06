@@ -37,8 +37,7 @@ var EmbeddedOTAPublisherPublicKeyHex = "25c7d15859cd8b44407be55e842f09c8727b32f1
 
 const (
 	otaChunkSize        = 256 * 1024
-	otaDefaultMaxCache  = 128 << 20 // 128 MiB
-	otaLowDiskThreshold = 64 << 20  // 64 MiB free space guard for 16MB-flash routers
+	otaLowDiskThreshold = 64 << 20 // 64 MiB free space guard for 16MB-flash routers
 	otaEnvPubKey        = "AETHER_OTA_PUBKEY"
 	otaPubKeyFileName   = "ota-publisher.pub"
 )

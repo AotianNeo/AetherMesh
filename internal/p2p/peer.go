@@ -2,33 +2,32 @@ package p2p
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pion/webrtc/v4"
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/signal"
+	"aethermesh/internal/transport"
 )
 
 const (
-	dataChannelLabel   = "data"
 	connectDefaultWait = 30 * time.Second
-	candBatchInterval  = 150 * time.Millisecond
+	candBatchInterval  = 120 * time.Millisecond
 )
 
-func newPeerConnection(ice ICEOptions) (*webrtc.PeerConnection, error) {
-	return webrtc.NewPeerConnection(ice.toWebRTCConfig())
-}
-
-// candidateBatcher collects ICE candidates without blocking pion's ICE callback
-// thread and flushes them in compact encrypted batches every 150ms.
+// candidateBatcher collects Trickle candidates without blocking discovery goroutines
+// and flushes them in compact encrypted batches.
 type candidateBatcher struct {
 	ctx       context.Context
 	sigCh     signal.Channel
@@ -56,13 +55,13 @@ func newCandidateBatcher(ctx context.Context, sigCh signal.Channel, sessionID, r
 	return b
 }
 
-func (b *candidateBatcher) Add(candJSON string) {
+func (b *candidateBatcher) Add(cand string) {
 	b.mu.Lock()
 	if b.stopped {
 		b.mu.Unlock()
 		return
 	}
-	b.queue = append(b.queue, candJSON)
+	b.queue = append(b.queue, cand)
 	b.mu.Unlock()
 	select {
 	case b.wakeCh <- struct{}{}:
@@ -129,10 +128,9 @@ func (b *candidateBatcher) flush() {
 	}
 }
 
-// Tunnel wraps an established P2P (WebRTC or VisionTCP/TCP) connection and its multiplexed RPCChannel.
+// Tunnel wraps an established P2P (UDP-Punch, Real TCP-Punch, or direct Real TCP)
+// connection and its multiplexed RPCChannel.
 type Tunnel struct {
-	PC          *webrtc.PeerConnection
-	DC          *webrtc.DataChannel
 	RPC         *protocol.RPCChannel
 	customInfo  *protocol.ConnInfo
 	customClose func() error
@@ -141,7 +139,7 @@ type Tunnel struct {
 	doneCh      chan struct{}
 }
 
-// NewCustomTunnel wraps a non-WebRTC transport (such as VisionTCP or Real TCP) as a Tunnel.
+// NewCustomTunnel wraps an established transport (Real TCP, TCP-Punch, UDP-Punch) as a Tunnel.
 func NewCustomTunnel(rpc *protocol.RPCChannel, closeFn func() error, info protocol.ConnInfo) *Tunnel {
 	if info.ICEState == "" {
 		info.ICEState = "connected"
@@ -172,63 +170,23 @@ func (t *Tunnel) Close() error {
 	if t.RPC != nil {
 		t.RPC.Close()
 	}
-	if t.DC != nil {
-		_ = t.DC.Close()
-	}
 	var err error
-	if t.PC != nil {
-		err = t.PC.Close()
-	}
 	if t.customClose != nil {
-		if cerr := t.customClose(); err == nil {
-			err = cerr
-		}
+		err = t.customClose()
 	}
 	close(t.doneCh)
 	return err
 }
 
-// ConnInfo inspects the live transport and reports the selected candidate pair.
+// ConnInfo inspects the live transport and reports connection diagnostics.
 func (t *Tunnel) ConnInfo() protocol.ConnInfo {
-	if t.PC == nil {
-		if t.customInfo != nil {
-			return *t.customInfo
-		}
-		return protocol.ConnInfo{ICEState: "disconnected"}
+	if t.customInfo != nil {
+		return *t.customInfo
 	}
-	info := protocol.ConnInfo{
-		Transport: "webrtc",
-		ICEState:  t.PC.ICEConnectionState().String(),
-	}
-	sctp := t.PC.SCTP()
-	if sctp == nil {
-		return info
-	}
-	dtls := sctp.Transport()
-	if dtls == nil {
-		return info
-	}
-	ice := dtls.ICETransport()
-	if ice == nil {
-		return info
-	}
-	pair, err := ice.GetSelectedCandidatePair()
-	if err != nil || pair == nil {
-		return info
-	}
-	if pair.Local != nil {
-		info.LocalCandidate = fmt.Sprintf("%s:%d (%s)", pair.Local.Address, pair.Local.Port, pair.Local.Typ.String())
-	}
-	if pair.Remote != nil {
-		info.RemoteCandidate = fmt.Sprintf("%s:%d (%s)", pair.Remote.Address, pair.Remote.Port, pair.Remote.Typ.String())
-	}
-	if pair.Local != nil && pair.Remote != nil {
-		info.DirectP2P = pair.Local.Typ != webrtc.ICECandidateTypeRelay && pair.Remote.Typ != webrtc.ICECandidateTypeRelay
-	}
-	return info
+	return protocol.ConnInfo{ICEState: "disconnected"}
 }
 
-// DialOptions configures the Mac/Agent client connecting to a remote Host.
+// DialOptions configures the client connecting to a remote Host.
 type DialOptions struct {
 	SignalURL  string
 	SignalURLs []string
@@ -261,8 +219,8 @@ func (o DialOptions) EffectiveSignalURLs() []string {
 	return urls
 }
 
-// DialHost performs multi-channel concurrent signaling + batched Trickle ICE hole-punching
-// and returns an open P2P Tunnel.
+// DialHost performs multi-channel encrypted signaling + zero-privilege UDP & Real TCP
+// NAT hole punching and returns an open encrypted P2P Tunnel.
 func DialHost(ctx context.Context, opts DialOptions) (*Tunnel, error) {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -286,122 +244,266 @@ func DialHost(ctx context.Context, opts DialOptions) (*Tunnel, error) {
 	return dialWithSignaling(dialCtx, sigCh, uuid.NewString(), opts.ICE, false)
 }
 
-// DialWithChannel establishes a WebRTC P2P Tunnel over an already-connected signaling channel
-// (used by the Mesh overlay to dial specific NodeIDs over a shared multi-channel signaling bus).
+// DialWithChannel establishes a P2P Tunnel over an already-connected signaling channel.
 func DialWithChannel(ctx context.Context, sigCh signal.Channel, sessionID string, ice ICEOptions) (*Tunnel, error) {
 	return dialWithSignaling(ctx, sigCh, sessionID, ice, true)
 }
 
+func tcpPunchEnabled() bool {
+	return strings.TrimSpace(os.Getenv("AETHERMESH_DISABLE_TCP_PUNCH")) != "1"
+}
+
+func encodeTypedCandidate(kind, addr string) string {
+	b, _ := json.Marshal(struct {
+		Kind string `json:"k"`
+		Addr string `json:"a"`
+	}{Kind: kind, Addr: addr})
+	return string(b)
+}
+
+func decodeTypedCandidate(raw string) (kind, addr string, ok bool) {
+	var c struct {
+		Kind string `json:"k"`
+		Addr string `json:"a"`
+	}
+	if err := json.Unmarshal([]byte(raw), &c); err == nil && c.Addr != "" {
+		if c.Kind == "" {
+			c.Kind = "udp"
+		}
+		return c.Kind, c.Addr, true
+	}
+	// Accept raw "udp:ip:port" or "tcp:ip:port" shorthand.
+	if strings.HasPrefix(raw, "tcp:") {
+		return "tcp", strings.TrimPrefix(raw, "tcp:"), true
+	}
+	if strings.HasPrefix(raw, "udp:") {
+		return "udp", strings.TrimPrefix(raw, "udp:"), true
+	}
+	return "", "", false
+}
+
+func attachFrameConnToTunnel(fc transport.FrameConn, handler protocol.RequestHandler) *Tunnel {
+	rpc := protocol.NewRPCChannel(func(data []byte) error {
+		return fc.WriteFrame(data)
+	}, handler)
+	rpc.SetMaxDirectFrame(transport.MaxFrameBytes)
+
+	info := protocol.ConnInfo{
+		Transport:       fc.TransportName(),
+		ICEState:        "connected",
+		DirectP2P:       true,
+		LocalCandidate:  fmt.Sprintf("%s (%s)", fc.LocalAddr().String(), fc.TransportName()),
+		RemoteCandidate: fmt.Sprintf("%s (%s)", fc.RemoteAddr().String(), fc.TransportName()),
+	}
+	tun := NewCustomTunnel(rpc, fc.Close, info)
+
+	go func() {
+		defer tun.Close()
+		for {
+			frame, err := fc.ReadFrame()
+			if err != nil {
+				return
+			}
+			rpc.OnFrame(frame)
+		}
+	}()
+	return tun
+}
+
+// raceDualStackPunch races pure UDP NAT hole punching (with XChaCha20-Poly1305 AEAD +
+// BBR/SACK ARQ) against zero-privilege Real TCP short-TTL + Simultaneous Open hole punching.
+func raceDualStackPunch(
+	ctx context.Context,
+	isClient bool,
+	sessionKey []byte,
+	udpP *udpPuncher,
+	tcpP *transport.TCPPuncher,
+	peerHasTCP bool,
+) (transport.FrameConn, error) {
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type win struct {
+		fc  transport.FrameConn
+		err error
+	}
+	winCh := make(chan win, 2)
+	var wg sync.WaitGroup
+
+	// 1. Always run pure UDP hole punching (works everywhere, zero root needed).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rawUDP, err := udpP.Punch(raceCtx)
+		if err != nil {
+			winCh <- win{err: fmt.Errorf("udp punch: %w", err)}
+			return
+		}
+		enc, err := transport.WrapEncryptedDatagramConn(rawUDP, sessionKey, isClient)
+		if err != nil {
+			_ = rawUDP.Close()
+			winCh <- win{err: err}
+			return
+		}
+		var fc transport.FrameConn
+		if isClient {
+			fc, err = transport.DialARQFrameConn(raceCtx, enc, rawUDP.LocalAddr(), rawUDP.RemoteAddr(), "udp-punch")
+		} else {
+			fc, err = transport.AcceptARQFrameConn(raceCtx, enc, rawUDP.LocalAddr(), rawUDP.RemoteAddr(), "udp-punch")
+		}
+		if err != nil {
+			_ = rawUDP.Close()
+			winCh <- win{err: fmt.Errorf("udp arq: %w", err)}
+			return
+		}
+		winCh <- win{fc: fc}
+	}()
+
+	// 2. When both sides advertise Real TCP punch candidates, race zero-privilege
+	//    Real TCP short-TTL + Simultaneous Open hole punching concurrently.
+	totalRacers := 1
+	if tcpP != nil && peerHasTCP {
+		totalRacers++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fc, err := tcpP.Punch(raceCtx, isClient, sessionKey)
+			if err != nil {
+				winCh <- win{err: fmt.Errorf("tcp punch: %w", err)}
+				return
+			}
+			winCh <- win{fc: fc}
+		}()
+	}
+
+	var (
+		winner  transport.FrameConn
+		lastErr error
+		failed  int
+	)
+	for failed < totalRacers {
+		select {
+		case res := <-winCh:
+			if res.err == nil && res.fc != nil {
+				winner = res.fc
+				cancel()
+				goto done
+			}
+			lastErr = res.err
+			failed++
+		case <-ctx.Done():
+			cancel()
+			lastErr = ctx.Err()
+			goto done
+		}
+	}
+
+done:
+	wg.Wait()
+	// Drain any secondary winner that raced in right before cancel and close it cleanly.
+	for {
+		select {
+		case extra := <-winCh:
+			if extra.fc != nil && extra.fc != winner {
+				_ = extra.fc.Close()
+			}
+		default:
+			if winner != nil {
+				return winner, nil
+			}
+			if lastErr == nil {
+				lastErr = errors.New("p2p hole punching failed")
+			}
+			return nil, lastErr
+		}
+	}
+}
+
 func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID string, ice ICEOptions, meshMode bool) (*Tunnel, error) {
-	pc, err := newPeerConnection(ice)
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("create peer connection: %w", err)
+		return nil, fmt.Errorf("generate x25519 key: %w", err)
 	}
 
 	batcher := newCandidateBatcher(dialCtx, sigCh, sessionID, "client")
 	defer batcher.Stop()
 
 	var (
-		candMu         sync.Mutex
-		localCandDiag  []string
-		remoteCandDiag []string
-		allLocalCands  []string
-		remoteSet      bool
-		pendingRemote  []webrtc.ICECandidateInit
+		candMu        sync.Mutex
+		allLocalCands []string
 	)
-
-	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c == nil {
-			return
-		}
-		raw, err := json.Marshal(c.ToJSON())
-		if err != nil {
-			return
-		}
-		candStr := string(raw)
+	recordLocalCand := func(kind, addr string) {
+		c := encodeTypedCandidate(kind, addr)
 		candMu.Lock()
-		localCandDiag = append(localCandDiag, fmt.Sprintf("%s:%s:%d", c.Typ.String(), c.Address, c.Port))
-		allLocalCands = append(allLocalCands, candStr)
+		allLocalCands = append(allLocalCands, c)
 		candMu.Unlock()
-		batcher.Add(candStr)
-	})
+		batcher.Add(c)
+	}
 
-	ordered := true
-	dc, err := pc.CreateDataChannel(dataChannelLabel, &webrtc.DataChannelInit{
-		Ordered: &ordered,
+	udpP, err := newUDPPuncher(func(cand string) {
+		recordLocalCand("udp", cand)
 	})
 	if err != nil {
-		_ = pc.Close()
-		return nil, fmt.Errorf("create data channel: %w", err)
+		return nil, err
 	}
+	defer udpP.Close()
 
-	tunnel := &Tunnel{
-		PC:     pc,
-		DC:     dc,
-		doneCh: make(chan struct{}),
-	}
-	rpc := protocol.NewRPCChannel(func(data []byte) error {
-		return dc.Send(data)
-	}, nil)
-	tunnel.RPC = rpc
-
-	openCh := make(chan struct{})
-	var openOnce sync.Once
-	dc.OnOpen(func() {
-		openOnce.Do(func() { close(openCh) })
-	})
-	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		rpc.OnFrame(msg.Data)
-	})
-	dc.OnClose(func() {
-		_ = tunnel.Close()
-	})
-
-	failCh := make(chan string, 1)
-	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
-		switch state {
-		case webrtc.ICEConnectionStateFailed:
-			select {
-			case failCh <- state.String():
-			default:
+	var tcpP *transport.TCPPuncher
+	var tcpCands []string
+	if tcpPunchEnabled() {
+		if tp, terr := transport.NewTCPPuncher(0); terr == nil {
+			tcpP = tp
+			defer tcpP.Close()
+			tcpCands = tp.LocalCandidates()
+			if !ice.DisableSTUN {
+				go func() {
+					pctx, pcancel := context.WithTimeout(dialCtx, 3*time.Second)
+					defer pcancel()
+					if pubAddr, perr := transport.ProbePublicTCPAddr(pctx, tp.LocalPort(), nil); perr == nil && pubAddr != "" {
+						recordLocalCand("tcp", pubAddr)
+					}
+				}()
 			}
-			_ = tunnel.Close()
-		case webrtc.ICEConnectionStateDisconnected, webrtc.ICEConnectionStateClosed:
-			_ = tunnel.Close()
 		}
-	})
-
-	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("create offer: %w", err)
-	}
-	if err := pc.SetLocalDescription(offer); err != nil {
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("set local offer: %w", err)
 	}
 
+	udpP.StartSTUNDiscovery(dialCtx, ice)
+
+	offerDesc := p2pSessionDesc{
+		Version: udpPunchProtoVer,
+		PubKey:  base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		Token:   udpP.TokenHex(),
+		UDP:     udpP.LocalCandidates(),
+		TCP:     tcpCands,
+	}
 	offerMsg := signal.Message{
 		SessionID: sessionID,
 		Role:      "client",
 		Type:      "offer",
-		SDP:       offer.SDP,
+		SDP:       encodeSessionDesc(offerDesc),
 	}
 	if err := sigCh.Send(dialCtx, offerMsg); err != nil {
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("send encrypted offer: %w", err)
+		return nil, fmt.Errorf("send encrypted p2p offer: %w", err)
 	}
 	batcher.Start()
 
+	type answerInfo struct {
+		desc       p2pSessionDesc
+		sessionKey []byte
+	}
+	ansCh := make(chan answerInfo, 1)
 	sigErrCh := make(chan error, 1)
+	stopSig := make(chan struct{})
+	defer close(stopSig)
+
 	go func() {
-		resendTicker := time.NewTicker(4 * time.Second)
+		resendTicker := time.NewTicker(3 * time.Second)
 		defer resendTicker.Stop()
 		gotAnswer := false
 
 		for {
 			select {
-			case <-openCh:
+			case <-stopSig:
 				return
 			case <-dialCtx.Done():
 				return
@@ -438,50 +540,50 @@ func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID 
 					if gotAnswer {
 						continue
 					}
-					if err := pc.SetRemoteDescription(webrtc.SessionDescription{
-						Type: webrtc.SDPTypeAnswer,
-						SDP:  msg.SDP,
-					}); err != nil {
-						sigErrCh <- fmt.Errorf("set remote answer: %w", err)
+					desc, derr := decodeSessionDesc(msg.SDP)
+					if derr != nil {
+						sigErrCh <- derr
 						return
 					}
-					gotAnswer = true
-					candMu.Lock()
-					remoteSet = true
-					toAdd := pendingRemote
-					pendingRemote = nil
-					candMu.Unlock()
-					for _, ci := range toAdd {
-						if err := pc.AddICECandidate(ci); err != nil {
-							log.Printf("[p2p:client] AddICECandidate err: %v", err)
+					sessKey, punchKey, kerr := deriveP2PSessionKeys(priv, desc.PubKey, sessionID)
+					if kerr != nil {
+						sigErrCh <- kerr
+						return
+					}
+					if err := udpP.SetPeerAuth(punchKey, desc.Token); err != nil {
+						sigErrCh <- err
+						return
+					}
+					for _, u := range desc.UDP {
+						udpP.AddRemoteCandidate(u)
+					}
+					if tcpP != nil {
+						for _, tc := range desc.TCP {
+							tcpP.AddRemoteCandidate(tc)
 						}
 					}
 					if extra := os.Getenv("AETHERMESH_EXTRA_PEER_IPS"); extra != "" {
-						for i, ip := range strings.Split(extra, ",") {
+						for _, ip := range strings.Split(extra, ",") {
 							ip = strings.TrimSpace(ip)
-							if ip == "" {
-								continue
+							if ip != "" && len(desc.UDP) > 0 {
+								if _, portStr, perr := net.SplitHostPort(desc.UDP[0]); perr == nil {
+									udpP.AddRemoteCandidate(net.JoinHostPort(ip, portStr))
+								}
 							}
-							c := fmt.Sprintf("candidate:99990%d 1 udp 1694498815 %s 9 typ srflx raddr 0.0.0.0 rport 0", i, ip)
-							_ = pc.AddICECandidate(webrtc.ICECandidateInit{Candidate: c})
 						}
 					}
+					gotAnswer = true
+					ansCh <- answerInfo{desc: desc, sessionKey: sessKey}
 				case "candidates":
 					for _, raw := range msg.Candidates {
-						var ci webrtc.ICECandidateInit
-						if err := json.Unmarshal([]byte(raw), &ci); err != nil {
+						kind, addr, ok := decodeTypedCandidate(raw)
+						if !ok {
 							continue
 						}
-						candMu.Lock()
-						remoteCandDiag = append(remoteCandDiag, ci.Candidate)
-						if !remoteSet {
-							pendingRemote = append(pendingRemote, ci)
-							candMu.Unlock()
-						} else {
-							candMu.Unlock()
-		if err := pc.AddICECandidate(ci); err != nil {
-		log.Printf("[p2p:client] AddICECandidate err: %v", err)
-	}
+						if kind == "tcp" && tcpP != nil {
+							tcpP.AddRemoteCandidate(addr)
+						} else if kind == "udp" {
+							udpP.AddRemoteCandidate(addr)
 						}
 					}
 				}
@@ -489,51 +591,51 @@ func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID 
 		}
 	}()
 
+	var ans answerInfo
 	select {
-	case <-openCh:
-		return tunnel, nil
+	case ans = <-ansCh:
 	case err := <-sigErrCh:
-		_ = tunnel.Close()
 		return nil, err
-	case st := <-failCh:
-		candMu.Lock()
-		diag := strings.Join(localCandDiag, ", ")
-		candMu.Unlock()
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("NAT hole-punching failed (ICE state=%s, local_candidates=[%s]); deploy a public VPS Mesh relay node for multi-hop forwarding", st, diag)
 	case <-dialCtx.Done():
-		iceState := pc.ICEConnectionState().String()
-		candMu.Lock()
-		diag := strings.Join(localCandDiag, ", ")
-		rdiag := strings.Join(remoteCandDiag, " | ")
-		candMu.Unlock()
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("P2P DataChannel open timeout (ICE state=%s, local_candidates=[%s], remote_candidates=[%s]): %w", iceState, diag, rdiag, dialCtx.Err())
+		return nil, fmt.Errorf("P2P answer timeout: %w", dialCtx.Err())
 	}
+
+	fc, err := raceDualStackPunch(dialCtx, true, ans.sessionKey, udpP, tcpP, len(ans.desc.TCP) > 0)
+	if err != nil {
+		return nil, fmt.Errorf("NAT hole-punching failed (%v); deploy a public VPS Mesh relay node for multi-hop forwarding", err)
+	}
+	return attachFrameConnToTunnel(fc, nil), nil
 }
 
-// HostSession represents an in-progress or active host-side P2P peer connection
-// capable of receiving Trickle ICE candidates.
+// HostSession represents an in-progress or active host-side P2P session
+// capable of receiving Trickle UDP/Real-TCP candidates.
 type HostSession struct {
 	Tunnel  *Tunnel
-	pc      *webrtc.PeerConnection
+	udpP    *udpPuncher
+	tcpP    *transport.TCPPuncher
 	batcher *candidateBatcher
 }
 
-// AddRemoteCandidates injects a batch of Trickle ICE candidates from the client.
+// AddRemoteCandidates injects a batch of Trickle UDP/Real-TCP candidates from the client.
 func (h *HostSession) AddRemoteCandidates(cands []string) {
-	for _, candJSON := range cands {
-		var ci webrtc.ICECandidateInit
-		if err := json.Unmarshal([]byte(candJSON), &ci); err != nil {
+	if h == nil {
+		return
+	}
+	for _, raw := range cands {
+		kind, addr, ok := decodeTypedCandidate(raw)
+		if !ok {
 			continue
 		}
-		if err := h.pc.AddICECandidate(ci); err != nil {
-			log.Printf("[p2p:host] AddICECandidate err: %v", err)
+		if kind == "tcp" && h.tcpP != nil {
+			h.tcpP.AddRemoteCandidate(addr)
+		} else if kind == "udp" && h.udpP != nil {
+			h.udpP.AddRemoteCandidate(addr)
 		}
 	}
 }
 
-// AcceptOffer accepts an incoming client offer on the Host side using batched Trickle ICE.
+// AcceptOffer accepts an incoming client offer on the Host side using zero-privilege
+// UDP + Real TCP dual-stack NAT hole punching.
 func AcceptOffer(
 	ctx context.Context,
 	offer signal.Message,
@@ -543,106 +645,163 @@ func AcceptOffer(
 	onConnected func(t *Tunnel),
 	onClosed func(t *Tunnel),
 ) (*HostSession, error) {
-	pc, err := newPeerConnection(iceOpts)
+	offerDesc, err := decodeSessionDesc(offer.SDP)
 	if err != nil {
-		return nil, fmt.Errorf("create host peer connection: %w", err)
+		return nil, fmt.Errorf("decode client p2p offer: %w", err)
 	}
-
-	tunnel := &Tunnel{
-		PC:     pc,
-		doneCh: make(chan struct{}),
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate host x25519 key: %w", err)
+	}
+	sessKey, punchKey, err := deriveP2PSessionKeys(priv, offerDesc.PubKey, offer.SessionID)
+	if err != nil {
+		return nil, err
 	}
 
 	batcher := newCandidateBatcher(ctx, sigCh, offer.SessionID, "host")
-
-	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
-		if c == nil {
-			return
-		}
-		raw, err := json.Marshal(c.ToJSON())
-		if err != nil {
-			return
-		}
-		batcher.Add(string(raw))
+	udpP, err := newUDPPuncher(func(cand string) {
+		batcher.Add(encodeTypedCandidate("udp", cand))
 	})
-
-	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
-		if dc.Label() != dataChannelLabel {
-			return
-		}
-		tunnel.DC = dc
-		rpc := protocol.NewRPCChannel(func(data []byte) error {
-			return dc.Send(data)
-		}, handlerFactory(tunnel))
-		tunnel.RPC = rpc
-
-		dc.OnOpen(func() {
-			batcher.Stop()
-			if onConnected != nil {
-				onConnected(tunnel)
-			}
-		})
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			rpc.OnFrame(msg.Data)
-		})
-		dc.OnClose(func() {
-			_ = tunnel.Close()
-		})
-	})
-
-	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
-		switch state {
-		case webrtc.ICEConnectionStateFailed, webrtc.ICEConnectionStateDisconnected, webrtc.ICEConnectionStateClosed:
-			_ = tunnel.Close()
-		}
-	})
-
-	go func() {
-		<-tunnel.Done()
-		batcher.Stop()
-		if onClosed != nil {
-			onClosed(tunnel)
-		}
-	}()
-
-	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
-		Type: webrtc.SDPTypeOffer,
-		SDP:  offer.SDP,
-	}); err != nil {
-		batcher.Stop()
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("host set remote offer: %w", err)
-	}
-
-	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
 		batcher.Stop()
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("host create answer: %w", err)
+		return nil, err
 	}
-
-	if err := pc.SetLocalDescription(answer); err != nil {
+	if err := udpP.SetPeerAuth(punchKey, offerDesc.Token); err != nil {
 		batcher.Stop()
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("host set local answer: %w", err)
+		_ = udpP.Close()
+		return nil, err
+	}
+	for _, u := range offerDesc.UDP {
+		udpP.AddRemoteCandidate(u)
 	}
 
+	var tcpP *transport.TCPPuncher
+	var tcpCands []string
+	if tcpPunchEnabled() && len(offerDesc.TCP) > 0 {
+		if tp, terr := transport.NewTCPPuncher(0); terr == nil {
+			tcpP = tp
+			tcpCands = tp.LocalCandidates()
+			for _, tc := range offerDesc.TCP {
+				tp.AddRemoteCandidate(tc)
+			}
+			if !iceOpts.DisableSTUN {
+				go func() {
+					pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+					defer pcancel()
+					if pubAddr, perr := transport.ProbePublicTCPAddr(pctx, tp.LocalPort(), nil); perr == nil && pubAddr != "" {
+						batcher.Add(encodeTypedCandidate("tcp", pubAddr))
+					}
+				}()
+			}
+		}
+	}
+
+	udpP.StartSTUNDiscovery(ctx, iceOpts)
+
+	answerDesc := p2pSessionDesc{
+		Version: udpPunchProtoVer,
+		PubKey:  base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		Token:   udpP.TokenHex(),
+		UDP:     udpP.LocalCandidates(),
+		TCP:     tcpCands,
+	}
 	answerMsg := signal.Message{
 		SessionID: offer.SessionID,
 		Role:      "host",
 		Type:      "answer",
-		SDP:       answer.SDP,
+		SDP:       encodeSessionDesc(answerDesc),
 	}
 	if err := sigCh.Send(ctx, answerMsg); err != nil {
 		batcher.Stop()
-		_ = tunnel.Close()
-		return nil, fmt.Errorf("host send encrypted answer: %w", err)
+		_ = udpP.Close()
+		if tcpP != nil {
+			_ = tcpP.Close()
+		}
+		return nil, fmt.Errorf("send encrypted p2p answer: %w", err)
 	}
 	batcher.Start()
 
-	return &HostSession{
-		Tunnel:  tunnel,
-		pc:      pc,
+	// Placeholder Tunnel populated once punching succeeds so callers can track Close/Done immediately.
+	placeholder := &Tunnel{
+		doneCh: make(chan struct{}),
+	}
+	sess := &HostSession{
+		Tunnel:  placeholder,
+		udpP:    udpP,
+		tcpP:    tcpP,
 		batcher: batcher,
-	}, nil
+	}
+
+	go func() {
+		punchCtx, cancel := context.WithTimeout(ctx, connectDefaultWait)
+		defer cancel()
+		fc, perr := raceDualStackPunch(punchCtx, false, sessKey, udpP, tcpP, len(offerDesc.TCP) > 0)
+		batcher.Stop()
+		if perr != nil {
+			_ = udpP.Close()
+			if tcpP != nil {
+				_ = tcpP.Close()
+			}
+			_ = placeholder.Close()
+			if onClosed != nil {
+				onClosed(placeholder)
+			}
+			return
+		}
+		// Close whichever puncher did not detach ownership.
+		_ = udpP.Close()
+		if tcpP != nil {
+			_ = tcpP.Close()
+		}
+
+		rpc := protocol.NewRPCChannel(func(data []byte) error {
+			return fc.WriteFrame(data)
+		}, handlerFactory(placeholder))
+		rpc.SetMaxDirectFrame(transport.MaxFrameBytes)
+
+		info := protocol.ConnInfo{
+			Transport:       fc.TransportName(),
+			ICEState:        "connected",
+			DirectP2P:       true,
+			LocalCandidate:  fmt.Sprintf("%s (%s)", fc.LocalAddr().String(), fc.TransportName()),
+			RemoteCandidate: fmt.Sprintf("%s (%s)", fc.RemoteAddr().String(), fc.TransportName()),
+		}
+
+		placeholder.closeMu.Lock()
+		if placeholder.closed {
+			placeholder.closeMu.Unlock()
+			_ = fc.Close()
+			rpc.Close()
+			if onClosed != nil {
+				onClosed(placeholder)
+			}
+			return
+		}
+		placeholder.RPC = rpc
+		placeholder.customInfo = &info
+		placeholder.customClose = fc.Close
+		placeholder.closeMu.Unlock()
+
+		if onConnected != nil {
+			onConnected(placeholder)
+		}
+
+		go func() {
+			defer func() {
+				_ = placeholder.Close()
+				if onClosed != nil {
+					onClosed(placeholder)
+				}
+			}()
+			for {
+				frame, rerr := fc.ReadFrame()
+				if rerr != nil {
+					return
+				}
+				rpc.OnFrame(frame)
+			}
+		}()
+	}()
+
+	return sess, nil
 }

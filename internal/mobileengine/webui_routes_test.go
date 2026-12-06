@@ -33,7 +33,6 @@ func TestMobileStateProfileCapabilitiesAndAuth(t *testing.T) {
 	wantCaps := []string{
 		"terminal_poll",
 		"mobile_vpn",
-		"mobile_root_prompt",
 		"termux_wizard",
 		"bootstrap_seeds",
 		"contacts_manager",

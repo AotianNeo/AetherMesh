@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -20,8 +21,11 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsResult;
@@ -72,7 +76,11 @@ public class MainActivity extends Activity {
     private static String sessionToken;
     private static volatile boolean engineRunningAsRoot = false;
     private static volatile boolean engineVisionTcpSupported = false;
+    private static volatile boolean engineStopping = false;
+    private static volatile long lastAutoRestartMs = 0;
     private static volatile int detectedSuMode = SU_NONE;
+    private static volatile Boolean cachedSuPresent = null;
+    private static final Object ENGINE_LOCK = new Object();
     private static volatile Network lastPhysicalNetwork = null;
     private static WeakReference<MainActivity> currentActivity = new WeakReference<>(null);
 
@@ -80,6 +88,8 @@ public class MainActivity extends Activity {
         return lastPhysicalNetwork;
     }
 
+    private long createdAtMs = 0;
+    private FrameLayout rootContainer;
     private WebView webView;
     private String pendingVpnConfigJson;
     private boolean pageLoaded = false;
@@ -115,15 +125,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        createdAtMs = System.currentTimeMillis();
         currentActivity = new WeakReference<>(this);
         inspectLaunchIntent(getIntent());
 
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#101115"));
-        root.setFitsSystemWindows(true);
+        boolean initialDark = isSystemDarkMode();
+
+        rootContainer = new FrameLayout(this);
+        rootContainer.setFitsSystemWindows(true);
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#101115"));
         webView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -155,9 +166,9 @@ public class MainActivity extends Activity {
             }
         });
 
-        root.addView(webView);
+        rootContainer.addView(webView);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            root.setOnApplyWindowInsetsListener((v, insets) -> {
+            rootContainer.setOnApplyWindowInsetsListener((v, insets) -> {
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.ime()
                 );
@@ -165,16 +176,50 @@ public class MainActivity extends Activity {
                 return WindowInsets.CONSUMED;
             });
         }
-        setContentView(root);
+        setContentView(rootContainer);
+        applyNativeThemeChrome(initialDark);
+        startKeepAliveService();
 
+        String bootBg = initialDark ? "#101115" : "#F4F7FB";
+        String bootAccent = initialDark ? "#00f782" : "#059669";
+        String bootMuted = initialDark ? "#8b93a7" : "#64748b";
         webView.loadDataWithBaseURL(null,
-                "<html><body style='margin:0;background:#101115;color:#00f782;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;'>"
+                "<html><body style='margin:0;background:" + bootBg + ";color:" + bootAccent + ";font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;'>"
                         + "<div style='text-align:center;'><div style='font-size:22px;font-weight:800;'>AetherMesh</div>"
-                        + "<div style='color:#8b93a7;font-size:13px;margin-top:8px;'>正在启动加密传输与 VPN 引擎...</div></div></body></html>",
+                        + "<div style='color:" + bootMuted + ";font-size:13px;margin-top:8px;'>正在启动加密传输与 VPN 引擎...</div></div></body></html>",
                 "text/html", "utf-8", null);
 
         registerPhysicalNetworkMonitor();
         new Thread(this::startEngineAndLoadUI, "aethermesh-boot").start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        currentActivity = new WeakReference<>(this);
+        startKeepAliveService();
+        if (System.currentTimeMillis() - createdAtMs < 3500) {
+            return;
+        }
+        new Thread(() -> {
+            if (engineProcess == null || !engineProcess.isAlive() || !checkHealthz()) {
+                Log.w(TAG, "onResume detected dead engine; auto-recovering...");
+                startEngineAndLoadUI();
+            }
+        }, "aethermesh-resume-check").start();
+    }
+
+    private void startKeepAliveService() {
+        try {
+            Intent svc = new Intent(this, AetherKeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc);
+            } else {
+                startService(svc);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "startKeepAliveService failed: " + t.getMessage());
+        }
     }
 
     @Override
@@ -223,20 +268,27 @@ public class MainActivity extends Activity {
         return "'" + s.replace("'", "'\"'\"'") + "'";
     }
 
-    private boolean isSuBinaryPresent() {
+    private static boolean isSuBinaryPresent() {
+        Boolean cached = cachedSuPresent;
+        if (cached != null) {
+            return cached;
+        }
         String[] paths = new String[]{
                 "/system/bin/su", "/system/xbin/su", "/sbin/su",
                 "/debug_ramdisk/su", "/data/adb/magisk", "/data/adb/ksu", "/data/adb/ap"
         };
+        boolean found = false;
         for (String p : paths) {
             if (new File(p).exists()) {
-                return true;
+                found = true;
+                break;
             }
         }
-        return false;
+        cachedSuPresent = found;
+        return found;
     }
 
-    private Process startSuShell(int mode, String script) throws Exception {
+    private static Process startSuShell(int mode, String script) throws Exception {
         ProcessBuilder pb;
         if (mode == SU_ZERO_SH) {
             pb = new ProcessBuilder("/system/bin/su", "0", "/system/bin/sh", "-c", script);
@@ -247,7 +299,7 @@ public class MainActivity extends Activity {
         return pb.start();
     }
 
-    private int probeRootAccess(int timeoutSeconds) {
+    private static int probeRootAccess(int timeoutSeconds) {
         int[] modes = new int[]{SU_DASH_C, SU_ZERO_SH};
         for (int mode : modes) {
             Process p = null;
@@ -287,7 +339,7 @@ public class MainActivity extends Activity {
         return SU_NONE;
     }
 
-    private void runSuQuick(int mode, String script) {
+    private static void runSuQuick(int mode, String script) {
         if (mode == SU_NONE) {
             return;
         }
@@ -306,7 +358,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void requestEngineHttpShutdown() {
+    private static void requestEngineHttpShutdown() {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(BASE_URL + "/api/engine/shutdown").openConnection();
@@ -328,7 +380,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void stopRunningEngine(File dataDir) {
+    private static void stopRunningEngine(File dataDir) {
+        engineStopping = true;
         requestEngineHttpShutdown();
         try {
             Thread.sleep(160);
@@ -351,19 +404,80 @@ public class MainActivity extends Activity {
         engineVisionTcpSupported = false;
     }
 
-    private void attachEngineLogReader(Process procRef) {
+    private static void attachEngineLogReader(final Context appCtx, Process procRef) {
+        final File logFile = new File(new File(appCtx.getFilesDir(), "aethermesh"), "engine.log");
         new Thread(() -> {
+            FileOutputStream fos = null;
+            try {
+                File parent = logFile.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    parent.mkdirs();
+                }
+                if (logFile.exists() && logFile.length() > 256 * 1024) {
+                    //noinspection ResultOfMethodCallIgnored
+                    logFile.delete();
+                }
+                fos = new FileOutputStream(logFile, true);
+            } catch (Exception ignored) {
+            }
             try (BufferedReader br = new BufferedReader(new InputStreamReader(procRef.getInputStream()))) {
                 String line;
                 while ((line = br.readLine()) != null) {
                     Log.i(TAG, "[engine] " + line);
+                    if (fos != null) {
+                        try {
+                            fos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                            fos.flush();
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
             } catch (Exception ignored) {
+            } finally {
+                if (fos != null) {
+                    try {
+                        fos.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            // Auto-revive if engine died unexpectedly (e.g. OEM background/phantom kill).
+            int exitCode = -999;
+            try {
+                if (procRef.waitFor(2, TimeUnit.SECONDS)) {
+                    exitCode = procRef.exitValue();
+                }
+            } catch (Exception ignored) {
+            }
+            Log.w(TAG, "Engine process ended (exitCode=" + exitCode + ", stopping=" + engineStopping + ")");
+            if (!engineStopping && engineProcess == procRef) {
+                long now = System.currentTimeMillis();
+                long elapsed = now - lastAutoRestartMs;
+                long delayMs = elapsed >= 5000 ? 1500 : Math.max(1500, 5000 - elapsed);
+                lastAutoRestartMs = now + delayMs;
+                Log.w(TAG, "Engine exited unexpectedly; auto-restarting in " + delayMs + "ms...");
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException ignored) {
+                }
+                if (!engineStopping && engineProcess == procRef) {
+                    MainActivity act = currentActivity.get();
+                    if (act != null && !act.isFinishing()) {
+                        act.startEngineAndLoadUI();
+                    } else {
+                        try {
+                            ensureEngineStartedStatic(appCtx, false, false);
+                        } catch (Exception e) {
+                            Log.e(TAG, "Headless engine auto-restart failed", e);
+                        }
+                    }
+                }
             }
         }, "aethermesh-engine-log").start();
     }
 
-    private boolean waitEngineReady(Process procRef, int maxAttempts) throws InterruptedException {
+    private static boolean waitEngineReady(Process procRef, int maxAttempts) throws InterruptedException {
         for (int i = 0; i < maxAttempts; i++) {
             if (checkHealthz()) {
                 return true;
@@ -376,7 +490,7 @@ public class MainActivity extends Activity {
         return checkHealthz();
     }
 
-    private boolean startEngineWithSu(int suMode, File engineBin, File dataDir, String dnsList) {
+    private static boolean startEngineWithSu(Context appCtx, int suMode, File engineBin, File dataDir, String dnsList) {
         StringBuilder args = new StringBuilder();
         args.append(" --listen ").append(shellQuote("127.0.0.1:" + ENGINE_PORT));
         args.append(" --data-dir ").append(shellQuote(dataDir.getAbsolutePath()));
@@ -384,7 +498,9 @@ public class MainActivity extends Activity {
         if (!dnsList.isEmpty()) {
             args.append(" --dns ").append(shellQuote(dnsList));
         }
-        String envPrefix = "export HOME=" + shellQuote(dataDir.getAbsolutePath())
+        String routeFix = "ip route get 10.0.2.2 >/dev/null 2>&1 || (ip route show table 1015 2>/dev/null | grep -Fq '10.0.2.2' && ip rule add prio 31000 from all lookup 1015 2>/dev/null || true); ";
+        String envPrefix = routeFix
+                + "export HOME=" + shellQuote(dataDir.getAbsolutePath())
                 + " AETHERMESH_DATA_DIR=" + shellQuote(dataDir.getAbsolutePath())
                 + " PATH='/system/bin:/system/xbin:/sbin:/debug_ramdisk:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin'; ";
 
@@ -397,7 +513,7 @@ public class MainActivity extends Activity {
             try {
                 Process p = startSuShell(suMode, script);
                 engineProcess = p;
-                attachEngineLogReader(p);
+                attachEngineLogReader(appCtx, p);
                 if (waitEngineReady(p, 50) && engineRunningAsRoot) {
                     Log.i(TAG, "AetherMesh engine started with Root (visiontcp=" + engineVisionTcpSupported + ")");
                     return true;
@@ -413,11 +529,31 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    private synchronized void ensureEngineStarted() throws Exception {
+    public static void ensureHeadlessEngineAsync(final Context context) {
+        if (context == null) {
+            return;
+        }
+        final Context appCtx = context.getApplicationContext();
+        new Thread(() -> {
+            try {
+                isSuBinaryPresent();
+                ensureEngineStartedStatic(appCtx, false, false);
+            } catch (Throwable t) {
+                Log.w(TAG, "ensureHeadlessEngineAsync failed: " + t.getMessage());
+            }
+        }, "aethermesh-headless-boot").start();
+    }
+
+    private void ensureEngineStarted() throws Exception {
         ensureEngineStarted(false, false);
     }
 
-    private synchronized void ensureEngineStarted(boolean forceRestart, boolean requestRoot) throws Exception {
+    private void ensureEngineStarted(boolean forceRestart, boolean requestRoot) throws Exception {
+        ensureEngineStartedStatic(getApplicationContext(), forceRestart, requestRoot);
+    }
+
+    private static void ensureEngineStartedStatic(Context appCtx, boolean forceRestart, boolean requestRoot) throws Exception {
+        synchronized (ENGINE_LOCK) {
         if (sessionToken == null || sessionToken.isEmpty()) {
             byte[] buf = new byte[24];
             new SecureRandom().nextBytes(buf);
@@ -431,13 +567,13 @@ public class MainActivity extends Activity {
             return;
         }
 
-        File nativeDir = new File(getApplicationInfo().nativeLibraryDir);
+        File nativeDir = new File(appCtx.getApplicationInfo().nativeLibraryDir);
         File engineBin = new File(nativeDir, "libaethermesh_engine.so");
         if (!engineBin.exists()) {
             throw new IllegalStateException("Engine binary missing: " + engineBin.getAbsolutePath());
         }
 
-        File dataDir = new File(getFilesDir(), "aethermesh");
+        File dataDir = new File(appCtx.getFilesDir(), "aethermesh");
         if (!dataDir.exists()) {
             //noinspection ResultOfMethodCallIgnored
             dataDir.mkdirs();
@@ -446,13 +582,15 @@ public class MainActivity extends Activity {
         if (forceRestart || engineProcess != null || checkHealthz()) {
             stopRunningEngine(dataDir);
         }
+        engineStopping = false;
 
-        String dnsList = collectActiveDnsServers();
-        boolean autoRoot = prefs().getBoolean(KEY_PREFER_ROOT, false) && prefs().getBoolean(KEY_ROOT_GRANTED_ONCE, false);
+        String dnsList = collectActiveDnsServersStatic(appCtx);
+        SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        boolean autoRoot = sp.getBoolean(KEY_PREFER_ROOT, false);
         if (requestRoot || autoRoot) {
             int suMode = probeRootAccess(requestRoot ? 20 : 3);
-            if (suMode != SU_NONE && startEngineWithSu(suMode, engineBin, dataDir, dnsList)) {
-                prefs().edit().putBoolean(KEY_PREFER_ROOT, true).putBoolean(KEY_ROOT_GRANTED_ONCE, true).apply();
+            if (suMode != SU_NONE && startEngineWithSu(appCtx, suMode, engineBin, dataDir, dnsList)) {
+                sp.edit().putBoolean(KEY_PREFER_ROOT, true).putBoolean(KEY_ROOT_GRANTED_ONCE, true).apply();
                 return;
             }
             if (requestRoot) {
@@ -479,7 +617,7 @@ public class MainActivity extends Activity {
         pb.environment().put("AETHERMESH_DATA_DIR", dataDir.getAbsolutePath());
         pb.redirectErrorStream(true);
         engineProcess = pb.start();
-        attachEngineLogReader(engineProcess);
+        attachEngineLogReader(appCtx, engineProcess);
 
         if (waitEngineReady(engineProcess, 60)) {
             return;
@@ -488,25 +626,28 @@ public class MainActivity extends Activity {
             throw new IllegalStateException("Engine exited early with code " + engineProcess.exitValue());
         }
         throw new IllegalStateException("Engine health check timed out");
+        }
     }
 
     private void startEngineAndLoadUI() {
         try {
+            isSuBinaryPresent();
             ensureEngineStarted();
             scheduleNetworkRefresh(true);
-            runOnUiThread(() -> {
-                CookieManager cm = CookieManager.getInstance();
-                cm.setAcceptCookie(true);
-                cm.setCookie(BASE_URL, "aether_mobile_token=" + sessionToken + "; Path=/; SameSite=Strict");
-                cm.flush();
-                webView.loadUrl(BASE_URL + "/");
-            });
+            CookieManager cm = CookieManager.getInstance();
+            cm.setAcceptCookie(true);
+            cm.setCookie(BASE_URL, "aether_mobile_token=" + sessionToken + "; Path=/; SameSite=Strict");
+            cm.flush();
+            runOnUiThread(() -> webView.loadUrl(BASE_URL + "/"));
         } catch (Exception e) {
             Log.e(TAG, "Failed to start AetherMesh engine", e);
             final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+            final boolean dark = isSystemDarkMode();
+            final String errBg = dark ? "#101115" : "#F4F7FB";
+            final String errText = dark ? "#f3f6fb" : "#0f172a";
             runOnUiThread(() -> webView.loadDataWithBaseURL(null,
-                    "<html><body style='margin:0;padding:24px;background:#101115;color:#ff4d67;font-family:sans-serif;'>"
-                            + "<h3>引擎启动失败</h3><pre style='color:#f3f6fb;white-space:pre-wrap;'>" + msg + "</pre></body></html>",
+                    "<html><body style='margin:0;padding:24px;background:" + errBg + ";color:#dc2626;font-family:sans-serif;'>"
+                            + "<h3>引擎启动失败</h3><pre style='color:" + errText + ";white-space:pre-wrap;'>" + msg + "</pre></body></html>",
                     "text/html", "utf-8", null));
         }
     }
@@ -542,7 +683,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean checkHealthz() {
+    private static boolean checkHealthz() {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(BASE_URL + "/healthz").openConnection();
@@ -655,15 +796,19 @@ public class MainActivity extends Activity {
     }
 
     private NetworkSnapshot collectPhysicalNetworkSnapshot() {
-        return collectPhysicalNetworkSnapshot(null);
+        return collectPhysicalNetworkSnapshotStatic(getApplicationContext(), null);
+    }
+
+    private NetworkSnapshot collectPhysicalNetworkSnapshot(Network excludeNetwork) {
+        return collectPhysicalNetworkSnapshotStatic(getApplicationContext(), excludeNetwork);
     }
 
     @SuppressWarnings("deprecation")
-    private NetworkSnapshot collectPhysicalNetworkSnapshot(Network excludeNetwork) {
+    private static NetworkSnapshot collectPhysicalNetworkSnapshotStatic(Context appCtx, Network excludeNetwork) {
         NetworkSnapshot snap = new NetworkSnapshot();
         Set<String> dnsOrdered = new LinkedHashSet<>();
         try {
-            ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+            ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) {
                 return snap;
             }
@@ -762,7 +907,11 @@ public class MainActivity extends Activity {
     }
 
     private String collectActiveDnsServers() {
-        return String.join(",", collectPhysicalNetworkSnapshot().dnsServers);
+        return collectActiveDnsServersStatic(getApplicationContext());
+    }
+
+    private static String collectActiveDnsServersStatic(Context appCtx) {
+        return String.join(",", collectPhysicalNetworkSnapshotStatic(appCtx, null).dnsServers);
     }
 
     private void registerPhysicalNetworkMonitor() {
@@ -973,7 +1122,61 @@ public class MainActivity extends Activity {
         super.onBackPressed();
     }
 
+    private boolean isSystemDarkMode() {
+        int nightMask = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return nightMask == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyNativeThemeChrome(boolean dark) {
+        int bgColor = Color.parseColor(dark ? "#101115" : "#F4F7FB");
+        int navColor = Color.parseColor(dark ? "#181A21" : "#FFFFFF");
+        if (rootContainer != null) {
+            rootContainer.setBackgroundColor(bgColor);
+        }
+        if (webView != null) {
+            webView.setBackgroundColor(bgColor);
+        }
+        Window win = getWindow();
+        if (win == null) {
+            return;
+        }
+        win.setStatusBarColor(bgColor);
+        win.setNavigationBarColor(navColor);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController ctrl = win.getInsetsController();
+            if (ctrl != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                ctrl.setSystemBarsAppearance(dark ? 0 : mask, mask);
+            }
+        } else {
+            View decor = win.getDecorView();
+            if (decor != null) {
+                int flags = decor.getSystemUiVisibility();
+                if (dark) {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                } else {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                }
+                decor.setSystemUiVisibility(flags);
+            }
+        }
+    }
+
     private class AndroidBridge {
+        @JavascriptInterface
+        public void setTheme(String theme) {
+            final boolean dark = "dark".equalsIgnoreCase(theme);
+            runOnUiThread(() -> applyNativeThemeChrome(dark));
+        }
+
         @JavascriptInterface
         public void copyToClipboard(String text) {
             runOnUiThread(() -> {

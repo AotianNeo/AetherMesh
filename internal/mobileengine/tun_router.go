@@ -293,7 +293,7 @@ func (r *UserspaceTUNRouter) ResolvedExitPeer() string {
 		}
 	}
 	// Prefer non-friend direct VisionTCP / TCP devices first.
-	for _, wantProto := range []string{"visiontcp", "tcp", "webrtc", ""} {
+	for _, wantProto := range []string{"visiontcp", "visiontcp-punch", "tcp", "tcp-punch", "udp-punch", "webrtc", ""} {
 		for _, p := range peers {
 			if p.Friend {
 				continue

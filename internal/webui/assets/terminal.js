@@ -27,10 +27,10 @@
   };
 
   var DARK_XTERM_THEME = {
-    background: '#0b0e14',
+    background: '#0c1017',
     foreground: '#e2e8f0',
-    cursor: '#00f782',
-    cursorAccent: '#0b0e14',
+    cursor: '#10b981',
+    cursorAccent: '#0c1017',
     selectionBackground: 'rgba(56, 189, 248, 0.28)',
     black: '#1e293b',
     red: '#f87171',
@@ -51,10 +51,10 @@
   };
 
   var LIGHT_XTERM_THEME = {
-    background: '#ffffff',
-    foreground: '#0f172a',
+    background: '#fbfcfe',
+    foreground: '#1e293b',
     cursor: '#2563eb',
-    cursorAccent: '#ffffff',
+    cursorAccent: '#fbfcfe',
     selectionBackground: 'rgba(37, 99, 235, 0.2)',
     black: '#0f172a',
     red: '#dc2626',
@@ -238,20 +238,52 @@
       return arr;
     }
 
+    function resolveThemeObj(themeOpt) {
+      if (themeOpt && typeof themeOpt === 'object') return themeOpt;
+      if (themeOpt === 'light') return LIGHT_XTERM_THEME;
+      if (themeOpt === 'dark') return DARK_XTERM_THEME;
+      try {
+        if (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset) {
+          return document.documentElement.dataset.theme === 'light' ? LIGHT_XTERM_THEME : DARK_XTERM_THEME;
+        }
+      } catch (_) {}
+      return DARK_XTERM_THEME;
+    }
+
+    function setTheme(themeOpt) {
+      opts.theme = themeOpt;
+      var tObj = resolveThemeObj(themeOpt);
+      if (term) {
+        try {
+          if (term.options) {
+            term.options.theme = tObj;
+          } else if (typeof term.setOption === 'function') {
+            term.setOption('theme', tObj);
+          }
+        } catch (_) {}
+      }
+      if (containerEl && containerEl.style) {
+        containerEl.style.backgroundColor = tObj.background;
+      }
+    }
+
     function ensureXTerm() {
       if (destroyed || term) return Boolean(term);
       var TermCtor = global.Terminal;
       if (typeof TermCtor !== 'function') return false;
 
       var narrow = containerEl.clientWidth > 0 && containerEl.clientWidth < 540;
-      var termTheme = opts.theme === 'light'
-        ? LIGHT_XTERM_THEME
-        : (opts.theme && typeof opts.theme === 'object' ? opts.theme : DARK_XTERM_THEME);
+      var termTheme = resolveThemeObj(opts.theme);
+      if (containerEl && containerEl.style) {
+        containerEl.style.backgroundColor = termTheme.background;
+      }
 
       term = new TermCtor({
         cursorBlink: true,
+        cursorStyle: 'bar',
         scrollback: 5000,
-        fontSize: narrow ? 12.5 : 13,
+        fontSize: narrow ? 12.5 : 13.5,
+        lineHeight: 1.32,
         fontFamily: '"SF Mono", "JetBrains Mono", "Roboto Mono", Menlo, Consolas, monospace',
         theme: termTheme
       });
@@ -873,13 +905,21 @@
 
     ensureXTerm();
 
+    function focus() {
+      if (term && typeof term.focus === 'function') {
+        try { term.focus(); } catch (_) {}
+      }
+    }
+
     return {
       setProfile: setProfile,
+      setTheme: setTheme,
       listSessions: listSessions,
       open: open,
       attach: attach,
       close: close,
       fit: fit,
+      focus: focus,
       clear: clear,
       sendText: sendText,
       sendCtrl: sendCtrl,

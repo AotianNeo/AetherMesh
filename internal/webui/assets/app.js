@@ -94,13 +94,13 @@
     zh: {
       nav_overview: '总览与隧道',
       nav_topology: '设备与拓扑',
-      nav_console: '终端与命令',
+      nav_console: '终端',
       nav_desktop: '远程桌面',
       nav_chat: '端到端聊天',
       nav_settings: '账号与设置',
       mob_overview: '总览/VPN',
       mob_topology: '设备与拓扑',
-      mob_console: '终端与命令',
+      mob_console: '终端',
       mob_chat_settings: '消息与设置',
       title_overview_vpn: '系统 VPN 隧道',
       sub_terminal: '交互终端',
@@ -126,14 +126,70 @@
       act_view_only: '只看模式',
       act_files: '文件传输',
       act_term: '终端',
+      act_update: '更新版本',
       act_more: '更多',
       owner_self: '自有设备',
-      owner_friend: '好友'
+      owner_friend: '好友',
+      sec_online_devices: '在线设备',
+      btn_replay_fx: '重播动效',
+      banner_upgrade_title: '检测到后台特权服务版本落后',
+      banner_upgrade_desc: '后台 root 守护进程位于 /Library/Application Support/AetherMesh/aethermesh-daemon，命令行更新前端 .app 不会越权静默覆盖它。点击右侧授权升级一次后，后续仅更新界面将不再提示。',
+      btn_upgrade_daemon: '立即升级后台服务',
+      btn_dismiss: '暂不提示',
+      banner_vision_title: '当前以普通用户权限运行，已自动退回 Real TCP',
+      btn_install_daemon: '一次授权后台服务',
+      btn_copy_sudo: '复制 sudo 命令',
+      kpi_mesh_status: 'Mesh 网络状态',
+      kpi_local_agent: '本地双协议 Agent (SOCKS5 / HTTP)',
+      kpi_selected_device: '当前选中设备',
+      lbl_address: '地址',
+      btn_copy: '复制',
+      card_exit_title: '一键切换智能 Agent 出口设备',
+      card_exit_desc: '访问 *.mesh:<端口> 会自动直连对应设备；其它流量走下方选中的出口设备',
+      card_quick_actions: '快捷操作',
+      qa_open_term: '打开当前设备终端',
+      qa_sysinfo: '查询设备系统详情',
+      qa_chat: '发送端到端消息',
+      qa_desktop: '打开远程桌面',
+      qa_mnemonic: '查看本机助记词',
+      qa_copy_router: '复制路由器地址 192.168.1.1',
+      qa_copy_mesh: '复制 .mesh 魔法域名',
+      topo_online: '在线对端',
+      topo_direct: '直连链路',
+      topo_relay: '多跳链路',
+      topo_self_vip: '本机虚拟 IP',
+      topo_legend_relay: '多跳中继',
+      topo_mode_split: '并排',
+      topo_mode_graph: '拓扑',
+      topo_mode_list: '列表',
+      topo_reset: '重置布局',
+      status_online_tpl: '在线 · {n} 台设备',
+      status_offline: '离线',
+      tun_running: '运行中',
+      tun_off: 'TUN 未开',
+      btn_tun_on: '开启网卡',
+      btn_tun_off: '关闭网卡',
+      agent_off: 'Agent 未开',
+      btn_agent_on: '开启 Agent',
+      btn_agent_off: '停止 Agent',
+      exit_direct_only: '直连 (仅 *.mesh 走 Mesh)',
+      lbl_proto: '连接协议：',
+      lbl_vip: '虚拟 IP：',
+      tag_owned: '自有',
+      tag_controlled: '单向受控',
+      hop_lan: '局域网直连',
+      hop_direct: '直连 1跳',
+      hop_relay: '中继 {n}跳',
+      hop_wait: '等待打洞',
+      btn_connect: '连接',
+      btn_disconnect: '断开',
+      chat_empty_title: '端到端加密通道已就绪',
+      chat_empty_sub: '所有消息均使用 AES-256-GCM 端到端加密传输，发送第一条消息开始对话'
     },
     en: {
       nav_overview: 'Overview & Tunnel',
       nav_topology: 'Devices & Mesh',
-      nav_console: 'Terminal & Exec',
+      nav_console: 'Terminal',
       nav_desktop: 'Remote Desktop',
       nav_chat: 'Encrypted Chat',
       nav_settings: 'Account & Settings',
@@ -165,9 +221,65 @@
       act_view_only: 'View Only',
       act_files: 'Files',
       act_term: 'Terminal',
+      act_update: 'Update',
       act_more: 'More',
       owner_self: 'My Device',
-      owner_friend: 'Contact'
+      owner_friend: 'Contact',
+      sec_online_devices: 'Online Devices',
+      btn_replay_fx: 'Replay FX',
+      banner_upgrade_title: 'Background Privileged Daemon Outdated',
+      banner_upgrade_desc: 'The root daemon at /Library/Application Support/AetherMesh/aethermesh-daemon is older than this app. Authorize once on the right to upgrade seamlessly.',
+      btn_upgrade_daemon: 'Upgrade Daemon',
+      btn_dismiss: 'Dismiss',
+      banner_vision_title: 'Running Without Root — Using Real TCP Fallback',
+      btn_install_daemon: 'Authorize Service',
+      btn_copy_sudo: 'Copy sudo Command',
+      kpi_mesh_status: 'Mesh Status',
+      kpi_local_agent: 'Local Dual-Stack Agent (SOCKS5 / HTTP)',
+      kpi_selected_device: 'Selected Device',
+      lbl_address: 'Address',
+      btn_copy: 'Copy',
+      card_exit_title: 'One-Click Smart Exit Selection',
+      card_exit_desc: '*.mesh:<port> connects directly to matching devices; other traffic routes via the selected exit below',
+      card_quick_actions: 'Quick Actions',
+      qa_open_term: 'Open Terminal',
+      qa_sysinfo: 'System Info',
+      qa_chat: 'Encrypted Chat',
+      qa_desktop: 'Remote Desktop',
+      qa_mnemonic: 'Recovery Phrase',
+      qa_copy_router: 'Copy Router 192.168.1.1',
+      qa_copy_mesh: 'Copy .mesh Domain',
+      topo_online: 'Online Peers',
+      topo_direct: 'Direct Links',
+      topo_relay: 'Multi-Hop',
+      topo_self_vip: 'Local Virtual IP',
+      topo_legend_relay: 'Multi-Hop Relay',
+      topo_mode_split: 'Split',
+      topo_mode_graph: 'Graph',
+      topo_mode_list: 'List',
+      topo_reset: 'Reset Layout',
+      status_online_tpl: 'Online · {n} Devices',
+      status_offline: 'Offline',
+      tun_running: 'Active',
+      tun_off: 'TUN Off',
+      btn_tun_on: 'Enable TUN',
+      btn_tun_off: 'Disable TUN',
+      agent_off: 'Agent Off',
+      btn_agent_on: 'Start Agent',
+      btn_agent_off: 'Stop Agent',
+      exit_direct_only: 'Direct (*.mesh Only)',
+      lbl_proto: 'Transport: ',
+      lbl_vip: 'Virtual IP: ',
+      tag_owned: 'Mine',
+      tag_controlled: 'Controlled',
+      hop_lan: 'LAN Direct',
+      hop_direct: 'Direct · 1h',
+      hop_relay: 'Relay · {n}h',
+      hop_wait: 'Punching',
+      btn_connect: 'Connect',
+      btn_disconnect: 'Disconnect',
+      chat_empty_title: 'End-to-End Encrypted Channel Ready',
+      chat_empty_sub: 'All messages are protected with AES-256-GCM E2E encryption. Send your first message below.'
     }
   };
 
@@ -184,22 +296,18 @@
     return Boolean((state.caps && state.caps.file_transfer) || canRemoteDesktop());
   }
 
-  function resolveEffectiveTheme(mode, profile) {
+  function resolveEffectiveTheme(mode) {
     if (mode === 'light' || mode === 'dark') return mode;
     let sysDark = false;
-    let sysLight = false;
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
       try {
         sysDark = Boolean(window.matchMedia('(prefers-color-scheme: dark)').matches);
-        sysLight = Boolean(window.matchMedia('(prefers-color-scheme: light)').matches);
       } catch (_) {}
-    }
-    if (profile === 'mobile') {
-      return sysLight ? 'light' : 'dark';
     }
     return sysDark ? 'dark' : 'light';
   }
 
+  let lastAndroidNativeTheme = '';
   function applyTheme(nextMode, persist) {
     if (nextMode === 'auto' || nextMode === 'light' || nextMode === 'dark') {
       themeMode = nextMode;
@@ -208,6 +316,22 @@
     const profile = state.profile || 'desktop';
     const effective = resolveEffectiveTheme(themeMode, profile);
     document.documentElement.dataset.theme = effective;
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.setTheme) {
+        window.webkit.messageHandlers.setTheme.postMessage(themeMode === 'auto' ? 'auto' : effective);
+      }
+    } catch (_) {}
+    try {
+      if (window.AndroidBridge && typeof window.AndroidBridge.setTheme === 'function' && lastAndroidNativeTheme !== effective) {
+        lastAndroidNativeTheme = effective;
+        window.AndroidBridge.setTheme(effective);
+      }
+    } catch (_) {}
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aetherBridge) {
+        window.webkit.messageHandlers.aetherBridge.postMessage({ action: 'setTheme', theme: effective });
+      }
+    } catch (_) {}
 
     document.querySelectorAll('#themeModeGroup [data-theme-opt]').forEach(btn => {
       btn.classList.toggle('active', btn.getAttribute('data-theme-opt') === themeMode);
@@ -218,6 +342,9 @@
     }
     if (topoCtrl && typeof topoCtrl.update === 'function') {
       topoCtrl.update(state);
+    }
+    if (termCtrl && typeof termCtrl.setTheme === 'function') {
+      termCtrl.setTheme(effective);
     }
   }
 
@@ -242,7 +369,14 @@
     if (desktopCtrl && typeof desktopCtrl.setLang === 'function') {
       desktopCtrl.setLang(uiLang);
     }
+    if (topoCtrl && typeof topoCtrl.update === 'function') {
+      topoCtrl.update(state);
+    }
     updateNavIndicators();
+    if (persist) {
+      lastChatLen = -1;
+      refresh();
+    }
   }
 
   function errMsg(err) {
@@ -311,9 +445,9 @@
 
   function formatHopText(p) {
     if (!p) return '';
-    if (p.direct) return p.lan ? '局域网直连' : '直连 1跳';
-    if (p.hops > 0) return '中继 ' + Number(p.hops) + '跳';
-    return '等待打洞';
+    if (p.direct) return p.lan ? tr('hop_lan') : tr('hop_direct');
+    if (p.hops > 0) return tr('hop_relay').replace('{n}', String(Number(p.hops)));
+    return tr('hop_wait');
   }
 
   function clearNode(el) {
@@ -473,6 +607,8 @@
         }
         renderTopologyDetail();
       });
+    } else if (topoCtrl && typeof topoCtrl.update === 'function') {
+      topoCtrl.update(state);
     }
 
     if (name === 'console') {
@@ -1355,7 +1491,7 @@
 
       const badges = document.createElement('div');
       badges.className = 'topo-detail-badges';
-      badges.appendChild(makePill(state.visionTCPSupported ? 'pill-green' : 'pill-blue', state.visionTCPSupported ? 'VisionTCP 就绪' : 'Real TCP'));
+      badges.appendChild(makePill('pill-green', 'Real TCP · 双栈打洞'));
       if (state.caps.tun_desktop) {
         badges.appendChild(makePill(state.tunActive ? 'pill-green' : 'pill-muted', state.tunActive ? ((state.tunIface || 'TUN') + ' 运行中') : '虚拟网卡未开'));
       }
@@ -1526,6 +1662,10 @@
       mkActionBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(peer.node_id));
     }
     mkActionBtn('打开交互终端', 'btn-ghost', () => openInteractiveTerminal(peer.node_id));
+    if (state.profile !== 'mobile' && !(peer.friend && peer.scope === 'chat')) {
+      const isAndroidPeer = String(peer.os || '').toLowerCase().includes('android');
+      mkActionBtn('给对方更新最新版本', isAndroidPeer ? 'btn-soft-green' : 'btn-ghost', () => openPeerUpdateSheet(peer));
+    }
     mkActionBtn('命令执行与系统详情', 'btn-ghost', () => openDeviceTool(peer));
     if (state.caps.chat) {
       mkActionBtn('发送端到端消息', 'btn-ghost', () => openChatRoom(peer.node_id, peer.node_id));
@@ -1560,6 +1700,12 @@
       const l = document.createElementNS(ns, 'line');
       l.setAttribute('x1', '10'); l.setAttribute('y1', '18'); l.setAttribute('x2', '14'); l.setAttribute('y2', '18');
       svg.appendChild(r); svg.appendChild(l);
+    } else if (raw.indexOf('darwin') >= 0 || raw.indexOf('mac') >= 0) {
+      const scr = document.createElementNS(ns, 'rect');
+      scr.setAttribute('x', '4'); scr.setAttribute('y', '4'); scr.setAttribute('width', '16'); scr.setAttribute('height', '11'); scr.setAttribute('rx', '2');
+      const base = document.createElementNS(ns, 'path');
+      base.setAttribute('d', 'M2 19h20');
+      svg.appendChild(scr); svg.appendChild(base);
     } else if (raw.indexOf('win') >= 0) {
       [[3, 3, 8, 8], [13, 3, 8, 8], [3, 13, 8, 8], [13, 13, 8, 8]].forEach(b => {
         const rect = document.createElementNS(ns, 'rect');
@@ -1568,13 +1714,15 @@
         svg.appendChild(rect);
       });
     } else {
-      const r = document.createElementNS(ns, 'rect');
-      r.setAttribute('x', '2'); r.setAttribute('y', '3'); r.setAttribute('width', '20'); r.setAttribute('height', '14'); r.setAttribute('rx', '2.2');
-      const l1 = document.createElementNS(ns, 'line');
-      l1.setAttribute('x1', '8'); l1.setAttribute('y1', '21'); l1.setAttribute('x2', '16'); l1.setAttribute('y2', '21');
-      const l2 = document.createElementNS(ns, 'line');
-      l2.setAttribute('x1', '12'); l2.setAttribute('y1', '17'); l2.setAttribute('x2', '12'); l2.setAttribute('y2', '21');
-      svg.appendChild(r); svg.appendChild(l1); svg.appendChild(l2);
+      const r1 = document.createElementNS(ns, 'rect');
+      r1.setAttribute('x', '3'); r1.setAttribute('y', '4'); r1.setAttribute('width', '18'); r1.setAttribute('height', '6.5'); r1.setAttribute('rx', '1.8');
+      const r2 = document.createElementNS(ns, 'rect');
+      r2.setAttribute('x', '3'); r2.setAttribute('y', '13.5'); r2.setAttribute('width', '18'); r2.setAttribute('height', '6.5'); r2.setAttribute('rx', '1.8');
+      const d1 = document.createElementNS(ns, 'circle');
+      d1.setAttribute('cx', '7'); d1.setAttribute('cy', '7.25'); d1.setAttribute('r', '0.9'); d1.setAttribute('fill', 'currentColor');
+      const d2 = document.createElementNS(ns, 'circle');
+      d2.setAttribute('cx', '7'); d2.setAttribute('cy', '16.75'); d2.setAttribute('r', '0.9'); d2.setAttribute('fill', 'currentColor');
+      svg.appendChild(r1); svg.appendChild(r2); svg.appendChild(d1); svg.appendChild(d2);
     }
     wrap.appendChild(svg);
     return wrap;
@@ -1663,7 +1811,10 @@
       b.type = 'button';
       b.className = 'btn btn-xs ' + cls;
       b.textContent = label;
-      b.addEventListener('click', handler);
+      b.addEventListener('click', ev => {
+        ev.stopPropagation();
+        handler(ev);
+      });
       actRow.appendChild(b);
     };
     if (canRemoteDesktop()) {
@@ -1674,6 +1825,10 @@
       mkBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(p.node_id));
     }
     mkBtn(tr('act_term'), 'btn-ghost', () => openInteractiveTerminal(p.node_id));
+    if (state.profile !== 'mobile' && !(p.friend && p.scope === 'chat')) {
+      const isAndroidPeer = String(p.os || '').toLowerCase().includes('android');
+      mkBtn(tr('act_update'), isAndroidPeer ? 'btn-soft-green' : 'btn-ghost', () => openPeerUpdateSheet(p));
+    }
     mkBtn(tr('act_more'), 'btn-ghost', () => openDeviceTool(p));
     card.appendChild(actRow);
     return card;
@@ -1684,28 +1839,46 @@
     const countBadge = $('deviceListCountBadge');
     if (countBadge) countBadge.textContent = peers.length + (uiLang === 'en' ? '' : ' 台');
     if (!listEl) return;
-    clearNode(listEl);
 
+    const scrollBox = listEl.closest('.content');
+    const prevScroll = scrollBox ? scrollBox.scrollTop : 0;
+
+    const frag = document.createDocumentFragment();
     if (peers.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.textContent = state.connected
         ? '正在通过去中心化引导与局域网发现同账号设备...'
         : '尚未连接 Mesh 网络，请先登录或点击连接';
-      listEl.appendChild(empty);
-      return;
+      frag.appendChild(empty);
+    } else {
+      peers.forEach(p => {
+        frag.appendChild(createUUDeviceCard(p));
+      });
     }
-
-    peers.forEach(p => {
-      listEl.appendChild(createUUDeviceCard(p));
-    });
+    listEl.replaceChildren(frag);
+    if (scrollBox && scrollBox.scrollTop !== prevScroll) {
+      scrollBox.scrollTop = prevScroll;
+    }
   }
 
   /* ==================== Device Quick Tool Sheet & Commands ==================== */
   function openDeviceTool(peer) {
     if (!peer) return;
     activeToolTarget = peer.node_id;
-    selectPeer(peer.node_id);
+    selectedNode = peer.node_id;
+    topoSelectedId = peer.node_id;
+    if (topoCtrl) {
+      topoCtrl.selectNode(topoSelectedId);
+    }
+    // Update selected highlight in-place without tearing down the background list or resetting scroll.
+    const listEl = $('deviceCardsList');
+    if (listEl) {
+      listEl.querySelectorAll('.uu-device-card').forEach(card => {
+        const nameEl = card.querySelector('.uu-card-name');
+        card.classList.toggle('selected', Boolean(nameEl && nameEl.textContent === peer.node_id));
+      });
+    }
     if ($('toolSheetTitle')) $('toolSheetTitle').textContent = peer.node_id;
     if ($('toolSheetMeta')) {
       $('toolSheetMeta').textContent = ((peer.transport || 'mesh').toUpperCase()) + ' · ' + (peer.remote_addr || peer.virtual_ip || '');
@@ -1724,6 +1897,231 @@
       out.textContent = '';
     }
     openModal('deviceToolSheet');
+  }
+
+  /* ==================== Remote Peer Latest APK Push & Update ==================== */
+  let peerUpdTargetPeer = null;
+  let peerUpdLocalPkg = null;
+  let peerUpdCustomFile = null;
+  let peerUpdPollTimer = null;
+  let peerUpdRunning = false;
+
+  function stopPeerUpdatePolling() {
+    if (peerUpdPollTimer) {
+      clearInterval(peerUpdPollTimer);
+      peerUpdPollTimer = null;
+    }
+  }
+
+  function formatSizeMB(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return '0 B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function renderPeerUpdatePkgUI() {
+    const nameEl = $('peerUpdPkgName');
+    const metaEl = $('peerUpdPkgMeta');
+    const pathEl = $('peerUpdPkgPath');
+    const startBtn = $('btnPeerUpdStart');
+    if (peerUpdCustomFile) {
+      if (nameEl) nameEl.textContent = peerUpdCustomFile.name + '（已手动选择）';
+      if (metaEl) metaEl.textContent = formatSizeMB(peerUpdCustomFile.size) + ' · 本地文件直传';
+      if (pathEl) {
+        pathEl.textContent = '将直接上传此 APK 并自动校验 SHA-256';
+        pathEl.classList.remove('is-hidden');
+      }
+      if (startBtn && !peerUpdRunning) startBtn.disabled = false;
+      return;
+    }
+    if (peerUpdLocalPkg && peerUpdLocalPkg.found) {
+      if (nameEl) nameEl.textContent = peerUpdLocalPkg.filename || 'AetherMesh-arm64.apk';
+      const shortHash = peerUpdLocalPkg.sha256 ? peerUpdLocalPkg.sha256.slice(0, 12) : '';
+      if (metaEl) {
+        metaEl.textContent = [
+          formatSizeMB(peerUpdLocalPkg.size),
+          peerUpdLocalPkg.mod_time || '',
+          shortHash ? ('SHA256 ' + shortHash) : ''
+        ].filter(Boolean).join(' · ');
+      }
+      if (pathEl) {
+        pathEl.textContent = (peerUpdLocalPkg.source ? '[' + peerUpdLocalPkg.source + '] ' : '') + (peerUpdLocalPkg.path || '');
+        pathEl.classList.remove('is-hidden');
+      }
+      if (startBtn && !peerUpdRunning) startBtn.disabled = false;
+    } else {
+      if (nameEl) nameEl.textContent = '未自动检测到本地 APK';
+      if (metaEl) metaEl.textContent = '请点击右侧「选择本地 APK」指定 AetherMesh-arm64.apk';
+      if (pathEl) pathEl.classList.add('is-hidden');
+      if (startBtn && !peerUpdRunning) startBtn.disabled = true;
+    }
+  }
+
+  async function refreshLocalUpdatePackage() {
+    peerUpdCustomFile = null;
+    if ($('peerUpdFileInput')) $('peerUpdFileInput').value = '';
+    if ($('peerUpdPkgName')) $('peerUpdPkgName').textContent = '正在检测本机最新 APK...';
+    if ($('peerUpdPkgMeta')) $('peerUpdPkgMeta').textContent = '自动搜索本机构建产物与桌面目录...';
+    try {
+      peerUpdLocalPkg = await API.fetchLocalUpdatePackage();
+    } catch (err) {
+      peerUpdLocalPkg = { found: false, error: errMsg(err) };
+    }
+    renderPeerUpdatePkgUI();
+  }
+
+  function renderPeerUpdateJobProgress(job) {
+    const wrap = $('peerUpdProgressWrap');
+    const bar = $('peerUpdBarFill');
+    const msg = $('peerUpdMsg');
+    const metrics = $('peerUpdMetrics');
+    const detail = $('peerUpdDetail');
+    const startBtn = $('btnPeerUpdStart');
+    if (wrap) wrap.classList.remove('is-hidden');
+
+    const step = Number((job && job.step) || 1);
+    const st = (job && job.state) || 'probing';
+    for (let i = 1; i <= 4; i++) {
+      const el = $('peerUpdStep' + i);
+      if (!el) continue;
+      el.classList.toggle('done', st === 'done' || i < step);
+      el.classList.toggle('active', st !== 'done' && st !== 'error' && i === step);
+      el.classList.toggle('err', st === 'error' && i === step);
+    }
+
+    const pct = st === 'done' ? 100 : Math.max(0, Math.min(100, Number((job && job.percent) || 0)));
+    if (bar) {
+      bar.style.width = (st === 'probing' ? 8 : Math.max(pct, st === 'uploading' ? 10 : pct)) + '%';
+      bar.classList.toggle('is-done', st === 'done');
+      bar.classList.toggle('is-err', st === 'error');
+    }
+    if (msg) {
+      msg.textContent = (job && (job.message || job.error)) || '处理中...';
+      msg.classList.toggle('is-done', st === 'done');
+      msg.classList.toggle('is-err', st === 'error');
+    }
+    if (metrics) {
+      const parts = [pct + '%'];
+      if (job && job.speed_kbps > 0 && st === 'uploading') {
+        parts.push(job.speed_kbps >= 1024 ? ((job.speed_kbps / 1024).toFixed(1) + ' MB/s') : (job.speed_kbps + ' KB/s'));
+      }
+      if (job && job.via) parts.push(job.via);
+      if (job && job.duration_ms > 0 && (st === 'done' || st === 'error')) {
+        parts.push((job.duration_ms / 1000).toFixed(1) + 's');
+      }
+      metrics.textContent = parts.join(' · ');
+    }
+    if (detail) {
+      const d = (job && (job.detail || job.error)) || '';
+      if (d) {
+        detail.textContent = d;
+        detail.classList.remove('is-hidden');
+      } else {
+        detail.classList.add('is-hidden');
+      }
+    }
+
+    if (st === 'done' || st === 'error') {
+      peerUpdRunning = false;
+      stopPeerUpdatePolling();
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.textContent = st === 'done' ? '再次推送更新' : '重试推送更新';
+      }
+      if (st === 'done') {
+        refreshAll().catch(() => {});
+      }
+      toast(st === 'done' ? '手机端已完成更新并重新上线！' : ('更新失败：' + ((job && job.error) || '未知错误')));
+    }
+  }
+
+  function openPeerUpdateSheet(peer) {
+    if (!peer || !peer.node_id) return toast('请先选择目标设备');
+    closeModal('deviceToolSheet');
+    stopPeerUpdatePolling();
+    peerUpdRunning = false;
+    peerUpdTargetPeer = peer;
+
+    if ($('peerUpdTargetLine')) {
+      $('peerUpdTargetLine').textContent = '目标设备：' + peer.node_id + (peer.virtual_ip ? (' (' + peer.virtual_ip + ')') : '');
+    }
+    const osPill = $('peerUpdTargetOsPill');
+    if (osPill) {
+      const osTxt = [peer.os || 'device', peer.arch || ''].filter(Boolean).join('/');
+      osPill.textContent = osTxt;
+      osPill.className = 'pill ' + (String(peer.os || '').toLowerCase().includes('android') ? 'pill-green' : 'pill-blue');
+    }
+    if ($('peerUpdProgressWrap')) $('peerUpdProgressWrap').classList.add('is-hidden');
+    if ($('peerUpdDetail')) $('peerUpdDetail').classList.add('is-hidden');
+    if ($('btnPeerUpdStart')) {
+      $('btnPeerUpdStart').textContent = '一键推送并更新';
+      $('btnPeerUpdStart').disabled = true;
+    }
+
+    openModal('peerUpdateSheet');
+    refreshLocalUpdatePackage();
+  }
+
+  async function startPeerUpdatePush() {
+    if (peerUpdRunning) return;
+    if (!peerUpdTargetPeer || !peerUpdTargetPeer.node_id) return toast('未选择目标设备');
+    if (!state.connected) return toast('请先连接 Mesh 网络');
+    if (!peerUpdCustomFile && !(peerUpdLocalPkg && peerUpdLocalPkg.found)) {
+      return toast('请先选择本地 APK 安装包');
+    }
+
+    peerUpdRunning = true;
+    const startBtn = $('btnPeerUpdStart');
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.textContent = '正在推送更新...';
+    }
+
+    try {
+      const opts = peerUpdCustomFile
+        ? { file: peerUpdCustomFile }
+        : { package_path: peerUpdLocalPkg.path };
+      const resp = await API.startPeerUpdate(peerUpdTargetPeer.node_id, opts);
+      const job = resp && resp.job;
+      if (!job || !job.job_id) throw new Error('未能创建更新任务');
+      renderPeerUpdateJobProgress(job);
+
+      stopPeerUpdatePolling();
+      let pollBusy = false;
+      let pollFailures = 0;
+      peerUpdPollTimer = setInterval(async () => {
+        if (pollBusy) return;
+        pollBusy = true;
+        try {
+          const cur = await API.fetchPeerUpdateStatus(job.job_id);
+          pollFailures = 0;
+          renderPeerUpdateJobProgress(cur);
+        } catch (pollErr) {
+          pollFailures++;
+          if (pollFailures >= 6) {
+            peerUpdRunning = false;
+            stopPeerUpdatePolling();
+            renderPeerUpdateJobProgress({
+              state: 'error',
+              step: 2,
+              message: '查询更新进度失败',
+              error: errMsg(pollErr)
+            });
+          }
+        } finally {
+          pollBusy = false;
+        }
+      }, 350);
+    } catch (err) {
+      peerUpdRunning = false;
+      renderPeerUpdateJobProgress({
+        state: 'error',
+        step: 1,
+        message: '启动更新失败',
+        error: errMsg(err)
+      });
+    }
   }
 
   async function runSysInfoTo(target, outEl) {
@@ -1780,18 +2178,31 @@
     }
   }
 
+  function updateTerminalEmptyState() {
+    const ov = $('termEmptyOverlay');
+    if (!ov) return;
+    const hasSession = Boolean((termSessions && termSessions.length > 0) || (termCtrl && typeof termCtrl.isOpen === 'function' && termCtrl.isOpen()));
+    ov.classList.toggle('is-hidden', hasSession);
+    const sub = $('termEmptySub');
+    if (sub && !hasSession) {
+      const target = ($('ptyTargetSelect') && $('ptyTargetSelect').value) || selectedNode || '';
+      sub.textContent = target
+        ? `当前目标：${target === 'local' ? '本机 Termux' : target} · 直连原生 PTY / ConPTY，支持 vim、htop、tmux 与全键盘交互`
+        : '直连目标设备的 PTY / ConPTY 会话，支持 vim、htop、tmux 与全键盘交互';
+    }
+  }
+
   function ensureTerminal() {
     if (termCtrl || !window.AetherTerminal) return;
     const host = $('xtermHost');
     if (!host) return;
     termCtrl = window.AetherTerminal.create(host, {
-      theme: state.profile === 'mobile' ? 'dark' : 'light',
+      theme: resolveEffectiveTheme(themeMode, state.profile),
       profile: state.profile,
       caps: state.caps,
       onStatus: function (st) {
         const dot = $('ptyStatusDot');
         const txt = $('ptyStatusText');
-        const closeBtn = $('btnClosePTY');
         const isAlive = Boolean(st && st.alive);
         if (dot) dot.className = 'pty-dot' + (isAlive ? '' : ' dead');
         if (txt) {
@@ -1801,12 +2212,10 @@
           if (st && st.cwd) parts.push(st.cwd);
           if (st && st.message) parts.push(st.message);
           else if (st && st.state) parts.push(st.state);
-          txt.textContent = parts.join(' · ') || '交互式终端就绪';
-        }
-        if (closeBtn) {
-          closeBtn.classList.toggle('is-hidden', !(st && (st.connected || st.alive || st.ptyId)));
+          txt.textContent = parts.join(' · ') || '未连接 · 点击「新建终端」开启会话';
         }
         renderPTYTabs();
+        updateTerminalEmptyState();
       },
       onSessions: function (sessions, activeId) {
         termSessions = Array.isArray(sessions) ? sessions : [];
@@ -1815,9 +2224,11 @@
           termActivePtyId = termCtrl.activePtyId() || '';
         }
         renderPTYTabs();
+        updateTerminalEmptyState();
       }
     });
     termCtrl.setProfile(state.profile, state.caps);
+    updateTerminalEmptyState();
   }
 
   function renderPTYTabs() {
@@ -1827,10 +2238,7 @@
     const activeId = (termCtrl && typeof termCtrl.activePtyId === 'function' && termCtrl.activePtyId()) || termActivePtyId;
 
     if (!termSessions || termSessions.length === 0) {
-      const empty = document.createElement('span');
-      empty.className = 'muted-note no-margin';
-      empty.textContent = '暂无打开的交互式终端 — 点击「+ 新建终端」开启交互会话';
-      bar.appendChild(empty);
+      updateTerminalEmptyState();
       return;
     }
 
@@ -1839,15 +2247,19 @@
       const tab = document.createElement('div');
       tab.className = 'pty-tab' + (tabId === activeId ? ' active' : '');
       tab.addEventListener('click', () => {
-        if (termCtrl) termCtrl.attach(t.target || selectedNode, tabId);
+        if (termCtrl) {
+          termCtrl.attach(t.target || selectedNode, tabId);
+          if (typeof termCtrl.focus === 'function') termCtrl.focus();
+        }
       });
       const dot = document.createElement('span');
       dot.className = 'pty-dot' + (t.alive === false ? ' dead' : '');
       const lbl = document.createElement('span');
-      lbl.textContent = `${t.target || 'local'} (${t.shell || 'shell'})`;
+      lbl.textContent = `${t.target || 'local'} · ${t.shell || 'shell'}`;
       const xBtn = document.createElement('button');
       xBtn.type = 'button';
       xBtn.className = 'pty-x';
+      xBtn.title = '关闭会话';
       xBtn.textContent = '×';
       xBtn.addEventListener('click', async ev => {
         ev.stopPropagation();
@@ -1860,6 +2272,7 @@
       tab.appendChild(xBtn);
       bar.appendChild(tab);
     });
+    updateTerminalEmptyState();
   }
 
   function syncTerminalTargetSelect() {
@@ -1889,6 +2302,7 @@
     } else if (sel.options.length > 0) {
       sel.value = sel.options[0].value;
     }
+    updateTerminalEmptyState();
   }
 
   async function openInteractiveTerminal(targetOverride) {
@@ -1909,7 +2323,9 @@
     try {
       termCtrl.setProfile(state.profile, state.caps);
       await termCtrl.open(target, { shell });
+      updateTerminalEmptyState();
       termCtrl.fit();
+      if (typeof termCtrl.focus === 'function') termCtrl.focus();
     } catch (err) {
       toast('打开终端失败：' + errMsg(err));
     }
@@ -2223,8 +2639,32 @@
 
     if (filtered.length === 0) {
       const empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.textContent = '所有消息均经由端到端加密传输，发送第一条消息开始对话';
+      empty.className = 'empty-state chat-empty-state';
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('width', '34');
+      svg.setAttribute('height', '34');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.6');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      const p1 = document.createElementNS(ns, 'path');
+      p1.setAttribute('d', 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z');
+      const p2 = document.createElementNS(ns, 'path');
+      p2.setAttribute('d', 'M9 12l2 2 4-4');
+      svg.appendChild(p1);
+      svg.appendChild(p2);
+      const tEl = document.createElement('div');
+      tEl.className = 'chat-empty-title';
+      tEl.textContent = tr('chat_empty_title');
+      const sEl = document.createElement('div');
+      sEl.className = 'chat-empty-sub';
+      sEl.textContent = tr('chat_empty_sub');
+      empty.appendChild(svg);
+      empty.appendChild(tEl);
+      empty.appendChild(sEl);
       cb.appendChild(empty);
       return;
     }
@@ -2357,8 +2797,18 @@
     if ($('vpnMetricExit')) {
       $('vpnMetricExit').textContent = resolved || (selectedExit === 'auto' ? '等待在线出口' : selectedExit);
     }
-    if ($('vpnMetricTraffic')) {
-      $('vpnMetricTraffic').textContent = `${formatBytes(vpn.tx_bytes)} / ${formatBytes(vpn.rx_bytes)}`;
+    const trEl = $('vpnMetricTraffic');
+    if (trEl) {
+      clearNode(trEl);
+      trEl.classList.add('metric-traffic-pair');
+      const up = document.createElement('span');
+      up.className = 'metric-traffic-item';
+      up.textContent = '↑ ' + formatBytes(vpn.tx_bytes);
+      const down = document.createElement('span');
+      down.className = 'metric-traffic-item';
+      down.textContent = '↓ ' + formatBytes(vpn.rx_bytes);
+      trEl.appendChild(up);
+      trEl.appendChild(down);
     }
     if ($('vpnMetricFlows')) {
       const pkts = Number(vpn.tx_packets || 0) + Number(vpn.rx_packets || 0);
@@ -2389,7 +2839,7 @@
 
       mkOption(
         '自动优选在线设备',
-        '优先选择 VisionTCP 直连设备作为加密出口',
+        '优先选择 Real TCP 直连设备作为加密出口',
         'auto',
         selectedExit === 'auto' ? 'pill-green' : 'pill-muted',
         selectedExit === 'auto' ? '当前' : '选择'
@@ -2439,17 +2889,8 @@
       obLayer.setAttribute('aria-hidden', showOb ? 'false' : 'true');
     }
 
-    // Auto prompt Android Root VisionTCP once
-    if (!rootPromptAutoChecked && state.hasAccount && caps.mobile_root_prompt && API.isAndroidNative()) {
-      rootPromptAutoChecked = true;
-      if (!state.visionTCPSupported) {
-        let hidden = false;
-        try { hidden = localStorage.getItem('aether_hide_root_prompt') === '1'; } catch (_) {}
-        if (!hidden) {
-          setTimeout(() => openModal('rootPromptSheet'), 450);
-        }
-      }
-    }
+    // Root / VisionTCP prompt retired: zero-privilege Real TCP + UDP/TCP hole punching requires no root.
+    rootPromptAutoChecked = true;
 
     if (!selectedNode && peers.length > 0) {
       selectedNode = peers[0].node_id;
@@ -2476,7 +2917,7 @@
 
     [ $('connBtn'), $('connBtnTopNarrow') ].forEach(btn => {
       if (!btn) return;
-      btn.textContent = state.connected ? '断开' : '连接';
+      btn.textContent = state.connected ? tr('btn_disconnect') : tr('btn_connect');
       btn.className = btn.id === 'connBtn'
         ? ('btn btn-sm ' + (state.connected ? 'btn-danger' : 'btn-primary'))
         : ('btn btn-sm narrow-only desktop-profile-only ' + (state.connected ? 'btn-danger' : 'btn-primary'));
@@ -2507,8 +2948,8 @@
 
     const trBadge = $('transportBadge');
     if (trBadge) {
-      trBadge.textContent = state.visionTCPSupported ? 'VisionTCP 就绪' : 'Real TCP';
-      trBadge.className = 'pill ' + (state.visionTCPSupported ? 'pill-green' : 'pill-amber');
+      trBadge.textContent = uiLang === 'en' ? 'Real TCP · P2P' : 'Real TCP · 双栈打洞';
+      trBadge.className = 'pill pill-green';
     }
 
     // Desktop Banners & Service Buttons
@@ -2535,7 +2976,7 @@
 
     const instBtn = $('installDaemonBtn');
     if (instBtn) {
-      instBtn.classList.toggle('is-hidden', !(state.service && state.service.supported && !state.visionTCPSupported));
+      instBtn.classList.toggle('is-hidden', !(state.service && state.service.supported && !state.service.installed));
     }
     const advCard = $('advancedDesktopCard');
     if (advCard) {
@@ -2595,9 +3036,9 @@
           meta.appendChild(vip);
         }
         if (p.friend) {
-          meta.appendChild(makePill(p.scope === 'control' ? 'pill-amber' : 'pill-muted', p.scope === 'control' ? '单向受控' : ('好友:' + (p.scope || 'chat'))));
+          meta.appendChild(makePill(p.scope === 'control' ? 'pill-amber' : 'pill-muted', p.scope === 'control' ? tr('tag_controlled') : (tr('owner_friend') + ':' + (p.scope || 'chat'))));
         } else {
-          meta.appendChild(makePill('pill-blue', '自有'));
+          meta.appendChild(makePill('pill-blue', tr('tag_owned')));
         }
 
         btn.appendChild(top);
@@ -2611,7 +3052,7 @@
     if ($('selTarget')) $('selTarget').textContent = selectedNode || '未选择设备';
     if ($('ptyTargetName')) $('ptyTargetName').textContent = selectedNode || '未选择';
     if ($('desktopTargetName')) $('desktopTargetName').textContent = selectedNode || '未选择';
-    if ($('quickCmdTargetLabel')) $('quickCmdTargetLabel').textContent = selectedNode || '未选择';
+    updateTerminalEmptyState();
 
     const selRoute = $('selRoute');
     const selProto = $('selProto');
@@ -2643,16 +3084,20 @@
     }
 
     // Desktop Overview KPIs
-    if ($('kpiConn')) $('kpiConn').textContent = state.connected ? ('在线 · ' + peers.length + ' 台设备') : '离线';
+    if ($('kpiConn')) {
+      $('kpiConn').textContent = state.connected
+        ? tr('status_online_tpl').replace('{n}', String(peers.length))
+        : tr('status_offline');
+    }
     if ($('kpiStatus')) {
-      $('kpiStatus').textContent = (state.statusText || '') + (state.virtualIp ? (' · 本机虚拟IP ' + state.virtualIp) : '');
+      $('kpiStatus').textContent = (state.statusText || '') + (state.virtualIp ? ((uiLang === 'en' ? ' · Local VIP ' : ' · 本机虚拟IP ') + state.virtualIp) : '');
     }
     if ($('agentListenCode')) $('agentListenCode').textContent = state.agentListen || '127.0.0.1:10808';
     if ($('kpiTarget')) $('kpiTarget').textContent = selectedNode || '—';
     if ($('kpiTargetSub')) {
       $('kpiTargetSub').textContent = selPeer
-        ? ((selPeer.os || '') + '/' + (selPeer.arch || '') + ' · 魔法域名 ' + selPeer.node_id + '.mesh')
-        : '点击设备列表或拓扑即可切换目标';
+        ? ((selPeer.os || '') + '/' + (selPeer.arch || '') + (uiLang === 'en' ? ' · MagicDNS ' : ' · 魔法域名 ') + selPeer.node_id + '.mesh')
+        : (uiLang === 'en' ? 'Select any device from the list or topology' : '点击设备列表或拓扑即可切换目标');
     }
     const protoEl = $('kpiTargetProto');
     if (protoEl) {
@@ -2660,7 +3105,7 @@
       if (selPeer) {
         const sp = formatPeerTransport(selPeer);
         if (sp.label) {
-          protoEl.appendChild(document.createTextNode('连接协议：'));
+          protoEl.appendChild(document.createTextNode(tr('lbl_proto')));
           protoEl.appendChild(makePill(sp.cls, sp.label));
           if (selPeer.remote_addr) {
             const ep = document.createElement('span');
@@ -2675,48 +3120,50 @@
     if (vipEl) {
       clearNode(vipEl);
       if (selPeer && selPeer.virtual_ip) {
-        vipEl.appendChild(document.createTextNode('虚拟 IP：'));
+        vipEl.appendChild(document.createTextNode(tr('lbl_vip')));
         const code = document.createElement('code');
         code.className = 'mono text-blue';
         code.textContent = selPeer.virtual_ip;
         const cpBtn = document.createElement('button');
         cpBtn.type = 'button';
         cpBtn.className = 'btn btn-xs btn-ghost';
-        cpBtn.textContent = '复制';
+        cpBtn.textContent = tr('btn_copy');
         cpBtn.addEventListener('click', () => copyText(selPeer.virtual_ip));
         vipEl.appendChild(code);
         vipEl.appendChild(cpBtn);
       }
     }
 
-    // Desktop TUN & Agent controls
+    // Desktop TUN & Agent controls (preserve desktop-only & cap-hidden classes!)
     const tunBadge = $('tunBadge');
     const tunBtn = $('tunTopBtn');
     if (tunBadge && tunBtn) {
+      tunBadge.classList.remove('pill-green', 'pill-muted');
       if (state.tunActive) {
-        tunBadge.textContent = (state.tunIface || 'TUN') + ' 运行中';
-        tunBadge.className = 'pill pill-green';
-        tunBtn.textContent = '关闭网卡';
+        tunBadge.textContent = (state.tunIface || 'TUN') + ' ' + tr('tun_running');
+        tunBadge.classList.add('pill-green');
+        tunBtn.textContent = tr('btn_tun_off');
       } else {
-        tunBadge.textContent = 'TUN 未开';
-        tunBadge.className = 'pill pill-muted';
-        tunBtn.textContent = '开启网卡';
+        tunBadge.textContent = tr('tun_off');
+        tunBadge.classList.add('pill-muted');
+        tunBtn.textContent = tr('btn_tun_on');
       }
     }
     const agentBadge = $('agentBadge');
     const agentBtn = $('agentTopBtn');
     if (agentBadge && agentBtn) {
+      agentBadge.classList.remove('pill-green', 'pill-muted');
       if (state.agentActive) {
-        const ex = state.agentExit || '直连';
+        const ex = state.agentExit || (uiLang === 'en' ? 'Direct' : '直连');
         agentBadge.textContent = 'Agent: ' + ex;
-        agentBadge.className = 'pill pill-green';
-        agentBtn.textContent = '停止Agent';
-        if ($('kpiAgent')) $('kpiAgent').textContent = '运行中 → ' + ex;
+        agentBadge.classList.add('pill-green');
+        agentBtn.textContent = tr('btn_agent_off');
+        if ($('kpiAgent')) $('kpiAgent').textContent = (uiLang === 'en' ? 'Active → ' : '运行中 → ') + ex;
       } else {
-        agentBadge.textContent = 'Agent未开';
-        agentBadge.className = 'pill pill-muted';
-        agentBtn.textContent = '开启Agent';
-        if ($('kpiAgent')) $('kpiAgent').textContent = '已停止';
+        agentBadge.textContent = tr('agent_off');
+        agentBadge.classList.add('pill-muted');
+        agentBtn.textContent = tr('btn_agent_on');
+        if ($('kpiAgent')) $('kpiAgent').textContent = uiLang === 'en' ? 'Stopped' : '已停止';
       }
     }
 
@@ -2731,7 +3178,7 @@
         b.addEventListener('click', () => setDesktopExit(val));
         eg.appendChild(b);
       };
-      mkChip('直连 (仅 *.mesh 走 Mesh)', '');
+      mkChip(tr('exit_direct_only'), '');
       peers.forEach(p => mkChip(p.node_id + (p.os ? ' (' + p.os + ')' : ''), p.node_id));
     }
 
@@ -2993,6 +3440,12 @@
       });
     }
     if ($('btnOpenNewPTY')) $('btnOpenNewPTY').addEventListener('click', () => openInteractiveTerminal());
+    if ($('btnEmptyOpenPTY')) $('btnEmptyOpenPTY').addEventListener('click', () => openInteractiveTerminal());
+    if ($('xtermHost')) {
+      $('xtermHost').addEventListener('click', () => {
+        if (termCtrl && typeof termCtrl.focus === 'function') termCtrl.focus();
+      });
+    }
     if ($('btnOpenTermuxWizardFromConsole')) $('btnOpenTermuxWizardFromConsole').addEventListener('click', openTermuxSetupSheet);
     if ($('btnReconnectPTY')) {
       $('btnReconnectPTY').addEventListener('click', () => {
@@ -3001,6 +3454,7 @@
           termCtrl.attach(($('ptyTargetSelect') && $('ptyTargetSelect').value) || selectedNode, pid)
             .then(() => {
               renderPTYTabs();
+              if (typeof termCtrl.focus === 'function') termCtrl.focus();
               toast('已恢复终端会话并回放历史输出');
             })
             .catch(err => toast('重连失败：' + errMsg(err)));
@@ -3013,51 +3467,21 @@
       $('btnClearPTY').addEventListener('click', () => {
         if (termCtrl && typeof termCtrl.clear === 'function') termCtrl.clear();
         else if (termCtrl) termCtrl.sendCtrl('ctrl+l');
-      });
-    }
-    if ($('btnClosePTY')) {
-      $('btnClosePTY').addEventListener('click', () => {
-        if (termCtrl) termCtrl.close();
+        if (termCtrl && typeof termCtrl.focus === 'function') termCtrl.focus();
       });
     }
 
     document.querySelectorAll('#termTouchKeys .term-key-btn').forEach(btn => {
+      btn.addEventListener('mousedown', ev => ev.preventDefault());
       btn.addEventListener('click', () => {
         if (!termCtrl || !termCtrl.isOpen()) return toast('终端尚未连接');
         const ctrl = btn.getAttribute('data-ctrl');
         const txt = btn.getAttribute('data-text');
         if (ctrl) termCtrl.sendCtrl(ctrl);
         else if (txt) termCtrl.sendText(txt);
+        if (typeof termCtrl.focus === 'function') termCtrl.focus();
       });
     });
-
-    const sendLine = () => {
-      const inp = $('termCmdInput');
-      if (!inp) return;
-      if (!termCtrl || !termCtrl.isOpen()) return toast('请先点击「+ 新建终端」建立会话');
-      const line = inp.value || '';
-      inp.value = '';
-      termCtrl.sendText(line + '\n');
-    };
-    if ($('btnSendTermLine')) $('btnSendTermLine').addEventListener('click', sendLine);
-    if ($('termCmdInput')) {
-      $('termCmdInput').addEventListener('keydown', ev => {
-        if (ev.key === 'Enter') {
-          ev.preventDefault();
-          sendLine();
-        }
-      });
-    }
-
-    if ($('btnRunQuickSysinfo')) $('btnRunQuickSysinfo').addEventListener('click', () => runSysInfoTo(selectedNode, $('quickCmdOutput')));
-    if ($('btnRunQuickExec')) {
-      $('btnRunQuickExec').addEventListener('click', () => runExecTo(selectedNode, $('quickExecCmd') && $('quickExecCmd').value, $('quickCmdOutput')));
-    }
-    if ($('quickExecCmd')) {
-      $('quickExecCmd').addEventListener('keydown', ev => {
-        if (ev.key === 'Enter') runExecTo(selectedNode, $('quickExecCmd').value, $('quickCmdOutput'));
-      });
-    }
 
     // Appearance Theme & Language Controls
     const cycleTheme = () => {
@@ -3246,6 +3670,38 @@
         closeModal('deviceToolSheet');
         if (activeToolTarget) openFileTransfer(activeToolTarget);
       });
+    }
+    if ($('btnToolPeerUpdate')) {
+      $('btnToolPeerUpdate').addEventListener('click', () => {
+        const peer = (state.peers || []).find(p => p.node_id === activeToolTarget) || { node_id: activeToolTarget };
+        openPeerUpdateSheet(peer);
+      });
+    }
+    if ($('btnPeerUpdClose')) {
+      $('btnPeerUpdClose').addEventListener('click', () => {
+        stopPeerUpdatePolling();
+        closeModal('peerUpdateSheet');
+      });
+    }
+    if ($('btnPeerUpdRescan')) {
+      $('btnPeerUpdRescan').addEventListener('click', () => {
+        if (!peerUpdRunning) refreshLocalUpdatePackage();
+      });
+    }
+    if ($('btnPeerUpdPickFile') && $('peerUpdFileInput')) {
+      $('btnPeerUpdPickFile').addEventListener('click', () => {
+        if (!peerUpdRunning) $('peerUpdFileInput').click();
+      });
+      $('peerUpdFileInput').addEventListener('change', ev => {
+        const f = ev.target && ev.target.files && ev.target.files[0];
+        if (f) {
+          peerUpdCustomFile = f;
+          renderPeerUpdatePkgUI();
+        }
+      });
+    }
+    if ($('btnPeerUpdStart')) {
+      $('btnPeerUpdStart').addEventListener('click', startPeerUpdatePush);
     }
     if ($('btnToolSysinfo')) {
       $('btnToolSysinfo').addEventListener('click', () => runSysInfoTo(activeToolTarget, $('toolSheetOutput')));

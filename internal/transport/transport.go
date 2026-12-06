@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,18 +16,17 @@ import (
 type Mode string
 
 const (
-	ModeAuto    Mode = "auto"    // VisionTCP first -> Real TCP fallback -> WebRTC fallback
-	ModeVisionTCP Mode = "visiontcp" // VisionTCP only (with Real TCP fallback on unsupported peers unless strict)
-	ModeTCP     Mode = "tcp"     // Real TCP direct link only
-	ModeWebRTC  Mode = "webrtc"  // Legacy WebRTC DataChannel only
+	ModeAuto      Mode = "auto"      // Real TCP direct (with Natter/UPnP/IPv6) -> Dual-stack UDP/TCP hole punch fallback
+	ModeVisionTCP Mode = "visiontcp" // Legacy alias normalized to ModeAuto
+	ModeTCP       Mode = "tcp"       // Real TCP direct link only
+	ModeWebRTC    Mode = "webrtc"    // P2P hole-punch only (UDP-Punch + Real TCP-Punch)
 )
 
 const (
-	MaxFrameBytes       = 16 * 1024 * 1024
-	linkMagic           = "AEM1"
-	maxRouteIDLen       = 128
-	defaultDialTimeout    = 3 * time.Second
-	defaultVisionTCPDelay = 2500 * time.Millisecond
+	MaxFrameBytes      = 16 * 1024 * 1024
+	linkMagic          = "AEM1"
+	maxRouteIDLen      = 128
+	defaultDialTimeout = 3 * time.Second
 )
 
 var (
@@ -53,15 +50,22 @@ func PreferredPhysicalInterface() string {
 	return preferredPhysIf
 }
 
-var ErrVisionTCPNotSupported = errors.New("visiontcp not supported on this platform or privilege level")
+var ErrVisionTCPNotSupported = errors.New("visiontcp raw-socket transport has been retired in favor of Real TCP + UDP/TCP hole punching")
+
+// VisionTCPSupported reports false (raw-socket VisionTCP was retired in favor of zero-privilege Real TCP + Natter/UPnP + dual-stack punching).
+func VisionTCPSupported() bool { return false }
+
+// VisionTCPv6Supported reports false (raw-socket VisionTCP was retired).
+func VisionTCPv6Supported() bool { return false }
+
+// VisionTCPPrivilegeHint returns empty string since zero-privilege transports require no root elevation.
+func VisionTCPPrivilegeHint() string { return "" }
 
 // NormalizeMode normalizes a transport mode string, defaulting to ModeAuto.
 func NormalizeMode(raw string) Mode {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "auto":
+	case "", "auto", "visiontcp", "vision-tcp", "ftcp":
 		return ModeAuto
-	case "visiontcp", "vision-tcp", "ftcp":
-		return ModeVisionTCP
 	case "tcp":
 		return ModeTCP
 	case "webrtc", "p2p":
@@ -179,73 +183,28 @@ func exchangeRouteID(ctx context.Context, conn FrameConn, localRouteID string) (
 	return remoteID, nil
 }
 
-func isIPv6HostAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		return false
-	}
-	host = strings.Trim(host, "[]")
-	if idx := strings.IndexByte(host, '%'); idx >= 0 {
-		host = host[:idx]
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.To4() == nil
-}
-
-// DialAuto dials VisionTCP first (when supported for IPv4 or IPv6),
-// automatically falling back to Real TCP on unsupported platforms or dial failure.
-func DialAuto(ctx context.Context, tcpAddr, visionTCPAddr string, opts DialOptions) (FrameConn, string, error) {
-	mode := NormalizeMode(string(opts.Mode))
+// DialAuto establishes a direct Real TCP link with stealth authenticated handshake.
+func DialAuto(ctx context.Context, tcpAddr, _ string, opts DialOptions) (FrameConn, string, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = defaultDialTimeout
 	}
-
-	vtcpSupported := VisionTCPSupported()
-	if isIPv6HostAddr(visionTCPAddr) {
-		vtcpSupported = VisionTCPv6Supported()
-	}
-	if (mode == ModeAuto || mode == ModeVisionTCP) && visionTCPAddr != "" && vtcpSupported {
-		ftTimeout := opts.Timeout
-		if ftTimeout > defaultVisionTCPDelay {
-			ftTimeout = defaultVisionTCPDelay
-		}
-		ftCtx, cancel := context.WithTimeout(ctx, ftTimeout)
-		conn, remoteID, err := DialVisionTCPWithKey(ftCtx, visionTCPAddr, opts.LocalRouteID, opts.LinkKey)
-		cancel()
-		if err == nil {
-			return conn, remoteID, nil
-		}
-		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
-		}
-		if mode == ModeVisionTCP && !errors.Is(err, ErrVisionTCPNotSupported) && tcpAddr == "" {
-			return nil, "", err
-		}
-		log.Printf("[transport] VisionTCP dial %s failed (%v), falling back to Real TCP %s", visionTCPAddr, err, tcpAddr)
-	}
-
 	if tcpAddr == "" {
-		if mode == ModeVisionTCP {
-			return nil, "", ErrVisionTCPNotSupported
-		}
 		return nil, "", fmt.Errorf("no tcp target address available")
 	}
 	return DialTCP(ctx, tcpAddr, opts)
 }
 
 const (
-	maxInboundHandshakes   = 64
-	maxInboundPerIPPerMin  = 60
+	maxInboundHandshakes  = 64
+	maxInboundPerIPPerMin = 60
 )
 
-// Server accepts inbound VisionTCP and Real TCP links on a Mesh node.
+// Server accepts inbound Real TCP links on a Mesh node (zero root required).
 type Server struct {
-	tcpLn         net.Listener
-	fakeLn        *VisionTCPListener
-	tcpPort       int
-	visionTCPPort int
-	localID       string
-	onLink        func(remoteRouteID string, conn FrameConn)
+	tcpLn   net.Listener
+	tcpPort int
+	localID string
+	onLink  func(remoteRouteID string, conn FrameConn)
 
 	linkKeyMu    sync.RWMutex
 	linkKeys     [][]byte
@@ -324,8 +283,8 @@ func (s *Server) allowInboundIP(addr net.Addr) bool {
 	return true
 }
 
-// Listen starts Real TCP and (when supported and enabled) VisionTCP listeners.
-func Listen(tcpAddr, visionTCPAddr, localRouteID string, mode Mode, onLink func(remoteRouteID string, conn FrameConn)) (*Server, error) {
+// Listen starts a SO_REUSEPORT Real TCP listener (zero root required).
+func Listen(tcpAddr, _ string, localRouteID string, mode Mode, onLink func(remoteRouteID string, conn FrameConn)) (*Server, error) {
 	mode = NormalizeMode(string(mode))
 	if mode == ModeWebRTC {
 		return nil, fmt.Errorf("direct transport server disabled in webrtc mode")
@@ -333,7 +292,8 @@ func Listen(tcpAddr, visionTCPAddr, localRouteID string, mode Mode, onLink func(
 	if tcpAddr == "" {
 		tcpAddr = ":0"
 	}
-	ln, err := net.Listen("tcp", tcpAddr)
+	lc := net.ListenConfig{Control: ReusePortControl}
+	ln, err := lc.Listen(context.Background(), "tcp", tcpAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -353,31 +313,12 @@ func Listen(tcpAddr, visionTCPAddr, localRouteID string, mode Mode, onLink func(
 		doneCh:       make(chan struct{}),
 	}
 
-	if (mode == ModeAuto || mode == ModeVisionTCP) && (VisionTCPSupported() || VisionTCPv6Supported()) {
-		if visionTCPAddr == "" {
-			// Default to an ephemeral port or tcpPort+1 if explicit port was used.
-			if tcpPort > 0 && !strings.HasSuffix(tcpAddr, ":0") && tcpPort < 65535 {
-				visionTCPAddr = net.JoinHostPort("", strconv.Itoa(tcpPort+1))
-			} else {
-				visionTCPAddr = ":0"
-			}
-		}
-		fl, ferr := ListenVisionTCP(visionTCPAddr)
-		if ferr != nil {
-			log.Printf("[transport] VisionTCP listen (%s) unavailable (%v); serving Real TCP on :%d", visionTCPAddr, ferr, tcpPort)
-		} else {
-			s.fakeLn = fl
-			s.visionTCPPort = int(fl.Port())
-			go s.acceptFakeLoop()
-		}
-	}
-
 	go s.acceptTCPLoop()
 	return s, nil
 }
 
-func (s *Server) TCPPort() int     { return s.tcpPort }
-func (s *Server) VisionTCPPort() int { return s.visionTCPPort }
+func (s *Server) TCPPort() int       { return s.tcpPort }
+func (s *Server) VisionTCPPort() int { return 0 }
 
 func (s *Server) acceptTCPLoop() {
 	for {
@@ -391,77 +332,6 @@ func (s *Server) acceptTCPLoop() {
 			}
 		}
 		go s.handleInbound(wrapTCPConn(c))
-	}
-}
-
-func (s *Server) acceptFakeLoop() {
-	for {
-		c, err := s.fakeLn.AcceptConn()
-		if err != nil {
-			select {
-			case <-s.doneCh:
-				return
-			default:
-				continue
-			}
-		}
-		go s.handleInboundVisionConn(c)
-	}
-}
-
-func (s *Server) handleInboundVisionConn(rawConn *VisionTCPConn) {
-	if !s.allowInboundIP(rawConn.RemoteAddr()) {
-		_ = rawConn.Close()
-		return
-	}
-	select {
-	case s.handshakeSem <- struct{}{}:
-		defer func() { <-s.handshakeSem }()
-	default:
-		_ = rawConn.Close()
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	keys := s.getLinkKeys()
-	var (
-		fc       FrameConn
-		remoteID string
-		err      error
-	)
-	if len(keys) > 0 {
-		sc, serr := newServerStealthDatagramConn(rawConn, keys, s.replayCache)
-		if serr != nil {
-			_ = rawConn.Close()
-			return
-		}
-		fc, err = acceptSCTPFrameConn(ctx, sc, rawConn.LocalAddr(), rawConn.RemoteAddr())
-		if err != nil {
-			if sc.sawInvalid.Load() || ctx.Err() == nil {
-				stealthRejectJitter(ctx)
-			}
-			_ = rawConn.Close()
-			return
-		}
-		remoteID, err = exchangeRouteIDStealthMulti(ctx, fc, s.localID, keys, s.replayCache)
-	} else {
-		fc, err = acceptSCTPFrameConn(ctx, rawConn, rawConn.LocalAddr(), rawConn.RemoteAddr())
-		if err != nil {
-			_ = rawConn.Close()
-			return
-		}
-		remoteID, err = exchangeRouteID(ctx, fc, s.localID)
-	}
-	if err != nil {
-		_ = fc.Close()
-		return
-	}
-	if s.onLink != nil {
-		s.onLink(remoteID, fc)
-	} else {
-		_ = fc.Close()
 	}
 }
 
@@ -506,9 +376,6 @@ func (s *Server) Close() error {
 		close(s.doneCh)
 		if s.tcpLn != nil {
 			err = s.tcpLn.Close()
-		}
-		if s.fakeLn != nil {
-			_ = s.fakeLn.Close()
 		}
 	})
 	return err

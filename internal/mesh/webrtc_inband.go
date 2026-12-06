@@ -22,6 +22,10 @@ const (
 	webrtcSeedMaxBackoff   = 120 * time.Second
 )
 
+func isPunchedTransport(tr string) bool {
+	return tr == "udp-punch" || tr == "visiontcp-punch" || tr == "tcp-punch" || tr == "webrtc"
+}
+
 type inBandBootstrapSignal struct {
 	node     *Node
 	fromNode string
@@ -323,7 +327,7 @@ func (n *Node) bootstrapWebRTCViaSeed(ctx context.Context, fc transport.FrameCon
 	for {
 		n.mu.Lock()
 		if !forceReplace {
-			if existing, ok := n.neighbors[remoteID]; ok && existing != nil && existing.tunnel != nil && existing.tunnel.ConnInfo().Transport == "webrtc" {
+			if existing, ok := n.neighbors[remoteID]; ok && existing != nil && existing.tunnel != nil && isPunchedTransport(existing.tunnel.ConnInfo().Transport) {
 				n.mu.Unlock()
 				n.recordWebRTCSeedSuccess(seedAddr)
 				return remoteID, nil
@@ -343,7 +347,7 @@ func (n *Node) bootstrapWebRTCViaSeed(ctx context.Context, fc transport.FrameCon
 			if !forceReplace {
 				n.mu.RLock()
 				existing, ok := n.neighbors[remoteID]
-				isWebRTC := ok && existing != nil && existing.tunnel != nil && existing.tunnel.ConnInfo().Transport == "webrtc"
+				isWebRTC := ok && existing != nil && existing.tunnel != nil && isPunchedTransport(existing.tunnel.ConnInfo().Transport)
 				n.mu.RUnlock()
 				if isWebRTC {
 					n.recordWebRTCSeedSuccess(seedAddr)

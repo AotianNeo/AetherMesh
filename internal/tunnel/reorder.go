@@ -6,8 +6,6 @@ import (
 )
 
 const (
-	maxReorderChunks = 2048
-	maxReorderBytes  = 8 << 20 // 8 MiB per stream reorder buffer
 	// DefaultGapTimeout bounds how long a missing sequence gap may stall before failing and releasing buffered chunks.
 	DefaultGapTimeout = 15 * time.Second
 )
@@ -81,6 +79,16 @@ func (r *ReorderBuffer) Push(seq uint64, data []byte) ([][]byte, error) {
 	// Silently ignore replayed duplicates that were already delivered in-order.
 	if seq < r.nextExpected {
 		return nil, nil
+	}
+	// Fast path for the 99% in-order case: bypass map insert/lookup/delete entirely.
+	if seq == r.nextExpected && len(r.pending) == 0 {
+		r.nextExpected++
+		if len(data) == 0 {
+			return nil, nil
+		}
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		return [][]byte{cp}, nil
 	}
 	if err := r.CheckGapTimeout(); err != nil {
 		return nil, err

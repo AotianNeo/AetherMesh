@@ -11,6 +11,8 @@ import (
 	"aethermesh/internal/mobileengine"
 )
 
+var mobileBuildTag = "dev"
+
 func runMobilePTYDaemon(args []string) {
 	fs := flag.NewFlagSet("pty-daemon", flag.ContinueOnError)
 	id := fs.String("id", "", "pty id")
@@ -49,7 +51,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[mobile] listen %s failed: %v", *listenAddr, err)
 	}
-	log.Printf("[mobile] AetherMesh mobile engine listening on http://%s (data=%s)", bound, eng.DataDir())
+	log.Printf("[mobile] AetherMesh mobile engine (%s) listening on http://%s (data=%s)", mobileBuildTag, bound, eng.DataDir())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

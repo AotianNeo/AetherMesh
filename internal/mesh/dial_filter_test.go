@@ -32,7 +32,7 @@ func mustParseCIDR(t *testing.T, cidr string) *net.IPNet {
 
 func TestDialFilterPureIPv4VPSFiltersUnreachable(t *testing.T) {
 	candidates := []string{
-		"[2001:db8:648:cda3::100]:9528",
+		"[2001:db8:1::100]:9528",
 		"[fec0::1]:9528",
 		"[fe80::1%eth0]:9528",
 		"[::1]:9528",
@@ -60,7 +60,7 @@ func TestDialFilterPureIPv4VPSFiltersUnreachable(t *testing.T) {
 
 	gotDualStack := filterReachableDirectCandidates(candidates, true, nil)
 	wantDualStack := []string{
-		"[2001:db8:648:cda3::100]:9528",
+		"[2001:db8:1::100]:9528",
 		"203.0.113.10:9528",
 		"seed.example.com:9528",
 	}
@@ -72,7 +72,7 @@ func TestDialFilterPureIPv4VPSFiltersUnreachable(t *testing.T) {
 func TestDialFilterKeepsSameLANAndQEMUGuestAndAdvertisedExcludesFEC0(t *testing.T) {
 	lanNet := mustParseCIDR(t, "192.168.1.0/24")
 	candidates := []string{
-		"[2001:db8:648:cda3::100]:9528",
+		"[2001:db8:1::100]:9528",
 		"[fec0::1]:9528",
 		"10.136.43.80:9528",
 		"10.0.2.15:9528",
@@ -142,17 +142,17 @@ func TestDialFilterKeepsSameLANAndQEMUGuestAndAdvertisedExcludesFEC0(t *testing.
 	// Verify fec0::/10 is excluded by filterAdvertisedInterfaceIPs, collectAdvertisedDirectAddrs, and filterPublicDirectAddrs.
 	ifAddrs := []net.Addr{
 		&net.IPNet{IP: net.ParseIP("fec0::1"), Mask: net.CIDRMask(64, 128)},
-		&net.IPNet{IP: net.ParseIP("2001:db8:648:cda3::100"), Mask: net.CIDRMask(64, 128)},
+		&net.IPNet{IP: net.ParseIP("2001:db8:1::100"), Mask: net.CIDRMask(64, 128)},
 		&net.IPNet{IP: net.ParseIP("192.168.1.170"), Mask: net.CIDRMask(24, 32)},
 	}
 	adv := filterAdvertisedInterfaceIPs(ifAddrs, 9528)
-	wantAdv := []string{"[2001:db8:648:cda3::100]:9528", "192.168.1.170:9528"}
+	wantAdv := []string{"[2001:db8:1::100]:9528", "192.168.1.170:9528"}
 	if !reflect.DeepEqual(adv, wantAdv) {
 		t.Fatalf("filterAdvertisedInterfaceIPs = %v, want %v", adv, wantAdv)
 	}
 
-	pubFiltered := filterPublicDirectAddrs([]string{"[fec0::1]:9528", "[2001:db8:648:cda3::100]:9528", "203.0.113.10:9528"})
-	wantPub := []string{"[2001:db8:648:cda3::100]:9528", "203.0.113.10:9528"}
+	pubFiltered := filterPublicDirectAddrs([]string{"[fec0::1]:9528", "[2001:db8:1::100]:9528", "203.0.113.10:9528"})
+	wantPub := []string{"[2001:db8:1::100]:9528", "203.0.113.10:9528"}
 	if !reflect.DeepEqual(pubFiltered, wantPub) {
 		t.Fatalf("filterPublicDirectAddrs = %v, want %v", pubFiltered, wantPub)
 	}
@@ -333,12 +333,12 @@ func TestWebRTCInBandBootstrapWithoutDHTSignaling(t *testing.T) {
 			for time.Now().Before(deadline) {
 				var mobileHasWebRTC, vpsHasWebRTC bool
 				for _, p := range mobileWebRTC.Peers() {
-					if p.NodeID == "vps-us" && p.Direct && p.Transport == "webrtc" {
+					if p.NodeID == "vps-us" && p.Direct && isPunchedTransport(p.Transport) {
 						mobileHasWebRTC = true
 					}
 				}
 				for _, p := range vpsNode.Peers() {
-					if p.NodeID == "xiaomi-webrtc-5g" && p.Direct && p.Transport == "webrtc" {
+					if p.NodeID == "xiaomi-webrtc-5g" && p.Direct && isPunchedTransport(p.Transport) {
 						vpsHasWebRTC = true
 					}
 				}
@@ -427,7 +427,7 @@ func TestWebRTCInBandBootstrapWithoutDHTSignaling(t *testing.T) {
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			for _, p := range mobileWebRTC.Peers() {
-				if p.NodeID == "vps-cache-seed" && p.Direct && p.Transport == "webrtc" {
+				if p.NodeID == "vps-cache-seed" && p.Direct && isPunchedTransport(p.Transport) {
 					return
 				}
 			}

@@ -595,7 +595,7 @@
       var panel = byId('uuControlPanel');
       if (panel) panel.classList.toggle('is-hidden', !ctrlOpen);
 
-      if (byId('uuCtrlTitle')) byId('uuCtrlTitle').textContent = (target || '') + ' · ' + tr('ctrlTitle');
+      if (byId('uuCtrlTitle')) byId('uuCtrlTitle').textContent = target ? (target + ' · ' + tr('ctrlTitle')) : tr('ctrlTitle');
       if (byId('uuCtrlProto')) byId('uuCtrlProto').textContent = formatPeerProto(peerInfo);
 
       var markGroup = function (selector, attr, val) {
@@ -1296,7 +1296,11 @@
         if (byId('uuFilePathInput')) byId('uuFilePathInput').value = fileCurrentPath;
         renderBreadcrumbs(fileCurrentPath);
         renderFileEntries(r.entries || []);
-        if (statusEl) statusEl.textContent = (r.entries ? r.entries.length : 0) + (r.via ? (' · ' + r.via) : '');
+        if (statusEl) {
+          var cnt = r.entries ? r.entries.length : 0;
+          var cntLabel = (lang === 'en') ? (cnt + (cnt === 1 ? ' item' : ' items')) : ('共 ' + cnt + ' 项');
+          statusEl.textContent = cntLabel + (r.via ? (' · ' + r.via) : '');
+        }
       } catch (err) {
         if (statusEl) statusEl.textContent = (err && err.message) || String(err);
         onToast((err && err.message) || String(err));
@@ -1332,7 +1336,29 @@
 
         var icon = document.createElement('span');
         icon.className = 'uu-file-icon ' + (entry.is_dir ? 'is-dir' : 'is-file');
-        icon.textContent = entry.is_dir ? 'DIR' : 'FILE';
+        var ns = 'http://www.w3.org/2000/svg';
+        var svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('width', '16');
+        svg.setAttribute('height', '16');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '1.9');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        if (entry.is_dir) {
+          var pFolder = document.createElementNS(ns, 'path');
+          pFolder.setAttribute('d', 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z');
+          svg.appendChild(pFolder);
+        } else {
+          var pDoc = document.createElementNS(ns, 'path');
+          pDoc.setAttribute('d', 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z');
+          var pFold = document.createElementNS(ns, 'polyline');
+          pFold.setAttribute('points', '14 2 14 8 20 8');
+          svg.appendChild(pDoc);
+          svg.appendChild(pFold);
+        }
+        icon.appendChild(svg);
 
         var info = document.createElement('div');
         info.className = 'uu-file-info';

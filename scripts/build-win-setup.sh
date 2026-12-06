@@ -23,14 +23,13 @@ if [ "$EMBED_LOCAL" = "1" ]; then
   set +a
 fi
 
-if [ ! -f "$ROOT/dist/windows-amd64/aethermesh.exe" ] || [ ! -f "$ROOT/dist/windows-amd64/aethermesh-gui.exe" ]; then
-  (cd "$ROOT" && make all gui)
+if [ ! -f "$ROOT/dist/windows-amd64/aethermesh-gui.exe" ]; then
+  (cd "$ROOT" && make gui-windows)
 fi
 
 rm -rf "$PAYLOAD_DIR"
 mkdir -p "$PAYLOAD_DIR"
 
-gzip -9 -c "$ROOT/dist/windows-amd64/aethermesh.exe" > "$PAYLOAD_DIR/aethermesh.exe.gz"
 gzip -9 -c "$ROOT/dist/windows-amd64/aethermesh-gui.exe" > "$PAYLOAD_DIR/aethermesh-gui.exe.gz"
 
 python3 - "$PAYLOAD_DIR/seed.json" "$EMBED_LOCAL" <<'PY'
@@ -38,6 +37,7 @@ import json, os, sys
 out = sys.argv[1]
 embed = sys.argv[2] == "1"
 if embed:
+    bootstrap = [x.strip() for x in os.environ.get("AETHER_BOOTSTRAP_ADDRS", "").split(",") if x.strip()]
     seed = {
         "mesh_user_key": os.environ["AETHER_KEY"],
         "mesh_trusted_keys": {
@@ -48,6 +48,7 @@ if embed:
             "lan://multicast",
             "dht://mainline",
         ],
+        "bootstrap_addrs": bootstrap,
         "agent_listen": "127.0.0.1:10808",
         "agent_exit": "",
     }
@@ -65,8 +66,14 @@ PY
 
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$ROOT/dist/AetherMesh-Setup.exe" ./cmd/aethermesh-setup)
 
-cp "$ROOT/dist/AetherMesh-Setup.exe" /Users/alice/Desktop/AetherMesh-Setup.exe
-chmod 600 "$ROOT/dist/AetherMesh-Setup.exe" /Users/alice/Desktop/AetherMesh-Setup.exe
-
-ls -lh /Users/alice/Desktop/AetherMesh-Setup.exe
-file /Users/alice/Desktop/AetherMesh-Setup.exe
+DESKTOP_OUT="${DESKTOP_OUT:-$HOME/Desktop/AetherMesh-Setup.exe}"
+if [ -d "$(dirname "$DESKTOP_OUT")" ]; then
+  cp "$ROOT/dist/AetherMesh-Setup.exe" "$DESKTOP_OUT"
+  chmod 600 "$ROOT/dist/AetherMesh-Setup.exe" "$DESKTOP_OUT"
+  ls -lh "$DESKTOP_OUT"
+  file "$DESKTOP_OUT"
+else
+  chmod 600 "$ROOT/dist/AetherMesh-Setup.exe"
+  ls -lh "$ROOT/dist/AetherMesh-Setup.exe"
+  file "$ROOT/dist/AetherMesh-Setup.exe"
+fi

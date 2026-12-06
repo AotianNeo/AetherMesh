@@ -81,3 +81,61 @@ func BindUDPConnToPreferredInterface(conn *net.UDPConn) {
 		_ = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, prefIf)
 	})
 }
+
+func isLinuxVirtualTunnelInterface(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "tun") ||
+		strings.HasPrefix(lower, "utun") ||
+		strings.HasPrefix(lower, "meta") ||
+		strings.HasPrefix(lower, "wg") ||
+		strings.HasPrefix(lower, "tailscale") ||
+		strings.HasPrefix(lower, "ppp") ||
+		strings.HasPrefix(lower, "docker") ||
+		strings.HasPrefix(lower, "veth") ||
+		strings.HasPrefix(lower, "br-") ||
+		strings.HasPrefix(lower, "virbr") ||
+		strings.HasPrefix(lower, "cni") ||
+		strings.HasPrefix(lower, "flannel") ||
+		strings.HasPrefix(lower, "dummy") ||
+		strings.HasPrefix(lower, "ifb") ||
+		strings.HasPrefix(lower, "sit") ||
+		strings.HasPrefix(lower, "ip6tnl") ||
+		strings.HasPrefix(lower, "ip6gre") ||
+		lower == "lo"
+}
+
+func isLinuxBenchmarkTUNIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+}
+
+func pickLinuxUsableAddrOnInterface(ifName string, isV6 bool) net.IP {
+	ifc, err := net.InterfaceByName(ifName)
+	if err != nil || ifc.Flags&net.FlagUp == 0 {
+		return nil
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || isLinuxBenchmarkTUNIP(ip) {
+			continue
+		}
+		if isV6 {
+			if ip.To4() == nil && ip.IsGlobalUnicast() {
+				return ip.To16()
+			}
+		} else if v4 := ip.To4(); v4 != nil {
+			return v4
+		}
+	}
+	return nil
+}

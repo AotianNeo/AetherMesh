@@ -154,6 +154,7 @@
     var drawnItems = [];
     var drag = null;
     var rafId = 0;
+    var lastAnimTs = 0;
     var canvasW = 0;
     var canvasH = 0;
     var destroyed = false;
@@ -207,22 +208,33 @@
       var selfId = state.nodeId;
       var selfVip = state.virtualIp || (state.connected ? '未开虚拟网卡' : '离线');
 
-      var compact = Math.min(w, h) < 280;
-      var selfR = compact ? 21 : 26;
-      var directR = compact ? 16 : 21;
+      var compact = Math.min(w, h) < 350 || w < 440;
+      var selfR = compact ? 20 : 26;
+      var directR = compact ? 15.5 : 21;
       var relayR = compact ? 14 : 18.5;
 
       var directPeers = peers.filter(function (p) { return Boolean(p && p.direct); });
       var relayPeers = peers.filter(function (p) { return p && !p.direct; });
 
+      var padX = compact ? 54 : 84;
+      var padTop = compact ? 56 : 68;
+      var padBottom = compact ? 58 : 74;
+      var clampNode = function (x, y) {
+        return {
+          x: Math.max(padX, Math.min(w - padX, x)),
+          y: Math.max(padTop, Math.min(h - padBottom, y))
+        };
+      };
+
       var cx = w / 2;
-      var cy = h / 2;
-      var minDim = Math.min(w, h);
+      var cy = (padTop + (h - padBottom)) / 2;
+      var availRx = Math.max(60, (w / 2) - padX);
+      var availRy = Math.max(52, ((h - padBottom) - padTop) / 2);
       var hasRelay = relayPeers.length > 0;
-      var innerRx = Math.max(compact ? 64 : 84, (w * (hasRelay ? 0.25 : 0.34)));
-      var innerRy = Math.max(compact ? 48 : 74, (h * (hasRelay ? 0.23 : 0.32)));
-      var innerR = Math.min(innerRx, innerRy, minDim * (hasRelay ? 0.27 : 0.35));
-      var outerR = Math.max(innerR + (compact ? 46 : 64), minDim * 0.42);
+      var innerRx = Math.max(compact ? 82 : 128, availRx * (hasRelay ? 0.56 : 0.72));
+      var innerRy = Math.max(compact ? 68 : 96, availRy * (hasRelay ? 0.56 : 0.72));
+      var outerRx = Math.min(availRx, Math.max(innerRx + (compact ? 58 : 96), availRx * 0.92));
+      var outerRy = Math.min(availRy, Math.max(innerRy + (compact ? 54 : 86), availRy * 0.92));
 
       var posByKey = new Map();
       var angByKey = new Map();
@@ -231,7 +243,7 @@
       var selfPos = { x: cx, y: cy };
       if (customPos.has(TOPO_SELF_KEY)) {
         var cpSelf = customPos.get(TOPO_SELF_KEY);
-        selfPos = clampCoord(cpSelf.nx * w, cpSelf.ny * h, w, h);
+        selfPos = clampNode(cpSelf.nx * w, cpSelf.ny * h);
       }
       posByKey.set(TOPO_SELF_KEY, selfPos);
       if (selfId) posByKey.set(selfId, selfPos);
@@ -245,15 +257,16 @@
         vip: selfVip
       });
 
-      var directBaseAng = (directPeers.length % 2 === 0 && compact) ? (-Math.PI * 0.75) : (-Math.PI / 2);
+      // Diagonal base angle for 4 peers (or even counts) gives much cleaner horizontal label room
+      var directBaseAng = (directPeers.length === 4)
+        ? (-Math.PI * 0.76)
+        : ((directPeers.length % 2 === 0 && compact) ? (-Math.PI * 0.75) : (-Math.PI / 2));
       directPeers.forEach(function (p, idx) {
         var ang = directBaseAng + (idx * 2 * Math.PI) / Math.max(1, directPeers.length);
-        var radX = w > h * 1.35 ? Math.min(w * 0.28, innerR * 1.28) : innerR;
-        var radY = innerR;
-        var pt = clampCoord(cx + Math.cos(ang) * radX, cy + Math.sin(ang) * radY, w, h);
+        var pt = clampNode(cx + Math.cos(ang) * innerRx, cy + Math.sin(ang) * innerRy);
         if (customPos.has(p.node_id)) {
           var cp = customPos.get(p.node_id);
-          pt = clampCoord(cp.nx * w, cp.ny * h, w, h);
+          pt = clampNode(cp.nx * w, cp.ny * h);
         }
         posByKey.set(p.node_id, pt);
         angByKey.set(p.node_id, Math.atan2(pt.y - selfPos.y, pt.x - selfPos.x));
@@ -315,14 +328,27 @@
       var maxSector = Math.min(Math.PI * 0.72, (2 * Math.PI) / Math.max(2, directPeers.length) * 0.85);
 
       function placeRelayNode(p, ang, depth) {
-        var extraR = depth > 2 ? Math.min(compact ? 18 : 34, (depth - 2) * 16) : 0;
-        var baseRad = Math.min(outerR + extraR, minDim * 0.45);
-        var radX = w > h * 1.35 ? Math.min(w * 0.43, baseRad * 1.28) : baseRad;
-        var radY = baseRad;
-        var pt = clampCoord(cx + Math.cos(ang) * radX, cy + Math.sin(ang) * radY, w, h);
+        var parentId = relayParentMap.get(p.node_id);
+        var pPos = parentId ? posByKey.get(parentId) : null;
+        var radX = outerRx;
+        var radY = outerRy;
+        var pt;
+        if (pPos && parentId !== TOPO_SELF_KEY) {
+          // Fan outward from parent with guaranteed separation so relay child never sits on parent's label
+          var hopDistX = compact ? 92 : 148;
+          var hopDistY = compact ? 76 : 96;
+          var outAng = ang;
+          // If pointing almost straight down, deflect sideways to clear parent's bottom text labels
+          if (Math.sin(outAng) > 0.75 && Math.abs(Math.cos(outAng)) < 0.45) {
+            outAng = pPos.x >= cx ? (outAng - 0.52) : (outAng + 0.52);
+          }
+          pt = clampNode(pPos.x + Math.cos(outAng) * hopDistX, pPos.y + Math.sin(outAng) * hopDistY);
+        } else {
+          pt = clampNode(cx + Math.cos(ang) * radX, cy + Math.sin(ang) * radY);
+        }
         if (customPos.has(p.node_id)) {
           var cp = customPos.get(p.node_id);
-          pt = clampCoord(cp.nx * w, cp.ny * h, w, h);
+          pt = clampNode(cp.nx * w, cp.ny * h);
         }
         posByKey.set(p.node_id, pt);
         angByKey.set(p.node_id, Math.atan2(pt.y - selfPos.y, pt.x - selfPos.x));
@@ -396,6 +422,55 @@
           }
         });
       }
+
+      // Deterministic bounding-box separation pass so circles + 2-line labels never overlap
+      var minSepX = compact ? 96 : 138;
+      var minSepY = compact ? 74 : 96;
+      for (var iter = 0; iter < 18; iter++) {
+        var moved = false;
+        for (var a = 0; a < nextItems.length; a++) {
+          for (var b = a + 1; b < nextItems.length; b++) {
+            var ia = nextItems[a];
+            var ib = nextItems[b];
+            var dx = ib.x - ia.x;
+            var dy = ib.y - ia.y;
+            var ovX = minSepX - Math.abs(dx);
+            var ovY = minSepY - Math.abs(dy);
+            if (ovX > 0 && ovY > 0) {
+              moved = true;
+              var fixedA = ia.self || customPos.has(ia.id);
+              var fixedB = ib.self || customPos.has(ib.id);
+              if (fixedA && fixedB) continue;
+              var pushX = 0;
+              var pushY = 0;
+              if (ovX < ovY) {
+                var sx = dx === 0 ? (b % 2 === 0 ? 1 : -1) : (dx > 0 ? 1 : -1);
+                pushX = sx * (ovX * 0.55 + 1);
+              } else {
+                var sy = dy === 0 ? (b % 2 === 0 ? 1 : -1) : (dy > 0 ? 1 : -1);
+                pushY = sy * (ovY * 0.55 + 1);
+              }
+              if (!fixedA && !fixedB) {
+                var na = clampNode(ia.x - pushX * 0.5, ia.y - pushY * 0.5);
+                var nb = clampNode(ib.x + pushX * 0.5, ib.y + pushY * 0.5);
+                ia.x = na.x; ia.y = na.y;
+                ib.x = nb.x; ib.y = nb.y;
+              } else if (!fixedB) {
+                var nb2 = clampNode(ib.x + pushX, ib.y + pushY);
+                ib.x = nb2.x; ib.y = nb2.y;
+              } else if (!fixedA) {
+                var na2 = clampNode(ia.x - pushX, ia.y - pushY);
+                ia.x = na2.x; ia.y = na2.y;
+              }
+            }
+          }
+        }
+        if (!moved) break;
+      }
+      nextItems.forEach(function (it) {
+        posByKey.set(it.id, { x: it.x, y: it.y });
+        if (it.self && selfId) posByKey.set(selfId, { x: it.x, y: it.y });
+      });
 
       drawnItems = nextItems;
 
@@ -521,16 +596,20 @@
         }
 
         var dist = Math.hypot(pt.x - selfPos.x, pt.y - selfPos.y);
-        var badgeText = dist >= 120 ? st.label : st.short;
-        drawPillBadge(
-          ctx,
-          (selfPos.x + pt.x) / 2,
-          (selfPos.y + pt.y) / 2,
-          badgeText,
-          st.color,
-          st.color,
-          pillBg
-        );
+        var clearGap = dist - selfR - directR;
+        if (clearGap >= (compact ? 52 : 62)) {
+          var badgeText = clearGap >= 115 ? st.label : st.short;
+          var midT = 0.52;
+          drawPillBadge(
+            ctx,
+            selfPos.x + (pt.x - selfPos.x) * midT,
+            selfPos.y + (pt.y - selfPos.y) * midT,
+            badgeText,
+            st.color,
+            st.color,
+            pillBg
+          );
+        }
       });
 
       // 3. Device circles and labels
@@ -604,11 +683,12 @@
           ctx.lineWidth = 2.5;
           ctx.stroke();
 
+          var isEn = (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang === 'en');
           ctx.fillStyle = strokeCol;
-          ctx.font = '700 ' + (compact ? '11px' : '12px') + ' -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
+          ctx.font = '700 ' + (compact ? '10.5px' : '11.5px') + ' -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText('本机', item.x, item.y + 0.5);
+          ctx.fillText(isEn ? 'Self' : '本机', item.x, item.y + 0.5);
         } else {
           var p = item.peer;
           var pst = protocolStyle(p, dark);
@@ -653,7 +733,7 @@
           ctx.fillText(monoText, item.x, item.y + 0.5);
         }
 
-        var maxLen = compact ? 13 : 16;
+        var maxLen = compact ? 15 : 20;
         var nameStr = item.label.length > maxLen ? item.label.slice(0, maxLen - 1) + '…' : item.label;
         var subStr = item.self
           ? item.vip
@@ -661,8 +741,12 @@
 
         ctx.font = (item.self ? '700 ' : '600 ') + (compact ? '10.5px' : '11.5px') + ' -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
         var nameW = ctx.measureText(nameStr).width;
-        var placeAbove = !item.self && (item.y + item.r + (subStr ? 34 : 20) > h);
-        var ly = placeAbove ? (item.y - item.r - (subStr ? 24 : 12)) : (item.y + item.r + 13);
+        var placeAbove = !item.self && (
+          (item.y < selfPos.y - 18) ||
+          (item.y + item.r + (subStr ? 34 : 20) > h)
+        );
+        var hasSub = Boolean(subStr && (!compact || item.self || isSel));
+        var ly = placeAbove ? (item.y - item.r - (hasSub ? 26 : 13)) : (item.y + item.r + 13);
 
         roundRectPath(ctx, item.x - nameW / 2 - 5, ly - 8, nameW + 10, 16, 6);
         ctx.fillStyle = namePillBg;
@@ -700,8 +784,20 @@
       }
     }
 
+    function isCanvasVisible() {
+      if (typeof document !== 'undefined') {
+        if (document.hidden) return false;
+        if (typeof canvasEl.closest === 'function') {
+          var hiddenView = canvasEl.closest('.view:not(.active)');
+          if (hiddenView) return false;
+        }
+      }
+      return true;
+    }
+
     function needsLoop() {
       if (destroyed || opts.animate === false) return false;
+      if (!isCanvasVisible()) return false;
       if (state.connected) return true;
       return state.peers.some(function (p) {
         return p && p.direct && String(p.transport || '').toLowerCase() === 'visiontcp';
@@ -715,19 +811,24 @@
           cancelAnimationFrame(rafId);
           rafId = 0;
         }
-        render();
+        if (isCanvasVisible()) render();
         return;
       }
       if (rafId || typeof requestAnimationFrame !== 'function') {
         render();
         return;
       }
+      lastAnimTs = 0;
       var tick = function (ts) {
         if (destroyed || !needsLoop()) {
           rafId = 0;
           return;
         }
-        render(ts);
+        // Throttle idle topology animation to ~15 FPS to keep mobile WebView GPU/CPU cool.
+        if (!lastAnimTs || ts - lastAnimTs >= 66) {
+          lastAnimTs = ts;
+          render(ts);
+        }
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);
@@ -834,6 +935,10 @@
       if (syncSize()) render();
     }
 
+    function onVisibilityChange() {
+      ensureLoop();
+    }
+
     canvasEl.addEventListener('pointerdown', onPointerDown);
     canvasEl.addEventListener('pointermove', onPointerMove);
     canvasEl.addEventListener('pointerup', finishPointer);
@@ -841,6 +946,9 @@
     canvasEl.addEventListener('pointerleave', onPointerLeave);
     if (typeof global.addEventListener === 'function') {
       global.addEventListener('resize', onWindowResize);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
     }
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(function () {
@@ -902,6 +1010,9 @@
       canvasEl.removeEventListener('pointerleave', onPointerLeave);
       if (typeof global.removeEventListener === 'function') {
         global.removeEventListener('resize', onWindowResize);
+      }
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
       }
       drawnItems = [];
       customPos.clear();

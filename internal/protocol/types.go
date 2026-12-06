@@ -101,6 +101,8 @@ type SysInfoResponse struct {
 	Cwd             string   `json:"cwd"`
 	NumCPU          int      `json:"num_cpu"`
 	PID             int      `json:"pid"`
+	BuildHash       string   `json:"build_hash,omitempty"`
+	StartedAt       int64    `json:"started_at,omitempty"`
 	Connection      ConnInfo `json:"connection,omitempty"`
 }
 

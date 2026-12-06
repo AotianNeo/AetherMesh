@@ -7,6 +7,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
@@ -15,6 +17,19 @@ import (
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/p2p"
 )
+
+func init() {
+	// Hard-guard 256MB-class OpenWrt routers against Go GC heap spikes even if init scripts omit env vars.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(16 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(20)
+	}
+	if os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(2)
+	}
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -141,6 +156,10 @@ func cmdMesh(args []string) error {
 		return err
 	}
 	defer func() { _ = node.Close() }()
+
+	// Immediately return startup Argon2id (3x32MiB) temporary spans back to the Linux kernel.
+	runtime.GC()
+	debug.FreeOSMemory()
 
 	log.Printf("[router] joined Mesh as %q (route=%s)", node.NodeID(), node.RouteID())
 	<-ctx.Done()

@@ -44,26 +44,35 @@ func ensureAndroidEnv(env []string) []string {
 	return out
 }
 
+func isExecutableFile(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	return st.Mode()&0o111 != 0
+}
+
 func availableShells() []string {
 	var shells []string
 	if isAndroidRuntime() {
 		shells = append(shells, "termux")
+		for _, cand := range []string{
+			"/data/data/com.termux/files/usr/bin/zsh",
+			"/data/data/com.termux/files/usr/bin/bash",
+			"/system/bin/sh",
+		} {
+			if isExecutableFile(cand) {
+				shells = append(shells, cand)
+			}
+		}
+		if len(shells) == 1 {
+			shells = append(shells, "/system/bin/sh")
+		}
+		return shells
 	}
 	for _, s := range []string{"zsh", "bash", "sh"} {
 		if _, err := exec.LookPath(s); err == nil {
 			shells = append(shells, s)
-		}
-	}
-	if isAndroidRuntime() && fileExists("/system/bin/sh") {
-		found := false
-		for _, s := range shells {
-			if s == "sh" || s == "/system/bin/sh" {
-				found = true
-				break
-			}
-		}
-		if !found {
-			shells = append(shells, "/system/bin/sh")
 		}
 	}
 	if len(shells) == 0 {
@@ -74,6 +83,25 @@ func availableShells() []string {
 
 func resolveShell(requested string) string {
 	req := strings.ToLower(strings.TrimSpace(requested))
+	if isAndroidRuntime() {
+		switch req {
+		case "sh", "/system/bin/sh", "":
+			if isExecutableFile("/system/bin/sh") {
+				return "/system/bin/sh"
+			}
+		case "bash":
+			if isExecutableFile("/data/data/com.termux/files/usr/bin/bash") {
+				return "/data/data/com.termux/files/usr/bin/bash"
+			}
+		case "zsh":
+			if isExecutableFile("/data/data/com.termux/files/usr/bin/zsh") {
+				return "/data/data/com.termux/files/usr/bin/zsh"
+			}
+		}
+		if isExecutableFile("/system/bin/sh") {
+			return "/system/bin/sh"
+		}
+	}
 	switch req {
 	case "bash", "zsh", "sh":
 		if p, err := exec.LookPath(req); err == nil {

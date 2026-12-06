@@ -22,14 +22,15 @@ func TestReorderBufferCapsSpanAndBytes(t *testing.T) {
 		t.Fatal("expected error on huge sequence gap")
 	}
 
-	// Byte limit must fail cleanly
+	// Byte limit must fail cleanly (scales with router vs desktop maxReorderBytes)
 	rb2 := NewReorderBuffer()
-	big := make([]byte, 5<<20)
+	halfPlus := (maxReorderBytes * 5) / 8
+	big := make([]byte, halfPlus)
 	if _, err := rb2.Push(2, big); err != nil {
-		t.Fatalf("push 5MB failed unexpectedly: %v", err)
+		t.Fatalf("push %dB failed unexpectedly: %v", halfPlus, err)
 	}
 	if _, err := rb2.Push(3, big); err == nil {
-		t.Fatal("expected byte limit error on second 5MB out-of-order chunk")
+		t.Fatalf("expected byte limit error on second %dB out-of-order chunk", halfPlus)
 	}
 }
 

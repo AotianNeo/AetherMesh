@@ -29,7 +29,7 @@
     dock_replay: false,
     tun_desktop: false,
     mobile_vpn: true,
-    mobile_root_prompt: true,
+    mobile_root_prompt: false,
     termux_wizard: true,
     bootstrap_seeds: true,
     contacts_manager: true,
@@ -786,6 +786,57 @@
     };
   }
 
+  async function fetchLocalUpdatePackage() {
+    return await request('GET', '/api/peer/update/local-package');
+  }
+
+  async function startPeerUpdate(target, opts) {
+    opts = opts || {};
+    if (opts.file) {
+      var fd = new FormData();
+      fd.append('target', String(target || '').trim());
+      fd.append('file', opts.file, opts.file.name || 'AetherMesh-arm64.apk');
+      var headers = { Accept: 'application/json' };
+      var tok = getToken();
+      if (tok) headers['X-Aether-Token'] = tok;
+      var resp = await fetch('/api/peer/update/start', {
+        method: 'POST',
+        headers: headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: fd
+      });
+      var text = await resp.text();
+      var data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { error: text || ('HTTP ' + resp.status) }; }
+      if (!resp.ok || (data && data.error)) {
+        throw new Error((data && data.error) || ('HTTP ' + resp.status));
+      }
+      return data;
+    }
+    return await request('POST', '/api/peer/update/start', {
+      target: String(target || '').trim(),
+      package_path: opts.package_path ? String(opts.package_path) : ''
+    });
+  }
+
+  async function fetchPeerUpdateStatus(jobId) {
+    var headers = { Accept: 'application/json' };
+    var tok = getToken();
+    if (tok) headers['X-Aether-Token'] = tok;
+    var resp = await fetch('/api/peer/update/status?job_id=' + encodeURIComponent(String(jobId || '')), {
+      method: 'GET',
+      headers: headers,
+      credentials: 'same-origin',
+      cache: 'no-store'
+    });
+    var data = await resp.json();
+    if (!resp.ok) {
+      throw new Error((data && data.error) || ('HTTP ' + resp.status));
+    }
+    return data;
+  }
+
   /* Native Bridges */
   async function nativeVpnToggle(enable, mode, exitPeer) {
     var ab = androidBridge();
@@ -1007,6 +1058,9 @@
     listFiles: listFiles,
     readFile: readFile,
     writeFile: writeFile,
+    fetchLocalUpdatePackage: fetchLocalUpdatePackage,
+    startPeerUpdate: startPeerUpdate,
+    fetchPeerUpdateStatus: fetchPeerUpdateStatus,
     isAndroidNative: isAndroidNative,
     isIOSNative: isIOSNative,
     nativeVpnToggle: nativeVpnToggle,

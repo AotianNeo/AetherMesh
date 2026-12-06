@@ -204,9 +204,10 @@ type HostConfig struct {
 	MeshRoom        string            `json:"mesh_room,omitempty"`
 	MeshToken       string            `json:"mesh_token,omitempty"`
 	MeshName        string            `json:"mesh_name,omitempty"`
-	SignalURL   string   `json:"signal_url,omitempty"`
-	SignalURLs  []string `json:"signal_urls,omitempty"`
-	STUNServers []string `json:"stun_servers,omitempty"`
+	SignalURL      string   `json:"signal_url,omitempty"`
+	SignalURLs     []string `json:"signal_urls,omitempty"`
+	BootstrapAddrs []string `json:"bootstrap_addrs,omitempty"`
+	STUNServers    []string `json:"stun_servers,omitempty"`
 }
 
 // EffectiveSignalURLs returns the deduplicated ordered list of active signaling channels.

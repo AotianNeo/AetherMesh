@@ -12,8 +12,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"aethermesh/internal/transport"
@@ -33,6 +36,17 @@ var defaultDHTRouters = []string{
 	"router.silotis.us:6881",
 	"dht.aelitis.com:6881",
 	"dht.libtorrent.org:25401",
+}
+
+// Numeric IPv4 fallbacks for public BitTorrent Mainline DHT bootstrap routers.
+// Used when VPN/Fake-IP TUN (e.g. Clash/CMFA on non-root mobile) hijacks all UDP:53 DNS
+// and DoH is temporarily unreachable, ensuring cold-start DHT never fails on DNS alone.
+var defaultDHTRouterFallbackIPs = []string{
+	"52.72.53.129:6881",
+	"212.129.33.59:6881",
+	"87.98.162.88:6881",
+	"82.221.103.244:6881",
+	"185.157.221.247:25401",
 }
 
 const dhtClientVersion = "LT\x01\x02"
@@ -70,6 +84,7 @@ type dhtChannel struct {
 	tokens          map[string][]byte
 	lastAnnounceEnc []byte
 	lastCacheSave   time.Time
+	refreshing      atomic.Bool
 }
 
 func dhtInfoHash(room, token, dateUTC string) [20]byte {
@@ -187,6 +202,63 @@ func filterCleanPublicIPs(ips []net.IP) []net.IP {
 	return out
 }
 
+var cleanDoHEndpoints = []string{
+	"https://223.5.5.5/resolve",
+	"https://1.1.1.1/dns-query",
+}
+
+func resolveViaCleanDoH(host string) []net.IP {
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 2 * time.Second,
+			Control: transport.BindDialerToPreferredInterface,
+		}).DialContext,
+		TLSHandshakeTimeout:   2 * time.Second,
+		ResponseHeaderTimeout: 2 * time.Second,
+		DisableKeepAlives:     true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+	for _, base := range cleanDoHEndpoints {
+		reqURL := base + "?name=" + url.QueryEscape(host) + "&type=A"
+		req, err := http.NewRequest(http.MethodGet, reqURL, nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		_ = resp.Body.Close()
+		if rErr != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		var parsed struct {
+			Answer []struct {
+				Type int    `json:"type"`
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		if json.Unmarshal(body, &parsed) != nil {
+			continue
+		}
+		var raw []net.IP
+		for _, ans := range parsed.Answer {
+			if ans.Type == 1 || ans.Type == 28 {
+				if ip := net.ParseIP(strings.TrimSpace(ans.Data)); ip != nil {
+					raw = append(raw, ip)
+				}
+			}
+		}
+		if clean := filterCleanPublicIPs(raw); len(clean) > 0 {
+			return clean
+		}
+	}
+	return nil
+}
+
 func resolveViaCleanPublicDNS(host string) []net.IP {
 	dialer := &net.Dialer{
 		Timeout: 1500 * time.Millisecond,
@@ -209,7 +281,10 @@ func resolveViaCleanPublicDNS(host string) []net.IP {
 			return clean
 		}
 	}
-	return nil
+	// UDP:53 may be transparently hijacked by a local Fake-IP VPN TUN (e.g. Clash/CMFA
+	// when running unprivileged without SO_BINDTODEVICE). Direct-IP DoH over HTTPS:443
+	// bypasses Fake-IP UDP:53 hijacking cleanly.
+	return resolveViaCleanDoH(host)
 }
 
 func saveDHTCache(addrs []string) {
@@ -222,7 +297,11 @@ func saveDHTCache(addrs []string) {
 	}
 	_ = os.MkdirAll(filepath.Dir(p), 0o700)
 	if b, err := json.Marshal(addrs); err == nil {
-		_ = os.WriteFile(p, b, 0o600)
+		tmp := p + ".tmp"
+		_ = os.Remove(tmp)
+		if os.WriteFile(tmp, b, 0o600) == nil {
+			_ = os.Rename(tmp, p)
+		}
 	}
 }
 
@@ -350,6 +429,13 @@ func connectDHT(ctx context.Context, opts Options) (Channel, error) {
 		for _, cached := range loadDHTCache() {
 			for _, ua := range resolveBootstrapAddrs(cached) {
 				d.routingNodes[ua.String()] = dhtNode{addr: ua}
+			}
+		}
+		if len(d.routingNodes) < 2 {
+			for _, fallbackIP := range defaultDHTRouterFallbackIPs {
+				for _, ua := range resolveBootstrapAddrs(fallbackIP) {
+					d.routingNodes[ua.String()] = dhtNode{addr: ua}
+				}
 			}
 		}
 	} else {
@@ -500,6 +586,10 @@ func (d *dhtChannel) Close() error {
 }
 
 func (d *dhtChannel) refreshBootstrapRouters() {
+	if !d.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	defer d.refreshing.Store(false)
 	var targets []string
 	if d.explicitBootstrap != "" {
 		targets = []string{d.explicitBootstrap}

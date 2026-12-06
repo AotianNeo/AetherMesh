@@ -3,18 +3,42 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"os"
 	"os/user"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
-	"golang.org/x/text/encoding/simplifiedchinese"
-	"golang.org/x/text/transform"
 	"aethermesh/internal/protocol"
 )
+
+var (
+	procBootMillis = time.Now().UnixMilli()
+	selfHashOnce   sync.Once
+	selfBuildHash  string
+)
+
+func currentExecutableHash() string {
+	selfHashOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil || exe == "" {
+			return
+		}
+		f, err := os.Open(exe)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err == nil {
+			selfBuildHash = hex.EncodeToString(h.Sum(nil))[:16]
+		}
+	})
+	return selfBuildHash
+}
 
 const (
 	DefaultTimeoutSec     = 30
@@ -59,6 +83,8 @@ func (e *Engine) SysInfo(connInfo protocol.ConnInfo) protocol.SysInfoResponse {
 		Cwd:             cwd,
 		NumCPU:          runtime.NumCPU(),
 		PID:             os.Getpid(),
+		BuildHash:       currentExecutableHash(),
+		StartedAt:       procBootMillis,
 		Connection:      connInfo,
 	}
 }
@@ -146,25 +172,6 @@ func (b *limitedBuffer) Truncated() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.truncated
-}
-
-// decodeOutput ensures command output is valid UTF-8. On Windows, cmd.exe and
-// legacy console tools frequently emit GB18030/GBK; if raw bytes are not valid
-// UTF-8, convert them from GB18030 cleanly.
-func decodeOutput(raw []byte) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	// Strip UTF-8 BOM if present.
-	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
-	if utf8.Valid(raw) {
-		return string(raw)
-	}
-	decoded, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), raw)
-	if err != nil {
-		return strings.ToValidUTF8(string(raw), "\uFFFD")
-	}
-	return string(decoded)
 }
 
 func buildEnv(extra map[string]string) []string {

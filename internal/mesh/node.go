@@ -30,6 +30,7 @@ import (
 	"aethermesh/internal/config"
 	"aethermesh/internal/desktop"
 	"aethermesh/internal/executor"
+	"aethermesh/internal/nat"
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/signal"
@@ -38,7 +39,6 @@ import (
 )
 
 const (
-	maxTCPPoolSize      = 4
 	meshTCPReadBufBytes = 32 * 1024
 )
 
@@ -101,6 +101,12 @@ type peerRecord struct {
 	binaryDataV1    bool
 }
 
+type rpcDedupEntry struct {
+	done      chan struct{}
+	resp      protocol.Envelope
+	createdAt time.Time
+}
+
 // Node is a full peer in the AetherMesh Mesh network.
 // Every Node can act simultaneously as:
 //   - Controller (invoking RPC / PTY on any other Mesh node),
@@ -134,6 +140,8 @@ type Node struct {
 
 	callMu   sync.Mutex
 	calls    map[string]chan Packet
+	dedupMu  sync.Mutex
+	rpcDedup map[string]*rpcDedupEntry
 	eventMu  sync.RWMutex
 	evSub    map[string]func(Packet)
 	ptySup      *executor.PTYSupervisor
@@ -168,6 +176,9 @@ type Node struct {
 	pfsWaiter   map[string]chan struct{}
 	ota         *otaManager
 	directSrv          *transport.Server
+	natMgr             *nat.Manager
+	natMu              sync.RWMutex
+	natDirectAddrs     []string
 	transportMode      transport.Mode
 	ipHandlerMu        sync.RWMutex
 	ipHandler          func(srcNode string, pkt []byte)
@@ -274,7 +285,7 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		tcpReplayPending:   make(map[string]bool),
 		routeNotifyCh:      make(chan struct{}),
 		peerGen:            make(map[string]uint64),
-		relayCh:            make(chan Packet, 512),
+		relayCh:            make(chan Packet, meshRelayChCap),
 		offerWaiter:        make(map[string]chan signal.Message),
 		inBandSeen:         make(map[string]time.Time),
 		relaySeen:          make(map[string]time.Time),
@@ -538,8 +549,24 @@ func (n *Node) Start(ctx context.Context) error {
 				srv.SetLinkKeys(keys)
 			}
 			n.directSrv = srv
-			log.Printf("[mesh:%s] direct transport listening (mode=%s tcp=:%d visiontcp=:%d)",
-				n.cfg.NodeID, n.transportMode, srv.TCPPort(), srv.VisionTCPPort())
+			log.Printf("[mesh:%s] direct transport listening (mode=%s tcp=:%d)",
+				n.cfg.NodeID, n.transportMode, srv.TCPPort())
+			if srv.TCPPort() > 0 && !n.ice.DisableSTUN && !isAllMemorySignalURLs(n.cfg.SignalURLs) && !isLoopbackDirectListen(n.cfg.DirectListenAddr) {
+				n.natMgr = nat.StartManager(n.ctx, nat.ManagerConfig{
+					LocalTCPPort: srv.TCPPort(),
+					OnUpdate: func(publicAddrs []string) {
+						n.natMu.Lock()
+						n.natDirectAddrs = append([]string(nil), publicAddrs...)
+						n.natMu.Unlock()
+						if len(publicAddrs) > 0 {
+							log.Printf("[mesh:%s] NAT exposed public direct addrs: %v", n.cfg.NodeID, publicAddrs)
+						}
+						if n.sigCh != nil && n.ctx != nil && n.ctx.Err() == nil {
+							go n.broadcastAnnounce()
+						}
+					},
+				})
+			}
 		}
 	}
 
@@ -622,6 +649,9 @@ func (n *Node) Close() error {
 	if n.identity != nil {
 		n.identity.Wipe()
 	}
+	if n.natMgr != nil {
+		_ = n.natMgr.Close()
+	}
 	if n.directSrv != nil {
 		_ = n.directSrv.Close()
 	}
@@ -656,6 +686,7 @@ func (n *Node) announceLoop() {
 			return
 		case <-timer.C:
 			n.broadcastAnnounce()
+			n.broadcastTopologyToNeighbors()
 			n.probeRelayedPeersForDirectUpgrade()
 			n.topUpDirectTCPPools()
 			n.mu.RLock()
@@ -729,13 +760,36 @@ func (n *Node) broadcastTopologyToNeighbors() {
 		nbrs = append(nbrs, id)
 		links = append(links, l)
 	}
-	known := make(map[string][]string, len(n.peers))
-	knownMeta := make(map[string]string, len(n.peers))
-	knownBinary := make(map[string]bool, len(n.peers)+1)
+	adj := n.buildAdjacencyLocked()
+	liveSet := make(map[string]struct{}, len(n.neighbors)+4)
+	for id := range n.neighbors {
+		liveSet[id] = struct{}{}
+	}
+	now := time.Now()
+	for id, rec := range n.peers {
+		if id == "" || id == n.cfg.NodeID || rec == nil {
+			continue
+		}
+		if _, direct := n.neighbors[id]; direct {
+			liveSet[id] = struct{}{}
+			continue
+		}
+		if !rec.lastSeen.IsZero() && now.Sub(rec.lastSeen) <= 75*time.Second && len(bfsRoute(adj, n.cfg.NodeID, id)) >= 2 {
+			liveSet[id] = struct{}{}
+		}
+	}
+
+	known := make(map[string][]string, len(liveSet))
+	knownMeta := make(map[string]string, len(liveSet))
+	knownBinary := make(map[string]bool, len(liveSet)+1)
 	if binaryEnabled {
 		knownBinary[n.cfg.NodeID] = true
 	}
-	for id, rec := range n.peers {
+	for id := range liveSet {
+		rec := n.peers[id]
+		if rec == nil {
+			continue
+		}
 		if len(rec.neighbors) > 0 {
 			known[id] = append([]string(nil), rec.neighbors...)
 		}
@@ -837,7 +891,9 @@ func (n *Node) floodInBandSignal(msg signal.Message, ttl int, excludeNeighbor st
 	}
 	n.mu.RUnlock()
 	for _, l := range links {
-		_ = l.tunnel.RPC.SendEvent(protocol.EventMeshSignal, env)
+		go func(link *neighborLink) {
+			_ = link.tunnel.RPC.SendEvent(protocol.EventMeshSignal, env)
+		}(l)
 	}
 }
 
@@ -1400,7 +1456,39 @@ func (n *Node) collectAdvertisedDirectAddrs() ([]string, int) {
 			}
 		}
 	}
+	n.natMu.RLock()
+	for _, a := range n.natDirectAddrs {
+		addAddr(a)
+	}
+	n.natMu.RUnlock()
 	return sanitizeAdvertisedDirectAddrs(addrs), fakePort
+}
+
+func isAllMemorySignalURLs(urls []string) bool {
+	if len(urls) == 0 {
+		return false
+	}
+	for _, u := range urls {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "mem://") {
+			return false
+		}
+	}
+	return true
+}
+
+func isLoopbackDirectListen(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func hostOfAddr(addr net.Addr) string {
@@ -2146,10 +2234,16 @@ func (n *Node) Peers() []PeerInfo {
 				peerTransport = firstHop.tunnel.ConnInfo().Transport
 			}
 		}
-		if !isDirect && rec != nil && !rec.lastSeen.IsZero() {
-			age := time.Since(rec.lastSeen)
-			if age > 90*time.Second || (len(rawRoute) == 0 && age > 30*time.Second) {
-				continue
+		if !isDirect {
+			if rec == nil || rec.lastSeen.IsZero() {
+				if len(rawRoute) == 0 {
+					continue
+				}
+			} else {
+				age := time.Since(rec.lastSeen)
+				if age > 90*time.Second || (len(rawRoute) == 0 && age > 15*time.Second) {
+					continue
+				}
 			}
 		}
 		displayRoute := make([]string, 0, len(rawRoute))
@@ -2335,29 +2429,36 @@ func (n *Node) resolveTargetRouteID(target string) string {
 
 func (n *Node) buildAdjacencyLocked() map[string][]string {
 	adj := make(map[string][]string)
-	addEdge := func(a, b string) {
-		if a == "" || b == "" || a == b {
+	addDirected := func(from, to string) {
+		if from == "" || to == "" || from == to {
 			return
 		}
-		for _, x := range adj[a] {
-			if x == b {
+		for _, x := range adj[from] {
+			if x == to {
 				return
 			}
 		}
-		adj[a] = append(adj[a], b)
+		adj[from] = append(adj[from], to)
 	}
 
+	// Local node can always send directly to its own live neighbors.
 	for nbr := range n.neighbors {
-		addEdge(n.cfg.NodeID, nbr)
-		addEdge(nbr, n.cfg.NodeID)
+		addDirected(n.cfg.NodeID, nbr)
 	}
+	// Remote peers may only forward to their OWN live neighbors, and only when
+	// that peer explicitly advertises canRelay=true. Never infer a reverse edge
+	// from another peer's possibly-stale neighbor list.
 	for id, rec := range n.peers {
-		// Only relay through peers that allow relaying (or are direct endpoints).
-		for _, nbr := range rec.neighbors {
-			if rec.canRelay || id == n.cfg.NodeID {
-				addEdge(id, nbr)
-				addEdge(nbr, id)
+		if !rec.canRelay && id != n.cfg.NodeID {
+			continue
+		}
+		if id != n.cfg.NodeID {
+			if !rec.lastSeen.IsZero() && time.Since(rec.lastSeen) > 90*time.Second {
+				continue
 			}
+		}
+		for _, nbr := range rec.neighbors {
+			addDirected(id, nbr)
 		}
 	}
 	return adj
@@ -2481,11 +2582,11 @@ func (n *Node) ensurePFSSession(ctx context.Context, dstRouteID string) error {
 		n.pfsWaitMu.Unlock()
 
 		sendErrCh := make(chan error, 1)
-		go func(force bool) {
-			sendErrCh <- n.initiateRekeyErr(dstRouteID, force)
-		}(attempt > 0)
+		go func(att int) {
+			sendErrCh <- n.initiateRekeyOnStripe(dstRouteID, att > 0, uint64(att))
+		}(attempt)
 
-		retryWait := 3 * time.Second
+		retryWait := 1200 * time.Millisecond
 		select {
 		case err := <-sendErrCh:
 			if err != nil {
@@ -2623,6 +2724,10 @@ func (n *Node) initiateRekey(dstRouteID string, force bool) {
 }
 
 func (n *Node) initiateRekeyErr(dstRouteID string, force bool) error {
+	return n.initiateRekeyOnStripe(dstRouteID, force, 0)
+}
+
+func (n *Node) initiateRekeyOnStripe(dstRouteID string, force bool, stripeIdx uint64) error {
 	if !n.hasE2E() || n.pfs == nil || n.ctx == nil || n.ctx.Err() != nil {
 		return nil
 	}
@@ -2633,10 +2738,14 @@ func (n *Node) initiateRekeyErr(dstRouteID string, force bool) error {
 	if !started {
 		return nil
 	}
-	return n.sendRekeyPayload(dstRouteID, rp)
+	return n.sendRekeyPayloadOnStripe(dstRouteID, rp, stripeIdx)
 }
 
 func (n *Node) sendRekeyPayload(dstRouteID string, rp rekeyPayload) error {
+	return n.sendRekeyPayloadOnStripe(dstRouteID, rp, 0)
+}
+
+func (n *Node) sendRekeyPayloadOnStripe(dstRouteID string, rp rekeyPayload, stripeIdx uint64) error {
 	if n.ctx == nil || n.ctx.Err() != nil {
 		return context.Canceled
 	}
@@ -2653,6 +2762,11 @@ func (n *Node) sendRekeyPayload(dstRouteID string, rp rekeyPayload) error {
 	pkt, err := n.buildStaticOutboundPacket(dstRouteID, env)
 	if err != nil {
 		return err
+	}
+	if stripeIdx > 0 {
+		if ferr := n.tryForwardAlternateRelay(pkt, stripeIdx); ferr == nil {
+			return nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, 8*time.Second)
 	defer cancel()
@@ -2717,11 +2831,30 @@ func (n *Node) Call(ctx context.Context, dstNodeID, method string, params any, o
 	}
 	retried := false
 	handoverRetries := 0
+	fanoutAttempts := 0
+	fanoutTimer := time.NewTimer(1200 * time.Millisecond)
+	defer fanoutTimer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-fanoutTimer.C:
+			if fanoutAttempts < 3 {
+				fanoutAttempts++
+				retryPkt, rerr := n.buildOutboundPacket(dstRouteID, protocol.Envelope{
+					ID:     reqID,
+					Type:   "req",
+					Method: method,
+					Params: rawParams,
+				})
+				if rerr == nil {
+					if ferr := n.tryForwardAlternateRelay(retryPkt, uint64(fanoutAttempts)); ferr != nil {
+						_ = n.forwardPacket(ctx, retryPkt)
+					}
+				}
+				fanoutTimer.Reset(1800 * time.Millisecond)
+			}
 		case <-routeCh:
 			routeCh = n.routeWaitCh()
 			curGen := n.peerLinkGen(dstRouteID)
@@ -3070,6 +3203,52 @@ func (n *Node) tryForwardImmediate(pkt Packet, stripeIdx uint64) error {
 		}
 	}
 	return fmt.Errorf("no active mesh route from %s to %s", n.cfg.NodeID, pkt.Dst)
+}
+
+// tryForwardAlternateRelay sends a single packet over a non-direct relay path (if one
+// exists), allowing Call and PFS retry attempts to route around a blackholed UDP link
+// without duplicating packets onto healthy paths.
+func (n *Node) tryForwardAlternateRelay(pkt Packet, stripeIdx uint64) error {
+	if pkt.Dst == n.cfg.NodeID {
+		n.deliverLocal(pkt)
+		return nil
+	}
+	n.mu.RLock()
+	directLink := n.neighbors[pkt.Dst]
+	adj := n.buildAdjacencyLocked()
+	paths := findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, pkt.Dst, 4)
+	n.mu.RUnlock()
+
+	relays := make([]*neighborLink, 0, len(paths))
+	for _, cand := range paths {
+		if cand != nil && cand != directLink {
+			relays = append(relays, cand)
+		}
+	}
+	if len(relays) == 0 {
+		return fmt.Errorf("no alternate relay path to %s", pkt.Dst)
+	}
+	start := int((stripeIdx - 1) % uint64(len(relays)))
+	for off := 0; off < len(relays); off++ {
+		cand := relays[(start+off)%len(relays)]
+		if err := n.sendPacketOnLink(cand, pkt, stripeIdx); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("all alternate relay paths to %s failed", pkt.Dst)
+}
+
+func (n *Node) tryForwardViaSpecificNeighbor(neighborID string, pkt Packet) error {
+	if neighborID == "" {
+		return errors.New("empty neighbor id")
+	}
+	n.mu.RLock()
+	link := n.neighbors[neighborID]
+	n.mu.RUnlock()
+	if link == nil {
+		return fmt.Errorf("neighbor %s unavailable", neighborID)
+	}
+	return n.sendPacketOnLink(link, pkt, 0)
 }
 
 func (n *Node) tryForwardBinaryWire(dstRouteID, streamID string, stripeIdx uint64, wire []byte) error {
@@ -3560,8 +3739,36 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 				rec.directUpdatedAt = time.Now()
 				rec.binaryDataV1 = upd.BinaryDataV1
 			}
+			// Compute peers actually reachable from upd.FromNode in this topology update
+			// so orphaned zombie entries gossiped by older peers are dropped on sight.
+			reachableInUpd := make(map[string]struct{}, len(upd.Neighbors)+4)
+			queue := make([]string, 0, len(upd.Neighbors)+4)
+			for _, nb := range upd.Neighbors {
+				if nb != "" && nb != n.cfg.NodeID && nb != upd.FromNode {
+					if _, seen := reachableInUpd[nb]; !seen {
+						reachableInUpd[nb] = struct{}{}
+						queue = append(queue, nb)
+					}
+				}
+			}
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				for _, nb := range upd.Known[cur] {
+					if nb != "" && nb != n.cfg.NodeID && nb != upd.FromNode {
+						if _, seen := reachableInUpd[nb]; !seen {
+							reachableInUpd[nb] = struct{}{}
+							queue = append(queue, nb)
+						}
+					}
+				}
+			}
+
 			for id, nbrs := range upd.Known {
 				if id == "" || id == n.cfg.NodeID || id == upd.FromNode {
+					continue
+				}
+				if _, ok := reachableInUpd[id]; !ok {
 					continue
 				}
 				encMeta := upd.KnownMeta[id]
@@ -3580,6 +3787,9 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 				if id == "" || id == n.cfg.NodeID || id == upd.FromNode || encMeta == "" {
 					continue
 				}
+				if _, ok := reachableInUpd[id]; !ok {
+					continue
+				}
 				hidden := false
 				if existing, ok := n.peers[id]; ok {
 					hidden = existing.hidden
@@ -3588,6 +3798,9 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 			}
 			for id, supported := range upd.KnownBinaryV1 {
 				if id == "" || id == n.cfg.NodeID || id == upd.FromNode {
+					continue
+				}
+				if _, ok := reachableInUpd[id]; !ok {
 					continue
 				}
 				if pRec, ok := n.peers[id]; ok {
@@ -4596,6 +4809,24 @@ func (n *Node) deliverLocalEnvelope(pkt Packet, peerScope string) {
 					log.Printf("[mesh:%s] rekey handleInit from %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
 					return
 				}
+				inboundHop := ""
+				if len(pkt.Via) >= 2 {
+					inboundHop = pkt.Via[len(pkt.Via)-1]
+				}
+				if inboundHop != "" && inboundHop != pkt.Src && inboundHop != n.cfg.NodeID {
+					if rawResp, merr := json.Marshal(resp); merr == nil {
+						if respPkt, berr := n.buildStaticOutboundPacket(pkt.Src, protocol.Envelope{
+							ID:     uuid.NewString()[:8],
+							Type:   "event",
+							Method: protocol.EventMeshRekey,
+							Params: rawResp,
+						}); berr == nil {
+							if n.tryForwardViaSpecificNeighbor(inboundHop, respPkt) == nil {
+								return
+							}
+						}
+					}
+				}
 				if err := n.sendRekeyPayload(pkt.Src, resp); err != nil {
 					log.Printf("[mesh:%s] rekey send resp to %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
 				}
@@ -4604,6 +4835,25 @@ func (n *Node) deliverLocalEnvelope(pkt Packet, peerScope string) {
 				if err != nil {
 					log.Printf("[mesh:%s] rekey handleResp from %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
 					return
+				}
+				inboundHop := ""
+				if len(pkt.Via) >= 2 {
+					inboundHop = pkt.Via[len(pkt.Via)-1]
+				}
+				if inboundHop != "" && inboundHop != pkt.Src && inboundHop != n.cfg.NodeID {
+					if rawFin, merr := json.Marshal(fin); merr == nil {
+						if finPkt, berr := n.buildStaticOutboundPacket(pkt.Src, protocol.Envelope{
+							ID:     uuid.NewString()[:8],
+							Type:   "event",
+							Method: protocol.EventMeshRekey,
+							Params: rawFin,
+						}); berr == nil {
+							if n.tryForwardViaSpecificNeighbor(inboundHop, finPkt) == nil {
+								n.notifyPFSReady(pkt.Src)
+								return
+							}
+						}
+					}
 				}
 				if err := n.sendRekeyPayload(pkt.Src, fin); err != nil {
 					log.Printf("[mesh:%s] rekey send fin to %s kid=%s failed: %v", n.cfg.NodeID, pkt.Src, rp.KeyID, err)
@@ -4631,17 +4881,81 @@ func (n *Node) deliverLocalEnvelope(pkt Packet, peerScope string) {
 		}
 
 	case "req":
-		go func() {
-			respEnv := n.executeLocalRPC(n.ctx, pkt.Src, peerScope, env)
+		inboundHop := ""
+		if len(pkt.Via) >= 2 {
+			inboundHop = pkt.Via[len(pkt.Via)-1]
+		}
+		go func(hop string) {
+			respEnv := n.executeLocalRPCDedup(n.ctx, pkt.Src, peerScope, env)
 			respEnv.ID = env.ID
 			respEnv.Type = "resp"
 			reply, err := n.buildOutboundPacket(pkt.Src, respEnv)
 			if err != nil {
 				return
 			}
+			if hop != "" && hop != pkt.Src && hop != n.cfg.NodeID {
+				if n.tryForwardViaSpecificNeighbor(hop, reply) == nil {
+					return
+				}
+			}
 			_ = n.forwardPacket(n.ctx, reply)
-		}()
+		}(inboundHop)
 	}
+}
+
+func (n *Node) executeLocalRPCDedup(ctx context.Context, srcNode, peerScope string, env protocol.Envelope) protocol.Envelope {
+	runOnce := func() protocol.Envelope {
+		var resp protocol.Envelope
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[mesh:%s] panic in executeLocalRPC(%s): %v", n.cfg.NodeID, env.Method, r)
+					resp = protocol.Envelope{Error: fmt.Sprintf("remote panic in %s: %v", env.Method, r)}
+				}
+			}()
+			resp = n.executeLocalRPC(ctx, srcNode, peerScope, env)
+		}()
+		return resp
+	}
+	if env.ID == "" {
+		return runOnce()
+	}
+
+	key := srcNode + ":" + env.ID
+	now := time.Now()
+	n.dedupMu.Lock()
+	if n.rpcDedup == nil {
+		n.rpcDedup = make(map[string]*rpcDedupEntry)
+	}
+	if len(n.rpcDedup) > 512 {
+		for k, ent := range n.rpcDedup {
+			if now.Sub(ent.createdAt) > 45*time.Second {
+				delete(n.rpcDedup, k)
+			}
+		}
+	}
+	if ent, exists := n.rpcDedup[key]; exists {
+		if now.Sub(ent.createdAt) <= 45*time.Second {
+			n.dedupMu.Unlock()
+			select {
+			case <-ent.done:
+				return ent.resp
+			case <-ctx.Done():
+				return protocol.Envelope{Error: ctx.Err().Error()}
+			}
+		}
+	}
+	ent := &rpcDedupEntry{
+		done:      make(chan struct{}),
+		createdAt: now,
+	}
+	n.rpcDedup[key] = ent
+	n.dedupMu.Unlock()
+
+	resp := runOnce()
+	ent.resp = resp
+	close(ent.done)
+	return resp
 }
 
 func (n *Node) dispatchEventSubscribers(pkt Packet) {

@@ -308,9 +308,32 @@ static BOOL gShouldPlayInitialBreakout = NO;
 }
 @end
 
+@interface AetherWebView : WKWebView
+@property (strong) NSEvent *lastMouseDownEvent;
+@end
+
+@implementation AetherWebView
+- (void)mouseDown:(NSEvent *)event {
+    self.lastMouseDownEvent = event;
+    NSPoint loc = [self convertPoint:[event locationInWindow] fromView:nil];
+    CGFloat topDist = self.bounds.size.height - loc.y;
+    // Direct native drag & double-click zoom on the top-left sidebar titlebar strip
+    // (to the right of the traffic lights, above the brand header where no controls live).
+    if (topDist >= 0 && topDist <= 34.0 && loc.x >= 76.0 && loc.x <= 264.0) {
+        if ([event clickCount] >= 2) {
+            [self.window performZoom:nil];
+            return;
+        }
+        [self.window performWindowDragWithEvent:event];
+        return;
+    }
+    [super mouseDown:event];
+}
+@end
+
 @interface AetherAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate>
 @property (strong) NSWindow *window;
-@property (assign) WKWebView *webView;
+@property (assign) AetherWebView *webView;
 - (void)replayDockFromMenu:(id)sender;
 @end
 
@@ -335,8 +358,38 @@ static void applyFreeformIconAndBreakJail(NSApplication *app);
     }
 }
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    if ([[message name] isEqualToString:@"windowDrag"] && self.window) {
+        NSEvent *ev = [NSApp currentEvent];
+        if (!ev || (ev.type != NSEventTypeLeftMouseDown && ev.type != NSEventTypeLeftMouseDragged)) {
+            NSEvent *cached = self.webView ? self.webView.lastMouseDownEvent : nil;
+            if (cached && ([NSEvent pressedMouseButtons] & 1) != 0) {
+                ev = cached;
+            }
+        }
+        if (ev) {
+            [self.window performWindowDragWithEvent:ev];
+        }
+        return;
+    }
+    if ([[message name] isEqualToString:@"windowZoom"] && self.window) {
+        [self.window performZoom:nil];
+        return;
+    }
     if ([[message name] isEqualToString:@"replayDock"] && gDockBreakoutView) {
         [gDockBreakoutView startBreakoutAnimation];
+        return;
+    }
+    if ([[message name] isEqualToString:@"setTheme"] && self.window) {
+        NSString *mode = [message.body isKindOfClass:[NSString class]] ? (NSString *)message.body : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([mode isEqualToString:@"dark"]) {
+                [self.window setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
+            } else if ([mode isEqualToString:@"light"]) {
+                [self.window setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
+            } else {
+                [self.window setAppearance:nil];
+            }
+        });
     }
 }
 - (void)windowWillClose:(NSNotification *)notification {
@@ -472,29 +525,71 @@ static void launchWKWebView(const char *cTitle, const char *cURL) {
         setupMenuBar(delegate);
         [NSApp setDelegate:delegate];
 
-        NSRect frame = NSMakeRect(0, 0, 1140, 740);
-        NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+        NSRect frame = NSMakeRect(0, 0, 1180, 760);
+        NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
         NSWindow *window = [[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
         [window setTitle:[NSString stringWithUTF8String:cTitle]];
-        [window setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
-        [window setBackgroundColor:[NSColor colorWithSRGBRed:0.961 green:0.969 blue:0.980 alpha:1.0]];
-        [window setMinSize:NSMakeSize(840, 560)];
+        [window setTitlebarAppearsTransparent:YES];
+        [window setTitleVisibility:NSWindowTitleHidden];
+        [window setMovableByWindowBackground:YES];
+        [window setMinSize:NSMakeSize(880, 580)];
         [window center];
         [window setDelegate:delegate];
         delegate.window = window;
 
+        NSRect contentBounds = [[window contentView] bounds];
+        NSVisualEffectView *vibrancyView = [[NSVisualEffectView alloc] initWithFrame:contentBounds];
+        [vibrancyView setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
+        [vibrancyView setMaterial:NSVisualEffectMaterialSidebar];
+        [vibrancyView setBlendingMode:NSVisualEffectBlendingModeBehindWindow];
+        [vibrancyView setState:NSVisualEffectStateFollowsWindowActiveState];
+
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         [[cfg userContentController] addScriptMessageHandler:delegate name:@"replayDock"];
-        WKWebView *webview = [[WKWebView alloc] initWithFrame:[[window contentView] bounds] configuration:cfg];
+        [[cfg userContentController] addScriptMessageHandler:delegate name:@"setTheme"];
+        [[cfg userContentController] addScriptMessageHandler:delegate name:@"windowDrag"];
+        [[cfg userContentController] addScriptMessageHandler:delegate name:@"windowZoom"];
+        NSString *nativeScriptSrc =
+            @"document.documentElement.dataset.macosNative='1';"
+             "(function(){"
+             "  if (window.__aetherMacDragBound) return;"
+             "  window.__aetherMacDragBound = true;"
+             "  var noDragSel = 'button,a,input,select,textarea,label,summary,[role=\"button\"],[contenteditable=\"true\"],.btn,.icon-btn,.pill-btn,.pill-switch-btn,.nav-btn,.nav-item,.peer-list,.peer-item,.peer-card,.brand-icon-wrap,.chip,.pty-tab,.tab-btn,canvas,.xterm';"
+             "  document.addEventListener('mousedown', function(e) {"
+             "    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;"
+             "    var t = e.target;"
+             "    if (!t || !t.closest) return;"
+             "    if (t.closest(noDragSel)) return;"
+             "    var inDragRegion = (e.clientY <= 52) || Boolean(t.closest('.topbar, .brand, .sec-title, .sidebar'));"
+             "    if (!inDragRegion) return;"
+             "    if (e.detail === 2) {"
+             "      e.preventDefault();"
+             "      window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.windowZoom && window.webkit.messageHandlers.windowZoom.postMessage(1);"
+             "      return;"
+             "    }"
+             "    if (e.detail === 1) {"
+             "      e.preventDefault();"
+             "      window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.windowDrag && window.webkit.messageHandlers.windowDrag.postMessage(1);"
+             "    }"
+             "  }, true);"
+             "})();";
+        WKUserScript *nativeTagScript = [[WKUserScript alloc] initWithSource:nativeScriptSrc
+                                                               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                            forMainFrameOnly:YES];
+        [[cfg userContentController] addUserScript:nativeTagScript];
+
+        AetherWebView *webview = [[AetherWebView alloc] initWithFrame:[vibrancyView bounds] configuration:cfg];
         [webview setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
         [webview setValue:@NO forKey:@"drawsBackground"];
         [webview setNavigationDelegate:delegate];
         delegate.webView = webview;
 
+        [vibrancyView addSubview:webview];
+        [window setContentView:vibrancyView];
+
         NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:cURL]];
         [webview loadRequest:[NSURLRequest requestWithURL:url]];
 
-        [window setContentView:webview];
         [window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
         [NSApp run];

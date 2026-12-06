@@ -56,8 +56,9 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 mkdir -p "$OUT_DIR" "$WORK_DIR/res-compiled" "$WORK_DIR/gen" "$WORK_DIR/classes" "$WORK_DIR/dex" "$WORK_DIR/stage/lib/arm64-v8a"
 
-echo "[1/6] Building Go mobile engine (linux/arm64 static binary)..."
-(cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" \
+BUILD_STAMP="$(date +%Y%m%d-%H%M%S)"
+echo "[1/6] Building Go mobile engine (android/arm64 PIE binary, stamp=$BUILD_STAMP)..."
+(cd "$ROOT_DIR" && CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.mobileBuildTag=$BUILD_STAMP" \
   -o "$WORK_DIR/stage/lib/arm64-v8a/libaethermesh_engine.so" ./cmd/aethermesh-mobile)
 
 echo "[2/6] Compiling Android resources via aapt2..."

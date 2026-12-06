@@ -14,11 +14,9 @@ import (
 )
 
 const (
-	tcpStreamWindowMaxBytes  = 4 << 20 // 4 MiB unacked sliding send buffer per active stream
-	tcpStreamWindowMaxChunks = 1024    // Strictly < tunnel.maxReorderChunks (2048) to prevent span overflow
-	tcpAckBatchChunks        = 8
-	tcpAckBatchInterval      = 100 * time.Millisecond
-	tcpHandoverGraceWindow   = 15 * time.Second
+	tcpAckBatchChunks      = 8
+	tcpAckBatchInterval    = 100 * time.Millisecond
+	tcpHandoverGraceWindow = 15 * time.Second
 )
 
 type tcpSendChunk struct {

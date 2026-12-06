@@ -13,14 +13,30 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
     private var dataDirPath: String = ""
     private var pageLoaded: Bool = false
     private var pendingAutoSetupVpn: Bool = false
+    private var isDarkAppearance: Bool = false
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
-        return .lightContent
+        return isDarkAppearance ? .lightContent : .darkContent
+    }
+
+    private func applyNativeThemeChrome(dark: Bool) {
+        isDarkAppearance = dark
+        let bg = dark
+            ? UIColor(red: 16/255.0, green: 17/255.0, blue: 21/255.0, alpha: 1.0)
+            : UIColor(red: 244/255.0, green: 247/255.0, blue: 251/255.0, alpha: 1.0)
+        view.backgroundColor = bg
+        webView?.backgroundColor = bg
+        webView?.scrollView.backgroundColor = bg
+        setNeedsStatusBarAppearanceUpdate()
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 16/255.0, green: 17/255.0, blue: 21/255.0, alpha: 1.0)
+        isDarkAppearance = traitCollection.userInterfaceStyle == .dark
+        let initialBg = isDarkAppearance
+            ? UIColor(red: 16/255.0, green: 17/255.0, blue: 21/255.0, alpha: 1.0)
+            : UIColor(red: 244/255.0, green: 247/255.0, blue: 251/255.0, alpha: 1.0)
+        view.backgroundColor = initialBg
 
         sessionToken = generateTokenHex(byteCount: 24)
         dataDirPath = resolvePersistentDataDir()
@@ -35,8 +51,8 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
         webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = self
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 16/255.0, green: 17/255.0, blue: 21/255.0, alpha: 1.0)
-        webView.scrollView.backgroundColor = UIColor(red: 16/255.0, green: 17/255.0, blue: 21/255.0, alpha: 1.0)
+        webView.backgroundColor = initialBg
+        webView.scrollView.backgroundColor = initialBg
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.translatesAutoresizingMaskIntoConstraints = false
 
@@ -48,10 +64,13 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
 
+        let bootBg = isDarkAppearance ? "#101115" : "#F4F7FB"
+        let bootAccent = isDarkAppearance ? "#00f782" : "#059669"
+        let bootMuted = isDarkAppearance ? "#8b93a7" : "#64748b"
         let bootHTML = """
-        <html><body style='margin:0;background:#101115;color:#00f782;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;'>
+        <html><body style='margin:0;background:\(bootBg);color:\(bootAccent);font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;'>
         <div style='text-align:center;'><div style='font-size:22px;font-weight:800;'>AetherMesh</div>
-        <div style='color:#8b93a7;font-size:13px;margin-top:8px;'>正在启动 iOS 加密传输与系统 VPN 引擎...</div></div></body></html>
+        <div style='color:\(bootMuted);font-size:13px;margin-top:8px;'>正在启动 iOS 加密传输与系统 VPN 引擎...</div></div></body></html>
         """
         webView.loadHTMLString(bootHTML, baseURL: nil)
 
@@ -147,6 +166,11 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
             return
         }
         switch action {
+        case "setTheme":
+            let t = (body["theme"] as? String) ?? "light"
+            DispatchQueue.main.async { [weak self] in
+                self?.applyNativeThemeChrome(dark: t.lowercased() == "dark")
+            }
         case "copy":
             if let text = body["text"] as? String {
                 UIPasteboard.general.string = text

@@ -36,22 +36,14 @@ const (
 	arqMaxSackRanges  = 64
 	arqSackRangeBytes = 8
 
-	arqInitCwnd      = 128 // >= 64 packets
-	arqMinCwnd       = 32
-	arqMaxCwnd       = 4096 // ~5.16 MiB window for high BDP links
-	arqTxWinSize     = 8192 // ring size (power of 2, > arqMaxCwnd)
-	arqTxWinMask     = arqTxWinSize - 1
-	arqRxWinSize     = 8192 // receive window in packets (~10.3 MiB)
-	arqRxWinMask     = arqRxWinSize - 1
-	arqMaxPending    = 4096 // queued chunks waiting to enter flight
 	arqMaxBurstPkts  = 16
 	arqRTPropWindow  = 10 * time.Second
 	arqDefaultRTT    = 100 * time.Millisecond
 	arqMinRTO        = 120 * time.Millisecond
 	arqMaxRTO        = 5 * time.Second
 	arqDelayedACK    = 5 * time.Millisecond
-	arqKeepaliveIntv = 10 * time.Second
-	arqIdleTimeout   = 45 * time.Second
+	arqKeepaliveIntv = 3 * time.Second
+	arqIdleTimeout   = 12 * time.Second
 
 	arqStartupGain = 2.885
 	arqDrainGain   = 0.35

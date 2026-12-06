@@ -199,6 +199,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	meshCfg.TransportMode = "auto"
 	meshCfg.DirectListenAddr = ":0"
+	meshCfg.BootstrapAddrs = append([]string(nil), s.cfg.BootstrapAddrs...)
 	meshNode := mesh.NewNode(meshCfg, iceOpts)
 	if err := meshNode.Start(ctx); err != nil {
 		log.Printf("[host] embedded mesh peer start warning: %v", err)

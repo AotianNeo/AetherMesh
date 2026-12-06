@@ -67,13 +67,19 @@ type guiConfig struct {
 	TrustRaw    string   `json:"trust_raw"`
 	SignalURLs  string   `json:"signal_urls"`
 	AgentListen string   `json:"agent_listen"`
-	AgentExit   string   `json:"agent_exit"`
-	DisableLAN  bool     `json:"disable_lan,omitempty"`
-	HideRelay   bool     `json:"hide_relay"`
-	GuardPeers  []string `json:"guard_peers,omitempty"`
+	AgentExit      string   `json:"agent_exit"`
+	DisableLAN     bool     `json:"disable_lan,omitempty"`
+	HideRelay      bool     `json:"hide_relay"`
+	GuardPeers     []string `json:"guard_peers,omitempty"`
+	BootstrapAddrs []string `json:"bootstrap_addrs,omitempty"`
 }
 
-var guiConfigPathOverride string
+var (
+	guiConfigPathOverride    string
+	startMinimizedToTray     bool
+	isTransientFrontendShell bool
+	guiTrayStatusProvider    func() (connected bool, peerCount int, status string)
+)
 
 func guiConfigPath() string {
 	if strings.TrimSpace(guiConfigPathOverride) != "" {
@@ -162,10 +168,11 @@ type redactedGUIConfig struct {
 	HasTrustRaw bool     `json:"has_trust_raw"`
 	SignalURLs  string   `json:"signal_urls"`
 	AgentListen string   `json:"agent_listen"`
-	AgentExit   string   `json:"agent_exit"`
-	DisableLAN  bool     `json:"disable_lan,omitempty"`
-	HideRelay   bool     `json:"hide_relay"`
-	GuardPeers  []string `json:"guard_peers,omitempty"`
+	AgentExit      string   `json:"agent_exit"`
+	DisableLAN     bool     `json:"disable_lan,omitempty"`
+	HideRelay      bool     `json:"hide_relay"`
+	GuardPeers     []string `json:"guard_peers,omitempty"`
+	BootstrapAddrs []string `json:"bootstrap_addrs,omitempty"`
 }
 
 func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
@@ -210,6 +217,7 @@ type appState struct {
 	ptyMgr                *ptyManager
 	desktopView           *desktopViewer
 	desktopBridge         *guiDesktopBridge
+	peerUpdater           *peerUpdateManager
 	desktopClientOverride guiDesktopMeshClient
 	statusText            string
 	nodeID       string
@@ -234,6 +242,7 @@ func newAppState(cfg guiConfig) *appState {
 		ptyMgr:        newPTYManager(),
 		desktopView:   newDesktopViewer(),
 		desktopBridge: newGUIDesktopBridge(),
+		peerUpdater:   newPeerUpdateManager(),
 		statusText:    "未连接 — 请在设置中填写 UserKey 后连接",
 	}
 }
@@ -309,6 +318,7 @@ func (s *appState) connectMesh(cfg guiConfig) error {
 		CanRelay:         true,
 		HideRelay:        cfg.HideRelay,
 		GuardPeers:       append([]string(nil), cfg.GuardPeers...),
+		BootstrapAddrs:   append([]string(nil), cfg.BootstrapAddrs...),
 		TransportMode:    "auto",
 		DirectListenAddr: ":0",
 	}, p2p.ICEOptions{})
@@ -687,6 +697,9 @@ func (s *appState) routes() http.Handler {
 	mux.HandleFunc("/api/files/list", s.handleFilesList)
 	mux.HandleFunc("/api/files/read", s.handleFilesRead)
 	mux.HandleFunc("/api/files/write", s.handleFilesWrite)
+	mux.HandleFunc("/api/peer/update/local-package", s.handlePeerUpdateLocalPackage)
+	mux.HandleFunc("/api/peer/update/start", s.handlePeerUpdateStart)
+	mux.HandleFunc("/api/peer/update/status", s.handlePeerUpdateStatus)
 
 	mux.HandleFunc("/api/pty/ws", func(w http.ResponseWriter, r *http.Request) {
 		tabID := r.URL.Query().Get("id")
@@ -1261,6 +1274,30 @@ func runPTYDaemonCLI(args []string) error {
 	return executor.RunPTYDaemon(*id, *shell, *cwd, *cols, *rows, *meta)
 }
 
+func setupGUIRuntimeLogAndSessionFile(token, listenAddr string) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	dir := filepath.Join(home, ".aethermesh")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	logPath := filepath.Join(dir, "gui-runtime.log")
+	if st, err := os.Stat(logPath); err == nil && st.Size() > 512*1024 {
+		_ = os.Remove(logPath)
+	}
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	}
+	if b, err := json.Marshal(map[string]string{
+		"listen": listenAddr,
+		"token":  token,
+	}); err == nil {
+		_ = os.WriteFile(filepath.Join(dir, "gui-session.json"), b, 0o600)
+	}
+}
+
 func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "pty-daemon" {
 		if err := runPTYDaemonCLI(os.Args[2:]); err != nil {
@@ -1271,7 +1308,11 @@ func main() {
 	uiListen := flag.String("ui-listen", "127.0.0.1:10809", "local Web UI listen address (loopback only)")
 	cfgFlag := flag.String("config", "", "path to gui-config.json")
 	headless := flag.Bool("headless", false, "run background daemon without opening native UI window")
+	minimized := flag.Bool("minimized", false, "start minimized in system tray (Windows)")
+	trayAlias := flag.Bool("tray", false, "alias for --minimized")
 	flag.Parse()
+
+	startMinimizedToTray = *minimized || *trayAlias
 
 	if strings.TrimSpace(*cfgFlag) != "" {
 		guiConfigPathOverride = strings.TrimSpace(*cfgFlag)
@@ -1286,6 +1327,7 @@ func main() {
 	// launch an isolated normal-user frontend shell serving our latest web/* assets
 	// and forwarding /api/* to the root backend.
 	if !*headless && probeLocalUIHealthy(*uiListen) {
+		isTransientFrontendShell = true
 		uiURL, closeShell, err := startFrontendShell(*uiListen)
 		if err != nil {
 			uiURL = "http://" + *uiListen
@@ -1298,6 +1340,16 @@ func main() {
 
 	cfg := loadGUIConfig()
 	st := newAppState(cfg)
+	guiTrayStatusProvider = func() (bool, int, string) {
+		st.mu.Lock()
+		n := st.node
+		status := st.statusText
+		st.mu.Unlock()
+		if n == nil {
+			return false, 0, status
+		}
+		return true, len(n.Peers()), status
+	}
 	if exe, err := os.Executable(); err == nil {
 		if abs, aerr := filepath.Abs(exe); aerr == nil {
 			exe = abs
@@ -1324,6 +1376,7 @@ func main() {
 	if _, port, err := net.SplitHostPort(ln.Addr().String()); err == nil {
 		st.listenPort = port
 	}
+	setupGUIRuntimeLogAndSessionFile(st.sessionToken, ln.Addr().String())
 
 	srv := &http.Server{Handler: st.routes()}
 	st.httpSrv = srv

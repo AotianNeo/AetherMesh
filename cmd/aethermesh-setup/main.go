@@ -19,7 +19,7 @@ import (
 	"unsafe"
 )
 
-//go:embed payload/aethermesh.exe.gz payload/aethermesh-gui.exe.gz payload/seed.json
+//go:embed payload/aethermesh-gui.exe.gz payload/seed.json
 var payloadFS embed.FS
 
 type seedConfig struct {
@@ -27,6 +27,7 @@ type seedConfig struct {
 	MeshTrustedKeys map[string]string `json:"mesh_trusted_keys,omitempty"`
 	TrustRaw        string            `json:"trust_raw,omitempty"`
 	SignalURLs      []string          `json:"signal_urls"`
+	BootstrapAddrs  []string          `json:"bootstrap_addrs,omitempty"`
 	AgentListen     string            `json:"agent_listen,omitempty"`
 	AgentExit       string            `json:"agent_exit,omitempty"`
 }
@@ -35,6 +36,10 @@ const (
 	mbOK              = 0x00000000
 	mbIconInformation = 0x00000040
 	mbIconError       = 0x00000010
+
+	appTaskName       = "AetherMesh"
+	legacyTrayTask    = "AetherMeshTray"
+	daemonTaskName    = "AetherMeshDaemon"
 )
 
 var (
@@ -120,28 +125,41 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
+func cleanupLegacyTasksAndShortcuts() {
+	_ = runHidden("schtasks", "/end", "/tn", legacyTrayTask)
+	_ = runHidden("schtasks", "/delete", "/tn", legacyTrayTask, "/f")
+	if home, err := os.UserHomeDir(); err == nil {
+		_ = os.Remove(filepath.Join(home, "Desktop", "AetherMesh Tray.lnk"))
+		_ = os.Remove(filepath.Join(home, "Desktop", "AetherMesh GUI.lnk"))
+	}
+}
+
 func uninstall() {
-	_ = runHidden("schtasks", "/end", "/tn", "AetherMeshTray")
-	_ = runHidden("schtasks", "/delete", "/tn", "AetherMeshTray", "/f")
+	cleanupLegacyTasksAndShortcuts()
+	_ = runHidden("schtasks", "/end", "/tn", appTaskName)
+	_ = runHidden("schtasks", "/delete", "/tn", appTaskName, "/f")
+	_ = runHidden("schtasks", "/end", "/tn", daemonTaskName)
+	_ = runHidden("schtasks", "/delete", "/tn", daemonTaskName, "/f")
+	_ = runHidden("taskkill", "/F", "/IM", "AetherMesh.exe")
 	_ = runHidden("taskkill", "/F", "/IM", "aethermesh.exe")
 	_ = runHidden("taskkill", "/F", "/IM", "AetherMesh-GUI.exe")
+	_ = runHidden("taskkill", "/F", "/IM", "aethermesh-daemon.exe")
 	time.Sleep(500 * time.Millisecond)
 	_ = os.RemoveAll(`C:\Program Files\AetherMesh`)
 	if home, err := os.UserHomeDir(); err == nil {
-		_ = os.Remove(filepath.Join(home, "Desktop", "AetherMesh GUI.lnk"))
-		_ = os.Remove(filepath.Join(home, "Desktop", "AetherMesh Tray.lnk"))
+		_ = os.Remove(filepath.Join(home, "Desktop", "AetherMesh.lnk"))
 	}
-	messageBox("AetherMesh 卸载完成", "已停止服务并移除 C:\\Program Files\\AetherMesh 与桌面快捷方式。", mbOK|mbIconInformation)
+	messageBox("AetherMesh 卸载完成", "已停止后台服务并移除 C:\\Program Files\\AetherMesh 与桌面快捷方式。", mbOK|mbIconInformation)
 }
 
-func buildTrayTaskArgs(trayExe string, elevatedTask bool) []string {
+func buildLogonTaskArgs(appExe string, elevatedTask bool) []string {
 	runLevel := "LIMITED"
 	if elevatedTask {
 		runLevel = "HIGHEST"
 	}
 	return []string{
-		"/create", "/tn", "AetherMeshTray",
-		"/tr", `"` + trayExe + `" --tray`,
+		"/create", "/tn", appTaskName,
+		"/tr", `"` + appExe + `" --minimized`,
 		"/sc", "ONLOGON", "/rl", runLevel, "/f",
 	}
 }
@@ -156,21 +174,23 @@ func install(elevatedTask bool) error {
 		return fmt.Errorf("parse embedded seed: %w", err)
 	}
 
-	// Stop any running instances cleanly before replacing binaries.
-	_ = runHidden("schtasks", "/end", "/tn", "AetherMeshTray")
+	// Cleanly stop any legacy tray or running AetherMesh processes before replacing binaries.
+	cleanupLegacyTasksAndShortcuts()
+	_ = runHidden("schtasks", "/end", "/tn", appTaskName)
+	_ = runHidden("taskkill", "/F", "/IM", "AetherMesh.exe")
 	_ = runHidden("taskkill", "/F", "/IM", "aethermesh.exe")
 	_ = runHidden("taskkill", "/F", "/IM", "AetherMesh-GUI.exe")
 	time.Sleep(600 * time.Millisecond)
 
 	installDir := `C:\Program Files\AetherMesh`
-	trayExe := filepath.Join(installDir, "aethermesh.exe")
-	guiExe := filepath.Join(installDir, "AetherMesh-GUI.exe")
+	appExe := filepath.Join(installDir, "AetherMesh.exe")
 
-	if err := extractGZ("payload/aethermesh.exe.gz", trayExe); err != nil {
-		return fmt.Errorf("extract aethermesh.exe: %w", err)
-	}
-	if err := extractGZ("payload/aethermesh-gui.exe.gz", guiExe); err != nil {
-		return fmt.Errorf("extract AetherMesh-GUI.exe: %w", err)
+	// Remove deprecated split binaries if upgrading from an older version.
+	_ = os.Remove(filepath.Join(installDir, "aethermesh.exe"))
+	_ = os.Remove(filepath.Join(installDir, "AetherMesh-GUI.exe"))
+
+	if err := extractGZ("payload/aethermesh-gui.exe.gz", appExe); err != nil {
+		return fmt.Errorf("extract AetherMesh.exe: %w", err)
 	}
 
 	hostName, _ := os.Hostname()
@@ -179,43 +199,18 @@ func install(elevatedTask bool) error {
 		hostName = "win-" + randomHex(3)
 	}
 
-	sigURL := "dht://mainline"
-	if len(seed.SignalURLs) > 0 {
-		sigURL = seed.SignalURLs[0]
-	}
-
-	hostCfg := map[string]any{
-		"room":              randomHex(4),
-		"token":             randomHex(16),
-		"mesh_user_key":     seed.MeshUserKey,
-		"mesh_trusted_keys": seed.MeshTrustedKeys,
-		"mesh_name":         hostName,
-		"signal_url":        sigURL,
-		"signal_urls":       seed.SignalURLs,
-	}
-	hostCfgBytes, err := json.MarshalIndent(hostCfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	hostCfgPath := `C:\ProgramData\AetherMesh\config.json`
-	if err := os.MkdirAll(filepath.Dir(hostCfgPath), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(hostCfgPath, hostCfgBytes, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", hostCfgPath, err)
-	}
-
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
 	guiCfg := map[string]any{
-		"user_key":     seed.MeshUserKey,
-		"node_name":    strings.ToLower(hostName) + "-gui",
-		"trust_raw":    seed.TrustRaw,
-		"signal_urls":  strings.Join(seed.SignalURLs, ","),
-		"agent_listen": seed.AgentListen,
-		"agent_exit":   seed.AgentExit,
+		"user_key":        seed.MeshUserKey,
+		"node_name":       hostName,
+		"trust_raw":       seed.TrustRaw,
+		"signal_urls":     strings.Join(seed.SignalURLs, ","),
+		"bootstrap_addrs": seed.BootstrapAddrs,
+		"agent_listen":    seed.AgentListen,
+		"agent_exit":      seed.AgentExit,
 	}
 	guiCfgBytes, err := json.MarshalIndent(guiCfg, "", "  ")
 	if err != nil {
@@ -229,43 +224,37 @@ func install(elevatedTask bool) error {
 		return fmt.Errorf("write %s: %w", guiCfgPath, err)
 	}
 
-	// Register and start logon tray task (standard-user LIMITED by default; HIGHEST requires explicit opt-in).
-	_ = runHidden("schtasks", buildTrayTaskArgs(trayExe, elevatedTask)...)
-	_ = runHidden("schtasks", "/run", "/tn", "AetherMeshTray")
+	// Register unified logon auto-start task (starts silently in system tray via --minimized).
+	_ = runHidden("schtasks", buildLogonTaskArgs(appExe, elevatedTask)...)
+	_ = runHidden("schtasks", "/run", "/tn", appTaskName)
 
-	// Create Desktop shortcuts and add installDir to Machine PATH.
+	// Create a single clean Desktop shortcut and add installDir to Machine PATH.
 	psScript := fmt.Sprintf(`
 $ws = New-Object -ComObject WScript.Shell
 $desk = [Environment]::GetFolderPath('Desktop')
-$s1 = $ws.CreateShortcut((Join-Path $desk 'AetherMesh GUI.lnk'))
+$s1 = $ws.CreateShortcut((Join-Path $desk 'AetherMesh.lnk'))
 $s1.TargetPath = '%s'
 $s1.WorkingDirectory = '%s'
 $s1.Save()
-
-$s2 = $ws.CreateShortcut((Join-Path $desk 'AetherMesh Tray.lnk'))
-$s2.TargetPath = '%s'
-$s2.Arguments = '--tray'
-$s2.WorkingDirectory = '%s'
-$s2.Save()
 
 $p = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 if ($p -notlike '*%s*') {
     [Environment]::SetEnvironmentVariable('Path', ($p.TrimEnd(';') + ';%s'), 'Machine')
 }
-`, guiExe, installDir, trayExe, installDir, installDir, installDir)
+`, appExe, installDir, installDir, installDir)
 	_ = runHidden("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript)
 
-	taskMode := "标准用户权限自启"
+	taskMode := "标准用户权限托盘自启"
 	if elevatedTask {
-		taskMode = "管理员最高权限自启"
+		taskMode = "管理员最高权限托盘自启"
 	}
 	msg := fmt.Sprintf(
-		"AetherMesh 安装成功并已自动上线！\n\n"+
-			"• 安装目录：%s\n"+
-			"• 本机Agent名：%s（传统托盘已配置为%s并启动）\n"+
-			"• 桌面快捷方式：AetherMesh GUI / AetherMesh Tray\n"+
-			"• 智能Agent：打开桌面 AetherMesh GUI 后自动监听 %s（默认走 %s 回家）",
-		installDir, hostName, taskMode, seed.AgentListen, seed.AgentExit,
+		"AetherMesh 安装成功并已在系统托盘启动！\n\n"+
+			"• 安装路径：%s\n"+
+			"• 本机设备名：%s（%s）\n"+
+			"• 桌面快捷方式：AetherMesh（GUI 与系统托盘已合二为一）\n"+
+			"• 关闭主窗口自动驻留右下角托盘不掉线，随时右键或双击桌面图标打开",
+		appExe, hostName, taskMode,
 	)
 	messageBox("AetherMesh 安装完成", msg, mbOK|mbIconInformation)
 	return nil
