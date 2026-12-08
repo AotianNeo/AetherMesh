@@ -7,18 +7,26 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 
 	"github.com/UserExistsError/conpty"
 )
 
 type winPTYHandle struct {
-	cpty *conpty.ConPty
+	cpty     *conpty.ConPty
+	once     sync.Once
+	closeErr error
 }
 
 func (w *winPTYHandle) Read(p []byte) (int, error)  { return w.cpty.Read(p) }
 func (w *winPTYHandle) Write(p []byte) (int, error) { return w.cpty.Write(p) }
 func (w *winPTYHandle) Resize(cols, rows int) error { return w.cpty.Resize(cols, rows) }
-func (w *winPTYHandle) Close() error                { return w.cpty.Close() }
+func (w *winPTYHandle) Close() error {
+	w.once.Do(func() {
+		w.closeErr = w.cpty.Close()
+	})
+	return w.closeErr
+}
 func (w *winPTYHandle) Wait(ctx context.Context) (int, error) {
 	code, err := w.cpty.Wait(ctx)
 	return int(code), err

@@ -9,14 +9,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/tunnel"
 )
 
 const (
-	tcpAckBatchChunks      = 8
-	tcpAckBatchInterval    = 100 * time.Millisecond
-	tcpHandoverGraceWindow = 15 * time.Second
+	tcpAckBatchChunks      = 4
+	tcpAckBatchInterval    = 25 * time.Millisecond
+	tcpHandoverGraceWindow = 20 * time.Second
 )
 
 type tcpSendChunk struct {
@@ -332,37 +334,86 @@ func (a *tcpAckTracker) Stop() {
 	a.mu.Unlock()
 }
 
+func (n *Node) isDirectNeighbor(routeID string) bool {
+	if routeID == "" {
+		return false
+	}
+	n.mu.RLock()
+	_, ok := n.neighbors[routeID]
+	n.mu.RUnlock()
+	return ok
+}
+
+func (n *Node) streamSendWindowBytes(dstRouteID string) int {
+	win := tcpStreamWindowMaxBytes
+	if !n.isDirectNeighbor(dstRouteID) {
+		const relayedMaxWin = 1 << 20 // 1 MiB (~16x64KiB chunks) avoids overflowing router 64-slot relayCh
+		if win > relayedMaxWin {
+			win = relayedMaxWin
+		}
+	}
+	return win
+}
+
 // DialTCP opens a multiplexed remote TCP connection on dstNodeID across 1..N Mesh hops.
 // When multiple disjoint relay paths exist, chunks are striped concurrently across relays
 // and reassembled in-order via ReorderBuffer. Across Wi-Fi <-> 5G handovers, unacked frames
 // are buffered in a sliding window and automatically replayed on tunnel reconnection.
 func (n *Node) DialTCP(ctx context.Context, dstNodeID, targetAddr string) (io.ReadWriteCloser, error) {
-	var resp protocol.TCPDialResponse
-	_, err := n.Call(ctx, dstNodeID, protocol.MethodTCPDial, protocol.TCPDialRequest{
-		Address:    targetAddr,
-		TimeoutSec: 15,
-	}, &resp)
-	if err != nil {
-		return nil, err
-	}
-
 	dstRouteID := n.resolveTargetRouteID(dstNodeID)
+	preID := uuid.NewString()[:12]
 	s := &meshTCPStream{
 		node:       n,
 		dstNode:    dstNodeID,
 		dstRouteID: dstRouteID,
-		streamID:   resp.StreamID,
+		streamID:   preID,
 		rxReorder:  tunnel.NewReorderBuffer(),
-		txWin:      newTCPSendWindow(tcpStreamWindowMaxBytes),
+		txWin:      newTCPSendWindow(n.streamSendWindowBytes(dstRouteID)),
 		notifyCh:   make(chan struct{}, 1),
 	}
 	s.ackTracker = newTCPAckTracker(func(ackSeq uint64) {
-		_ = n.sendTCPAckFast(dstRouteID, resp.StreamID, ackSeq)
+		n.tcpMu.Lock()
+		sid := s.streamID
+		n.tcpMu.Unlock()
+		_ = n.sendTCPAckFast(dstRouteID, sid, ackSeq)
 	})
 
+	// Register BEFORE sending MethodTCPDial so high-throughput servers (which start
+	// pumping seq=1..N immediately upon dial) can never race ahead of TCPDialResponse
+	// across multi-socket pools and have their initial chunks silently dropped.
 	n.registerClientTCPStream(s)
+
+	var resp protocol.TCPDialResponse
+	_, err := n.Call(ctx, dstNodeID, protocol.MethodTCPDial, protocol.TCPDialRequest{
+		Address:    targetAddr,
+		StreamID:   preID,
+		TimeoutSec: 15,
+	}, &resp)
+	if err != nil {
+		n.unregisterClientTCPStream(preID)
+		s.ackTracker.Stop()
+		s.txWin.ClearAndClose()
+		return nil, err
+	}
+
+	// Backward compatibility: older remote nodes ignore req.StreamID and allocate their own.
+	if resp.StreamID != "" && resp.StreamID != preID {
+		n.tcpMu.Lock()
+		delete(n.clientStreams, preID)
+		s.streamID = resp.StreamID
+		n.clientStreams[s.streamID] = s
+		n.tcpMu.Unlock()
+	}
+
 	go s.retransmitWatchdog()
 	return s, nil
+}
+
+func (s *meshTCPStream) baseRTO() time.Duration {
+	if s.node != nil && !s.node.isDirectNeighbor(s.dstRouteID) {
+		return 2 * time.Second
+	}
+	return 6 * time.Second
 }
 
 func (s *meshTCPStream) retransmitWatchdog() {
@@ -374,7 +425,8 @@ func (s *meshTCPStream) retransmitWatchdog() {
 	defer ticker.Stop()
 	lastReplay := time.Time{}
 	lastAckSeen := uint64(0)
-	rto := 1500 * time.Millisecond
+	var replayAttempt uint64
+	rto := s.baseRTO()
 	for {
 		select {
 		case <-s.txWin.ClosedCh():
@@ -385,15 +437,16 @@ func (s *meshTCPStream) retransmitWatchdog() {
 			curAck := s.txWin.AckedSeq()
 			if curAck > lastAckSeen {
 				lastAckSeen = curAck
-				rto = 1500 * time.Millisecond
+				rto = s.baseRTO()
 			}
 			age := s.txWin.OldestUnackedAge()
 			if age >= rto && (lastReplay.IsZero() || time.Since(lastReplay) >= rto) {
 				lastReplay = time.Now()
-				if rto < 12*time.Second {
+				replayAttempt++
+				if rto < 24*time.Second {
 					rto *= 2
 				}
-				s.replayOnReconnect()
+				s.replayHeadOnStall(16, replayAttempt)
 			}
 		}
 	}
@@ -504,6 +557,26 @@ func (s *meshTCPStream) ackedSeq() uint64 {
 	return ack
 }
 
+func (s *meshTCPStream) replayHeadOnStall(maxChunks int, attempt uint64) {
+	if s.ackTracker != nil {
+		s.ackTracker.SendImmediate(s.ackedSeq())
+	}
+	chunks, hasClose, finalSeq, closeErr := s.txWin.SnapshotForReplay()
+	if maxChunks > 0 && len(chunks) > maxChunks {
+		chunks = chunks[:maxChunks]
+	}
+	for _, ch := range chunks {
+		// Rotate stripe index on each retransmission attempt so a chunk dropped on one
+		// relay or underlay socket immediately routes over an alternate path.
+		if err := s.node.sendTCPDataFastStripe(s.dstRouteID, s.streamID, ch.seq, ch.seq+attempt, ch.data); err != nil {
+			return
+		}
+	}
+	if len(chunks) == 0 && hasClose {
+		_ = s.node.sendTCPCloseFast(s.dstRouteID, s.streamID, finalSeq, closeErr)
+	}
+}
+
 func (s *meshTCPStream) replayOnReconnect() {
 	if s.ackTracker != nil {
 		s.ackTracker.SendImmediate(s.ackedSeq())
@@ -568,7 +641,7 @@ func (s *meshTCPStream) Write(p []byte) (int, error) {
 	if closed {
 		return 0, io.ErrClosedPipe
 	}
-	const maxChunk = 32 * 1024
+	const maxChunk = 64 * 1024
 	total := 0
 	for len(p) > 0 {
 		chunk := p
@@ -578,7 +651,11 @@ func (s *meshTCPStream) Write(p []byte) (int, error) {
 		seq := s.txSeq.Add(1)
 		owned := make([]byte, len(chunk))
 		copy(owned, chunk)
-		if err := s.txWin.Append(s.node.ctx, seq, owned); err != nil {
+		var nodeCtx context.Context
+		if s.node != nil {
+			nodeCtx = s.node.ctx
+		}
+		if err := s.txWin.Append(nodeCtx, seq, owned); err != nil {
 			return total, err
 		}
 		// Best-effort immediate send; if the old interface is mid-handover and temporarily

@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/protocol"
+	"github.com/google/uuid"
 )
 
 // PTYHandle abstracts a platform pseudo-terminal (Windows ConPTY or Unix PTY).

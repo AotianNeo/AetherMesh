@@ -25,7 +25,7 @@ func shouldSkipBindForAddress(address string) (skip bool, isV6 bool) {
 		return true, false
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsUnspecified() {
+		if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
 			return true, ip.To4() == nil
 		}
 		return false, ip.To4() == nil
@@ -64,6 +64,9 @@ func BindDialerToPreferredInterface(network, address string, c syscall.RawConn) 
 // physical interface via SO_BINDTODEVICE on Linux when privileged, gracefully ignoring errors.
 func BindUDPConnToPreferredInterface(conn *net.UDPConn) {
 	if conn == nil {
+		return
+	}
+	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok && la != nil && la.IP != nil && la.IP.IsLoopback() {
 		return
 	}
 	prefIf := PreferredPhysicalInterface()

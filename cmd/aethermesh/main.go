@@ -18,11 +18,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"golang.org/x/term"
 	"aethermesh/internal/agent"
 	"aethermesh/internal/config"
 	"aethermesh/internal/daemon"
@@ -34,6 +34,7 @@ import (
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/tun"
 	"aethermesh/internal/winplatform"
+	"golang.org/x/term"
 )
 
 func main() {
@@ -280,16 +281,29 @@ func cmdApplyUpgrade(args []string) error {
 }
 
 func cmdUpgrade(args []string) error {
-	fs := flag.NewFlagSet("upgrade", flag.ExitOnError)
+	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	codeFlag := fs.String("code", "", "pair code")
 	sigURL := fs.String("signal", "", "signaling URL")
 	sockPath := fs.String("socket", "", "local daemon socket path")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: aethermesh upgrade <local_aethermesh.exe>")
 	}
 	localBin := fs.Arg(0)
+	st, err := os.Stat(localBin)
+	if err != nil {
+		return fmt.Errorf("read local binary: %w", err)
+	}
+	if st.IsDir() {
+		return fmt.Errorf("%s is a directory", localBin)
+	}
+	if st.Size() > 128<<20 {
+		return fmt.Errorf("%s exceeds 128 MiB upgrade size limit (%d bytes)", localBin, st.Size())
+	}
 	raw, err := os.ReadFile(localBin)
 	if err != nil {
 		return fmt.Errorf("read local binary: %w", err)
@@ -534,16 +548,32 @@ func cmdSysInfo(args []string) error {
 }
 
 func cmdUpload(args []string) error {
-	fs := flag.NewFlagSet("upload", flag.ExitOnError)
+	fs := flag.NewFlagSet("upload", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	codeFlag := fs.String("code", "", "pair code")
 	sigURL := fs.String("signal", "", "signaling URL")
 	sockPath := fs.String("socket", "", "local daemon socket path")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if fs.NArg() != 2 {
 		return fmt.Errorf("usage: aethermesh upload <local_file> <remote_path>")
 	}
 	localPath, remotePath := fs.Arg(0), fs.Arg(1)
+	if strings.TrimSpace(remotePath) == "" {
+		return fmt.Errorf("remote_path cannot be empty")
+	}
+	st, err := os.Stat(localPath)
+	if err != nil {
+		return err
+	}
+	if st.IsDir() {
+		return fmt.Errorf("%s is a directory", localPath)
+	}
+	if st.Size() > 32<<20 {
+		return fmt.Errorf("%s exceeds 32 MiB RPC upload limit (use 'aethermesh mesh cp' for up to 256 MiB)", localPath)
+	}
 	raw, err := os.ReadFile(localPath)
 	if err != nil {
 		return err
@@ -571,17 +601,26 @@ func cmdUpload(args []string) error {
 }
 
 func cmdDownload(args []string) error {
-	fs := flag.NewFlagSet("download", flag.ExitOnError)
+	fs := flag.NewFlagSet("download", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	codeFlag := fs.String("code", "", "pair code")
 	sigURL := fs.String("signal", "", "signaling URL")
 	sockPath := fs.String("socket", "", "local daemon socket path")
 	maxBytes := fs.Int("max-bytes", 16*1024*1024, "max download bytes")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if fs.NArg() != 2 {
 		return fmt.Errorf("usage: aethermesh download <remote_path> <local_file>")
 	}
+	if *maxBytes <= 0 || *maxBytes > 32<<20 {
+		return fmt.Errorf("--max-bytes must be between 1 and %d", 32<<20)
+	}
 	remotePath, localPath := fs.Arg(0), fs.Arg(1)
+	if strings.TrimSpace(remotePath) == "" || strings.TrimSpace(localPath) == "" {
+		return fmt.Errorf("remote_path and local_file cannot be empty")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -603,7 +642,7 @@ func cmdDownload(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(localPath, raw, 0o644); err != nil {
+	if err := writeLocalFileAtomic(localPath, raw, 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("downloaded %d bytes -> %s (truncated=%v)\n", len(raw), localPath, resp.Truncated)
@@ -774,90 +813,149 @@ func cmdMCP(args []string) error {
 	return mcpserver.Run(ctx, opts)
 }
 
+func validateHostPortList(flagName string, addrs []string) error {
+	for _, raw := range addrs {
+		addr := strings.TrimSpace(raw)
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return fmt.Errorf("invalid %s address %q: %w", flagName, addr, err)
+		}
+		if strings.TrimSpace(host) == "" {
+			return fmt.Errorf("invalid %s address %q: host cannot be empty", flagName, addr)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port <= 0 || port > 65535 {
+			return fmt.Errorf("invalid %s port in %q", flagName, addr)
+		}
+	}
+	return nil
+}
+
+func buildCLIMeshJoinConfig(rest []string) (mesh.Config, p2p.ICEOptions, string, bool, error) {
+	fs := flag.NewFlagSet("mesh join", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	keyFlag := fs.String("key", os.Getenv("AETHER_KEY"), "user isolation key for global shared blind-relay Mesh (recommended)")
+	codeFlag := fs.String("code", os.Getenv("AETHERMESH_CODE"), "optional dedicated Mesh room code or passphrase")
+	nameFlag := fs.String("name", "", "Mesh NodeID (defaults to hostname)")
+	var trustFlags multiStringFlag
+	fs.Var(&trustFlags, "trust", "friend key with optional scope: <FRIEND_KEY>[:chat|tcp|control|all] (repeatable)")
+	sigFlag := fs.String("signal", os.Getenv("AETHERMESH_SIGNALS"), "comma-separated signaling URLs")
+	sockPath := fs.String("socket", mesh.DefaultMeshSocketPath(), "local Mesh control socket")
+	relayOnly := fs.Bool("relay-only", false, "only relay traffic, disable local command execution")
+	relayMaxStreams := fs.Int("relay-max-streams", 0, "max concurrent foreign relayed flows (0 = unlimited)")
+	relayMaxKBps := fs.Int("relay-max-kbps", 0, "max KB/s per foreign relayed flow (0 = unlimited)")
+	relayTotalKBps := fs.Int("relay-total-kbps", 0, "max total KB/s across all foreign relayed flows (0 = unlimited)")
+	enableTUN := fs.Bool("tun", os.Getenv("AETHER_TUN") == "1", "enable L3 Virtual NIC (10.24.0.0/16, non-intrusive route)")
+	noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT and WebTorrent signaling channels (safe for VPS)")
+	sharedBackbone := fs.Bool("shared-backbone", false, "opt into the public shared relay room (disables PrivateOnly room isolation)")
+	transportFlag := fs.String("transport", envOrDefault("AETHER_TRANSPORT", "auto"), "direct transport mode: auto|visiontcp|tcp|webrtc")
+	directListen := fs.String("direct-listen", envOrDefault("AETHER_DIRECT_LISTEN", ":0"), "direct VisionTCP/TCP listen address")
+	directAddr := fs.String("direct-addr", os.Getenv("AETHER_DIRECT_ADDR"), "comma-separated public/LAN direct host:port addresses to advertise")
+	bootstrapFlag := fs.String("bootstrap", os.Getenv("AETHER_BOOTSTRAP"), "comma-separated direct host:port bootstrap seed addresses")
+	hideRelay := fs.Bool("hide-relay", false, "stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists")
+	guardPeers := fs.String("guard-peers", os.Getenv("AETHER_GUARD_PEERS"), "comma-separated guard RouteID list for multi-hop entry locking")
+	if err := fs.Parse(rest); err != nil {
+		return mesh.Config{}, p2p.ICEOptions{}, "", false, err
+	}
+
+	trimmedKey := strings.TrimSpace(*keyFlag)
+	trimmedCode := strings.TrimSpace(*codeFlag)
+	if trimmedKey != "" && len(trimmedKey) < config.MinNetworkKeyLength {
+		return mesh.Config{}, p2p.ICEOptions{}, "", false, fmt.Errorf("--key must be at least %d characters", config.MinNetworkKeyLength)
+	}
+	var room, token, userKey string
+	if trimmedCode != "" {
+		parsed, err := config.ParseNetworkKey(trimmedCode)
+		if err != nil {
+			return mesh.Config{}, p2p.ICEOptions{}, "", false, err
+		}
+		room, token = parsed.Room, parsed.Token
+		userKey = trimmedKey
+	} else if trimmedKey != "" {
+		room = config.DefaultGlobalMeshRoom
+		token = config.DefaultGlobalMeshToken
+		userKey = trimmedKey
+	} else {
+		return mesh.Config{}, p2p.ICEOptions{}, "", false, fmt.Errorf("--key (min %d chars) or --code is required", config.MinNetworkKeyLength)
+	}
+	if *relayMaxStreams < 0 || *relayMaxKBps < 0 || *relayTotalKBps < 0 {
+		return mesh.Config{}, p2p.ICEOptions{}, "", false, fmt.Errorf("relay quota flags cannot be negative")
+	}
+	transportMode := strings.ToLower(strings.TrimSpace(*transportFlag))
+	if transportMode == "" {
+		transportMode = "auto"
+	}
+	switch transportMode {
+	case "auto", "visiontcp", "tcp", "webrtc":
+	default:
+		return mesh.Config{}, p2p.ICEOptions{}, "", false, fmt.Errorf("invalid --transport %q (expected auto|visiontcp|tcp|webrtc)", *transportFlag)
+	}
+	directAddrs := config.ParseSignalList(*directAddr)
+	if err := validateHostPortList("--direct-addr", directAddrs); err != nil {
+		return mesh.Config{}, p2p.ICEOptions{}, "", false, err
+	}
+	bootstrapAddrs := config.ParseSignalList(*bootstrapFlag)
+	if err := validateHostPortList("--bootstrap", bootstrapAddrs); err != nil {
+		return mesh.Config{}, p2p.ICEOptions{}, "", false, err
+	}
+
+	trusted := parseTrustSpecs(trustFlags, os.Getenv("AETHER_TRUST_KEYS"))
+	urls := config.ParseSignalList(*sigFlag)
+	if len(urls) == 0 {
+		if single := os.Getenv("AETHERMESH_SIGNAL"); single != "" {
+			urls = config.MergeSignalURLs([]string{single}, config.DefaultSignalURLs)
+		} else {
+			urls = append([]string(nil), config.DefaultSignalURLs...)
+		}
+	}
+	urls = config.FilterSignalURLs(urls, *noBT)
+	cfg := mesh.Config{
+		NodeID:           *nameFlag,
+		UserKey:          userKey,
+		TrustedKeys:      trusted,
+		PrivateOnly:      !*sharedBackbone,
+		Room:             room,
+		Token:            token,
+		SignalURLs:       urls,
+		CanRelay:         true,
+		RelayOnly:        *relayOnly,
+		HideRelay:        *hideRelay,
+		GuardPeers:       config.ParseSignalList(*guardPeers),
+		RelayMaxStreams:  *relayMaxStreams,
+		RelayMaxKBps:     *relayMaxKBps,
+		RelayTotalKBps:   *relayTotalKBps,
+		TransportMode:    transportMode,
+		DirectListenAddr: strings.TrimSpace(*directListen),
+		DirectAddrs:      directAddrs,
+		BootstrapAddrs:   bootstrapAddrs,
+	}
+	ice := p2p.ICEOptions{DisableSTUN: os.Getenv("AETHER_DISABLE_STUN") == "1"}
+	return cfg, ice, *sockPath, *enableTUN, nil
+}
+
 func cmdMesh(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: aethermesh mesh <join|peers|exec|shell|agent|forward|failover|sysinfo> [flags]")
+		return fmt.Errorf("usage: aethermesh mesh <join|peers|exec|shell|agent|chat|cp|forward|failover|sysinfo|ota> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
 	switch sub {
 	case "join":
-		fs := flag.NewFlagSet("mesh join", flag.ExitOnError)
-		keyFlag := fs.String("key", os.Getenv("AETHER_KEY"), "user isolation key for global shared blind-relay Mesh (recommended)")
-		codeFlag := fs.String("code", os.Getenv("AETHERMESH_CODE"), "optional dedicated Mesh room code or passphrase")
-		nameFlag := fs.String("name", "", "Mesh NodeID (defaults to hostname)")
-		var trustFlags multiStringFlag
-		fs.Var(&trustFlags, "trust", "friend key with optional scope: <FRIEND_KEY>[:chat|tcp|all] (repeatable)")
-		sigFlag := fs.String("signal", os.Getenv("AETHERMESH_SIGNALS"), "comma-separated signaling URLs")
-		sockPath := fs.String("socket", mesh.DefaultMeshSocketPath(), "local Mesh control socket")
-		relayOnly := fs.Bool("relay-only", false, "only relay traffic, disable local command execution")
-		relayMaxStreams := fs.Int("relay-max-streams", 0, "max concurrent foreign relayed flows (0 = unlimited)")
-		relayMaxKBps := fs.Int("relay-max-kbps", 0, "max KB/s per foreign relayed flow (0 = unlimited)")
-		relayTotalKBps := fs.Int("relay-total-kbps", 0, "max total KB/s across all foreign relayed flows (0 = unlimited)")
-		enableTUN := fs.Bool("tun", os.Getenv("AETHER_TUN") == "1", "enable L3 Virtual NIC (10.24.0.0/16, non-intrusive route)")
-		noBT := fs.Bool("no-bt", config.EnvNoBT(), "disable BitTorrent DHT and WebTorrent signaling channels (safe for VPS)")
-		sharedBackbone := fs.Bool("shared-backbone", false, "opt into the public shared relay room (disables PrivateOnly room isolation)")
-		transportFlag := fs.String("transport", envOrDefault("AETHER_TRANSPORT", "auto"), "direct transport mode: auto|visiontcp|tcp|webrtc")
-		directListen := fs.String("direct-listen", envOrDefault("AETHER_DIRECT_LISTEN", ":0"), "direct VisionTCP/TCP listen address")
-		directAddr := fs.String("direct-addr", os.Getenv("AETHER_DIRECT_ADDR"), "comma-separated public/LAN direct host:port addresses to advertise")
-		hideRelay := fs.Bool("hide-relay", false, "stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists")
-		guardPeers := fs.String("guard-peers", os.Getenv("AETHER_GUARD_PEERS"), "comma-separated guard RouteID list for multi-hop entry locking")
-		_ = fs.Parse(rest)
-
-		var room, token, userKey string
-		if *codeFlag != "" {
-			parsed, err := config.ParseNetworkKey(*codeFlag)
-			if err != nil {
-				return err
-			}
-			room, token = parsed.Room, parsed.Token
-			userKey = *keyFlag
-		} else if *keyFlag != "" {
-			room = config.DefaultGlobalMeshRoom
-			token = config.DefaultGlobalMeshToken
-			userKey = *keyFlag
-		} else {
-			return fmt.Errorf("--key (or --code) is required")
+		cfg, ice, sockPath, enableTUN, err := buildCLIMeshJoinConfig(rest)
+		if err != nil {
+			return err
 		}
-		trusted := parseTrustSpecs(trustFlags, os.Getenv("AETHER_TRUST_KEYS"))
-		urls := config.ParseSignalList(*sigFlag)
-		if len(urls) == 0 {
-			if single := os.Getenv("AETHERMESH_SIGNAL"); single != "" {
-				urls = config.MergeSignalURLs([]string{single}, config.DefaultSignalURLs)
-			} else {
-				urls = append([]string(nil), config.DefaultSignalURLs...)
-			}
-		}
-		urls = config.FilterSignalURLs(urls, *noBT)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		node := mesh.NewNode(mesh.Config{
-			NodeID:           *nameFlag,
-			UserKey:          userKey,
-			TrustedKeys:      trusted,
-			PrivateOnly:      !*sharedBackbone,
-			Room:             room,
-			Token:            token,
-			SignalURLs:       urls,
-			CanRelay:         true,
-			RelayOnly:        *relayOnly,
-			HideRelay:        *hideRelay,
-			GuardPeers:       config.ParseSignalList(*guardPeers),
-			RelayMaxStreams:  *relayMaxStreams,
-			RelayMaxKBps:     *relayMaxKBps,
-			RelayTotalKBps:   *relayTotalKBps,
-			TransportMode:    strings.TrimSpace(*transportFlag),
-			DirectListenAddr: strings.TrimSpace(*directListen),
-			DirectAddrs:      config.ParseSignalList(*directAddr),
-		}, p2p.ICEOptions{})
+		node := mesh.NewNode(cfg, ice)
 		if err := node.Start(ctx); err != nil {
 			return err
 		}
 		defer node.Close()
 		log.Printf("[mesh] joined as %q (route=%s, vip=%s, e2e_isolated=%v, friends=%d, relay_only=%v)",
-			node.NodeID(), node.RouteID(), node.VirtualIP(), userKey != "", len(trusted), *relayOnly)
-		if *enableTUN {
+			node.NodeID(), node.RouteID(), node.VirtualIP(), cfg.UserKey != "", len(cfg.TrustedKeys), cfg.RelayOnly)
+		if enableTUN {
 			mt, err := tun.Start(ctx, node)
 			if err != nil {
 				log.Printf("[mesh] L3 Virtual NIC warning: %v", err)
@@ -866,7 +964,7 @@ func cmdMesh(args []string) error {
 				log.Printf("[mesh] L3 Virtual NIC active: %s (%s/16)", mt.IfaceName(), mt.LocalIP())
 			}
 		}
-		return mesh.ServeLocalSocket(ctx, node, *sockPath)
+		return mesh.ServeLocalSocket(ctx, node, sockPath)
 
 	case "peers":
 		fs := flag.NewFlagSet("mesh peers", flag.ExitOnError)
@@ -1331,7 +1429,7 @@ func collectDistArtifacts(distDir string) (map[string][]byte, error) {
 			continue
 		}
 		for _, f := range files {
-			if f.IsDir() {
+			if f.IsDir() || f.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			name := strings.ToLower(f.Name())
@@ -1347,6 +1445,9 @@ func collectDistArtifacts(distDir string) (map[string][]byte, error) {
 			data, err := os.ReadFile(filepath.Join(subDir, f.Name()))
 			if err != nil {
 				return nil, err
+			}
+			if len(data) == 0 {
+				return nil, fmt.Errorf("artifact %s is empty", filepath.Join(subDir, f.Name()))
 			}
 			out[goos+"/"+goarch+"/"+variant] = data
 		}
@@ -1462,6 +1563,10 @@ func validateAgentListenAndAuth(listenAddr, authSpec string) error {
 	}
 	if port == "" {
 		return fmt.Errorf("agent listen port cannot be empty")
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil || portNum < 0 || portNum > 65535 {
+		return fmt.Errorf("invalid agent listen port %q in %q", port, listenAddr)
 	}
 	if !isLoopbackAgentHost(host) {
 		if strings.TrimSpace(authSpec) == "" {
@@ -1722,21 +1827,105 @@ func splitMeshCopySpec(spec string) (nodeID, path string, isRemote bool) {
 	return spec[:idx], spec[idx+1:], true
 }
 
+func writeLocalFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
+	cleanDst := filepath.Clean(strings.TrimSpace(dstPath))
+	if cleanDst == "" || cleanDst == "." || cleanDst == string(filepath.Separator) {
+		return fmt.Errorf("invalid local destination path %q", dstPath)
+	}
+	if st, err := os.Lstat(cleanDst); err == nil {
+		if st.IsDir() {
+			return fmt.Errorf("destination %s is a directory", cleanDst)
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s", cleanDst)
+		}
+	}
+	parentDir := filepath.Dir(cleanDst)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(parentDir, ".aether-part-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	_ = tmpFile.Chmod(perm)
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, cleanDst); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func resolveLocalCopyDestination(dstPath, remoteSrcPath string) (string, error) {
+	trimmed := strings.TrimSpace(dstPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("local destination path cannot be empty")
+	}
+	if st, err := os.Stat(trimmed); err == nil && st.IsDir() {
+		normalizedSrc := strings.ReplaceAll(remoteSrcPath, "\\", "/")
+		base := filepath.Base(normalizedSrc)
+		if base == "" || base == "." || base == "/" || base == ".." {
+			return "", fmt.Errorf("cannot derive destination filename from remote path %q", remoteSrcPath)
+		}
+		trimmed = filepath.Join(trimmed, base)
+	}
+	if st, err := os.Lstat(trimmed); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("refusing to overwrite symlink %s", trimmed)
+	}
+	return trimmed, nil
+}
+
 func runMeshCopy(sockPath, src, dst string) error {
 	srcNode, srcPath, srcRemote := splitMeshCopySpec(src)
 	dstNode, dstPath, dstRemote := splitMeshCopySpec(dst)
 	if srcRemote == dstRemote {
 		return fmt.Errorf("one side must be local path and the other must be <node>:<path>")
 	}
+	if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" {
+		return fmt.Errorf("source and destination paths cannot be empty")
+	}
+	if (srcRemote && strings.TrimSpace(srcNode) == "") || (dstRemote && strings.TrimSpace(dstNode) == "") {
+		return fmt.Errorf("remote target device cannot be empty")
+	}
+
 	cli := mesh.NewLocalClient(sockPath)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	start := time.Now()
 	if !srcRemote && dstRemote {
+		st, err := os.Stat(srcPath)
+		if err != nil {
+			return err
+		}
+		if st.IsDir() {
+			return fmt.Errorf("source %s is a directory", srcPath)
+		}
+		if st.Size() > 256<<20 {
+			return fmt.Errorf("source %s exceeds 256 MiB mesh cp limit (%d bytes)", srcPath, st.Size())
+		}
 		data, err := os.ReadFile(srcPath)
 		if err != nil {
 			return err
+		}
+		if serr := cli.StreamWriteFile(ctx, dstNode, dstPath, data, nil); serr == nil {
+			fmt.Printf("uploaded %d bytes -> %s:%s in %s (via stream-v1)\n", len(data), dstNode, dstPath, time.Since(start).Round(time.Millisecond))
+			return nil
+		} else if !mesh.IsStreamFileUnsupportedErr(serr) {
+			return serr
+		}
+		if len(data) > 32<<20 {
+			return fmt.Errorf("peer does not support stream-v1 and file exceeds 32 MiB legacy RPC limit")
 		}
 		var resp protocol.FileWriteResponse
 		route, err := cli.Call(ctx, dstNode, protocol.MethodFileWrite, protocol.FileWriteRequest{
@@ -1751,6 +1940,42 @@ func runMeshCopy(sockPath, src, dst string) error {
 		return nil
 	}
 
+	resolvedDst, err := resolveLocalCopyDestination(dstPath, srcPath)
+	if err != nil {
+		return err
+	}
+	parentDir := filepath.Dir(resolvedDst)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return err
+	}
+
+	// Prefer high-speed binary stream download directly to disk (zero Base64, up to 256 MiB).
+	outFile, ferr := os.CreateTemp(parentDir, ".aether-part-*")
+	if ferr == nil {
+		tmpDst := outFile.Name()
+		var writtenBytes int64
+		_, _, serr := cli.StreamReadFileToWriter(ctx, srcNode, srcPath, 256<<20, outFile, func(sendBytes, _ int64, _ bool) {
+			writtenBytes = sendBytes
+		})
+		_ = outFile.Chmod(0o644)
+		closeErr := outFile.Close()
+		if serr == nil && closeErr == nil {
+			if rerr := os.Rename(tmpDst, resolvedDst); rerr != nil {
+				_ = os.Remove(tmpDst)
+				return rerr
+			}
+			fmt.Printf("downloaded %d bytes <- %s:%s in %s (via stream-v1)\n", writtenBytes, srcNode, srcPath, time.Since(start).Round(time.Millisecond))
+			return nil
+		}
+		_ = os.Remove(tmpDst)
+		if serr != nil && !mesh.IsStreamFileUnsupportedErr(serr) {
+			return serr
+		}
+		if serr == nil && closeErr != nil {
+			return closeErr
+		}
+	}
+
 	var resp protocol.FileReadResponse
 	route, err := cli.Call(ctx, srcNode, protocol.MethodFileRead, protocol.FileReadRequest{
 		Path:     srcPath,
@@ -1763,7 +1988,7 @@ func runMeshCopy(sockPath, src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(dstPath, raw, 0o644); err != nil {
+	if err := writeLocalFileAtomic(resolvedDst, raw, 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("downloaded %d bytes <- %s:%s in %s (via %s)\n", len(raw), srcNode, srcPath, time.Since(start).Round(time.Millisecond), strings.Join(route, " -> "))

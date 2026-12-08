@@ -33,8 +33,11 @@ func (f *FailoverDialer) Dial(ctx context.Context, targetAddr string) (io.ReadWr
 
 // DialConn returns a net.Conn-compatible connection using direct TCP or RelayDial fallback.
 func (f *FailoverDialer) DialConn(ctx context.Context, targetAddr string) (net.Conn, error) {
-	if f.RelayDial == nil {
+	if f == nil || f.RelayDial == nil {
 		return nil, errors.New("failover: RelayDial is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	directTimeout := f.DirectTimeout
@@ -50,31 +53,22 @@ func (f *FailoverDialer) DialConn(ctx context.Context, targetAddr string) (net.C
 	useRelayDirectly := time.Now().Before(f.relayUntil)
 	f.mu.Unlock()
 
+	var directErr error
 	if !useRelayDirectly {
 		dctx, cancel := context.WithTimeout(ctx, directTimeout)
 		var conn net.Conn
-		var err error
 		if f.DirectDial != nil {
-			conn, err = f.DirectDial(dctx, targetAddr)
+			conn, directErr = f.DirectDial(dctx, targetAddr)
 		} else {
-			conn, err = (&net.Dialer{Timeout: directTimeout}).DialContext(dctx, "tcp", targetAddr)
+			conn, directErr = (&net.Dialer{Timeout: directTimeout}).DialContext(dctx, "tcp", targetAddr)
 		}
 		cancel()
-		if err == nil {
+		if directErr == nil {
 			return conn, nil
 		}
-
-		f.mu.Lock()
-		f.relayUntil = time.Now().Add(cooldown)
-		shouldLog := time.Since(f.lastLogTime) > 5*time.Second
-		if shouldLog {
-			f.lastLogTime = time.Now()
-		}
-		f.mu.Unlock()
-
-		if shouldLog {
-			log.Printf("[failover] direct dial %s failed (%v); switching to Mesh/P2P relay for %s",
-				targetAddr, err, cooldown)
+		// Do not poison relay cooldown or dial relay if the caller's own context was cancelled.
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -82,6 +76,23 @@ func (f *FailoverDialer) DialConn(ctx context.Context, targetAddr string) (net.C
 	if err != nil {
 		return nil, fmt.Errorf("failover relay %s: %w", targetAddr, err)
 	}
+
+	if !useRelayDirectly {
+		now := time.Now()
+		f.mu.Lock()
+		f.relayUntil = now.Add(cooldown)
+		shouldLog := now.Sub(f.lastLogTime) > 5*time.Second
+		if shouldLog {
+			f.lastLogTime = now
+		}
+		f.mu.Unlock()
+
+		if shouldLog {
+			log.Printf("[failover] direct dial %s failed (%v); switching to Mesh/P2P relay for %s",
+				targetAddr, directErr, cooldown)
+		}
+	}
+
 	if nc, ok := rwc.(net.Conn); ok {
 		return nc, nil
 	}
@@ -92,11 +103,26 @@ type rwcNetConn struct {
 	io.ReadWriteCloser
 }
 
-func (c *rwcNetConn) LocalAddr() net.Addr                { return dummyAddr("aethermesh-local") }
-func (c *rwcNetConn) RemoteAddr() net.Addr               { return dummyAddr("aethermesh-relay") }
-func (c *rwcNetConn) SetDeadline(t time.Time) error      { return nil }
-func (c *rwcNetConn) SetReadDeadline(t time.Time) error  { return nil }
-func (c *rwcNetConn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *rwcNetConn) LocalAddr() net.Addr  { return dummyAddr("aethermesh-local") }
+func (c *rwcNetConn) RemoteAddr() net.Addr { return dummyAddr("aethermesh-relay") }
+func (c *rwcNetConn) SetDeadline(t time.Time) error {
+	if d, ok := c.ReadWriteCloser.(interface{ SetDeadline(time.Time) error }); ok {
+		return d.SetDeadline(t)
+	}
+	return nil
+}
+func (c *rwcNetConn) SetReadDeadline(t time.Time) error {
+	if d, ok := c.ReadWriteCloser.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return d.SetReadDeadline(t)
+	}
+	return nil
+}
+func (c *rwcNetConn) SetWriteDeadline(t time.Time) error {
+	if d, ok := c.ReadWriteCloser.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return d.SetWriteDeadline(t)
+	}
+	return nil
+}
 
 type dummyAddr string
 

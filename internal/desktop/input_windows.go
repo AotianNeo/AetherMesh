@@ -4,7 +4,6 @@ package desktop
 
 import (
 	"math"
-	"strings"
 	"sync"
 	"unicode/utf16"
 	"unsafe"
@@ -147,6 +146,12 @@ func winModVK(m string) uint16 {
 }
 
 func injectPlatformInput(ev protocol.DesktopInputEvent) error {
+	ev.X = clampCoord(ev.X)
+	ev.Y = clampCoord(ev.Y)
+	ev.DX = clampDelta(ev.DX)
+	ev.DY = clampDelta(ev.DY)
+	ev.DeltaX = clampWheelDelta(ev.DeltaX)
+	ev.DeltaY = clampWheelDelta(ev.DeltaY)
 	absX := int32(math.Round(ev.X * 65535))
 	absY := int32(math.Round(ev.Y * 65535))
 
@@ -299,14 +304,22 @@ func injectPlatformInput(ev protocol.DesktopInputEvent) error {
 	case "combo":
 		mods, key := parseCombo(ev.Combo)
 		var modVKs []uint16
+		hasShiftMod := false
 		for _, m := range mods {
 			if mv := winModVK(m); mv != 0 {
+				if mv == 0x10 {
+					hasShiftMod = true
+				}
 				modVKs = append(modVKs, mv)
 				sendWinKey(mv, 0, 0)
 			}
 		}
 		if key != "" {
-			if vk, ok := jsKeyToVK(key, ""); ok {
+			if vk, needsShift, ok := winResolveKey(key, ""); ok {
+				if needsShift && !hasShiftMod {
+					modVKs = append(modVKs, 0x10)
+					sendWinKey(0x10, 0, 0)
+				}
 				sendWinKey(vk, 0, 0)
 				sendWinKey(vk, 0, keyEventKeyUp)
 			}
@@ -353,164 +366,4 @@ func sendMouse(dx, dy int32, data, flags uint32) error {
 	}
 	procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
 	return nil
-}
-
-func jsKeyToVK(k, code string) (uint16, bool) {
-	if code != "" {
-		if strings.HasPrefix(code, "Key") && len(code) == 4 {
-			c := strings.ToUpper(code[3:])[0]
-			if c >= 'A' && c <= 'Z' {
-				return uint16(c), true
-			}
-		}
-		if strings.HasPrefix(code, "Digit") && len(code) == 6 {
-			c := code[5]
-			if c >= '0' && c <= '9' {
-				return uint16(c), true
-			}
-		}
-		switch code {
-		case "Enter", "NumpadEnter":
-			return 0x0D, true
-		case "Backspace":
-			return 0x08, true
-		case "Tab":
-			return 0x09, true
-		case "Escape":
-			return 0x1B, true
-		case "Space":
-			return 0x20, true
-		case "ShiftLeft", "ShiftRight":
-			return 0x10, true
-		case "ControlLeft", "ControlRight":
-			return 0x11, true
-		case "AltLeft", "AltRight":
-			return 0x12, true
-		case "MetaLeft", "OSLeft":
-			return 0x5B, true
-		case "MetaRight", "OSRight":
-			return 0x5C, true
-		case "ArrowLeft":
-			return 0x25, true
-		case "ArrowUp":
-			return 0x26, true
-		case "ArrowRight":
-			return 0x27, true
-		case "ArrowDown":
-			return 0x28, true
-		case "Delete":
-			return 0x2E, true
-		case "Insert":
-			return 0x2D, true
-		case "Home":
-			return 0x24, true
-		case "End":
-			return 0x23, true
-		case "PageUp":
-			return 0x21, true
-		case "PageDown":
-			return 0x22, true
-		case "CapsLock":
-			return 0x14, true
-		case "Minus":
-			return 0xBD, true
-		case "Equal":
-			return 0xBB, true
-		case "BracketLeft":
-			return 0xDB, true
-		case "BracketRight":
-			return 0xDD, true
-		case "Backslash":
-			return 0xDC, true
-		case "Semicolon":
-			return 0xBA, true
-		case "Quote":
-			return 0xDE, true
-		case "Comma":
-			return 0xBC, true
-		case "Period":
-			return 0xBE, true
-		case "Slash":
-			return 0xBF, true
-		case "Backquote":
-			return 0xC0, true
-		}
-	}
-	if len(k) == 1 {
-		c := strings.ToUpper(k)[0]
-		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-			return uint16(c), true
-		}
-	}
-	if len(k) == 2 && (k[0] == 'f' || k[0] == 'F') && k[1] >= '1' && k[1] <= '9' {
-		return uint16(0x70 + (k[1] - '1')), true
-	}
-	if len(k) == 3 && (k[0] == 'f' || k[0] == 'F') && k[1] == '1' && k[2] >= '0' && k[2] <= '2' {
-		return uint16(0x79 + (k[2] - '0')), true
-	}
-	switch strings.ToLower(k) {
-	case "enter", "return":
-		return 0x0D, true
-	case "backspace":
-		return 0x08, true
-	case "tab":
-		return 0x09, true
-	case "escape", "esc":
-		return 0x1B, true
-	case " ", "space":
-		return 0x20, true
-	case "shift":
-		return 0x10, true
-	case "control", "ctrl":
-		return 0x11, true
-	case "alt", "option", "opt":
-		return 0x12, true
-	case "meta", "command", "cmd", "win":
-		return 0x5B, true
-	case "arrowleft", "left":
-		return 0x25, true
-	case "arrowup", "up":
-		return 0x26, true
-	case "arrowright", "right":
-		return 0x27, true
-	case "arrowdown", "down":
-		return 0x28, true
-	case "delete", "del":
-		return 0x2E, true
-	case "insert":
-		return 0x2D, true
-	case "home":
-		return 0x24, true
-	case "end":
-		return 0x23, true
-	case "pageup":
-		return 0x21, true
-	case "pagedown":
-		return 0x22, true
-	case "capslock":
-		return 0x14, true
-	case "-":
-		return 0xBD, true
-	case "=":
-		return 0xBB, true
-	case "[":
-		return 0xDB, true
-	case "]":
-		return 0xDD, true
-	case "\\":
-		return 0xDC, true
-	case ";":
-		return 0xBA, true
-	case "'":
-		return 0xDE, true
-	case ",":
-		return 0xBC, true
-	case ".":
-		return 0xBE, true
-	case "/":
-		return 0xBF, true
-	case "`":
-		return 0xC0, true
-	}
-	return 0, false
 }

@@ -4,7 +4,6 @@ package winplatform
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"log"
 	"os"
@@ -15,11 +14,11 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"fyne.io/systray"
 	"aethermesh/internal/config"
 	"aethermesh/internal/executor"
 	"aethermesh/internal/host"
 	"aethermesh/internal/protocol"
+	"fyne.io/systray"
 )
 
 var (
@@ -30,6 +29,7 @@ var (
 	emptyClipboard   = user32.NewProc("EmptyClipboard")
 	setClipboardData = user32.NewProc("SetClipboardData")
 	globalAlloc      = kernel32.NewProc("GlobalAlloc")
+	globalFree       = kernel32.NewProc("GlobalFree")
 	globalLock       = kernel32.NewProc("GlobalLock")
 	globalUnlock     = kernel32.NewProc("GlobalUnlock")
 )
@@ -58,9 +58,9 @@ func RunTray(cfgPath, healthFile string) error {
 		cancelHost context.CancelFunc
 	)
 
-	iconIdle := buildTrayICO(30, 144, 255)      // Blue: ready / waiting
-	iconConnected := buildTrayICO(34, 197, 94)  // Green: P2P active
-	iconWarn := buildTrayICO(245, 158, 11)      // Amber: non-admin or signaling offline
+	iconIdle := buildTrayICO(30, 144, 255)     // Blue: ready / waiting
+	iconConnected := buildTrayICO(34, 197, 94) // Green: P2P active
+	iconWarn := buildTrayICO(245, 158, 11)     // Amber: non-admin or signaling offline
 
 	onReady := func() {
 		if executor.IsAdmin() {
@@ -166,11 +166,7 @@ func RunTray(cfgPath, healthFile string) error {
 					code := curCfg.PairCode().String()
 					sig := curCfg.SignalURL
 					mu.Unlock()
-					cmd := fmt.Sprintf("aethermesh connect --code %s", code)
-					if sig != "" && sig != config.DefaultDHTSignal {
-						cmd += fmt.Sprintf(" --signal %s", sig)
-					}
-					_ = setClipboardText(cmd)
+					_ = setClipboardText(formatConnectCommand(code, sig))
 				case <-mRotate.ClickedCh:
 					newCode, err := config.GeneratePairCode()
 					if err != nil {
@@ -190,10 +186,12 @@ func RunTray(cfgPath, healthFile string) error {
 					startHost(next)
 				case <-mLogs.ClickedCh:
 					logDir := config.DefaultLogDir()
-					_ = os.MkdirAll(logDir, 0o755)
+					_ = os.MkdirAll(logDir, 0o700)
 					cmd := exec.Command("explorer.exe", logDir)
-					cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-					_ = cmd.Start()
+					cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+					if err := cmd.Start(); err == nil {
+						go func() { _ = cmd.Wait() }()
+					}
 				}
 			}
 		}()
@@ -229,23 +227,9 @@ func adminLabel() string {
 	return "权限: 普通用户 (建议用 install 提权)"
 }
 
-func shortCode(code string) string {
-	if len(code) <= 20 {
-		return code
-	}
-	return code[:18] + "..."
-}
-
 // setClipboardText copies UTF-16 text into the Windows clipboard using Win32 APIs.
 func setClipboardText(text string) error {
-	r, _, err := openClipboard.Call(0)
-	if r == 0 {
-		return err
-	}
-	defer closeClipboard.Call()
-	_, _, _ = emptyClipboard.Call()
-
-	u16 := utf16.Encode([]rune(text + "\x00"))
+	u16 := append(utf16.Encode([]rune(text)), 0)
 	size := uintptr(len(u16) * 2)
 	hMem, _, err := globalAlloc.Call(gmemMoveable, size)
 	if hMem == 0 {
@@ -253,79 +237,26 @@ func setClipboardText(text string) error {
 	}
 	ptr, _, err := globalLock.Call(hMem)
 	if ptr == 0 {
+		_, _, _ = globalFree.Call(hMem)
 		return err
 	}
 	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16))
 	copy(dst, u16)
 	_, _, _ = globalUnlock.Call(hMem)
 
-	r, _, err = setClipboardData.Call(cfUnicodeText, hMem)
+	r, _, err := openClipboard.Call(0)
 	if r == 0 {
+		_, _, _ = globalFree.Call(hMem)
 		return err
 	}
-	return nil
-}
+	defer closeClipboard.Call()
+	_, _, _ = emptyClipboard.Call()
 
-// buildTrayICO generates a valid 16x16 32-bit BGRA Windows .ico image in memory
-// showing a crisp terminal badge in the requested RGB color.
-func buildTrayICO(r, g, b byte) []byte {
-	const w, h = 16, 16
-	pixelBytes := w * h * 4
-	andMaskBytes := ((w + 31) / 32) * 4 * h // 4 bytes per row * 16 = 64
-	dibSize := 40 + pixelBytes + andMaskBytes
-
-	buf := make([]byte, 6+16+dibSize)
-	// ICONDIR
-	binary.LittleEndian.PutUint16(buf[0:2], 0)
-	binary.LittleEndian.PutUint16(buf[2:4], 1) // type = ICO
-	binary.LittleEndian.PutUint16(buf[4:6], 1) // count = 1
-	// ICONDIRENTRY
-	buf[6] = w
-	buf[7] = h
-	buf[8] = 0
-	buf[9] = 0
-	binary.LittleEndian.PutUint16(buf[10:12], 1)  // planes
-	binary.LittleEndian.PutUint16(buf[12:14], 32) // bpp
-	binary.LittleEndian.PutUint32(buf[14:18], uint32(dibSize))
-	binary.LittleEndian.PutUint32(buf[18:22], 22) // image offset
-
-	// BITMAPINFOHEADER
-	off := 22
-	binary.LittleEndian.PutUint32(buf[off+0:off+4], 40)
-	binary.LittleEndian.PutUint32(buf[off+4:off+8], w)
-	binary.LittleEndian.PutUint32(buf[off+8:off+12], h*2) // XOR + AND height
-	binary.LittleEndian.PutUint16(buf[off+12:off+14], 1)
-	binary.LittleEndian.PutUint16(buf[off+14:off+16], 32)
-	binary.LittleEndian.PutUint32(buf[off+20:off+24], uint32(pixelBytes))
-
-	// Draw rounded terminal box with ">_" glyph (DIB rows are bottom-up)
-	pxOff := off + 40
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			// Skip 4 outer corners for rounded look
-			if (x == 0 || x == w-1) && (y == 0 || y == h-1) {
-				continue
-			}
-			cr, cg, cb, ca := r, g, b, byte(255)
-			// Inner dark terminal screen
-			if x >= 2 && x <= w-3 && y >= 2 && y <= h-3 {
-				cr, cg, cb = 20, 24, 32
-			}
-			// Draw ">" prompt on left and "_" cursor on right (top-down coords)
-			isPrompt := (x == 4 && (y == 5 || y == 10)) ||
-				(x == 5 && (y == 6 || y == 9)) ||
-				(x == 6 && (y == 7 || y == 8)) ||
-				(y == 10 && x >= 8 && x <= 11)
-			if isPrompt {
-				cr, cg, cb = 255, 255, 255
-			}
-			row := (h - 1 - y)
-			idx := pxOff + (row*w+x)*4
-			buf[idx+0] = cb
-			buf[idx+1] = cg
-			buf[idx+2] = cr
-			buf[idx+3] = ca
-		}
+	r, _, err = setClipboardData.Call(cfUnicodeText, hMem)
+	if r == 0 {
+		_, _, _ = globalFree.Call(hMem)
+		return err
 	}
-	return buf
+	// Ownership of hMem transfers to the OS once SetClipboardData succeeds.
+	return nil
 }

@@ -51,6 +51,13 @@ func TestValidateAgentListenAndAuth(t *testing.T) {
 		}
 	}
 
+	// Out-of-range or non-numeric ports MUST be rejected.
+	for _, badPortAddr := range []string{"127.0.0.1:70000", "127.0.0.1:-1", "127.0.0.1:notaport", "bad-addr"} {
+		if err := validateAgentListenAndAuth(badPortAddr, ""); err == nil {
+			t.Fatalf("expected invalid listen addr %q to be rejected", badPortAddr)
+		}
+	}
+
 	// Non-loopback with valid --auth is allowed.
 	if err := validateAgentListenAndAuth("0.0.0.0:10808", "alice:s3cr3t"); err != nil {
 		t.Fatalf("expected non-loopback with valid auth to succeed, got %v", err)
@@ -243,5 +250,146 @@ func TestOTAKeygenAndSignCLI(t *testing.T) {
 	}
 	if !mesh.VerifyOTAManifestEd25519(pubKey, m) {
 		t.Fatalf("signed manifest failed Ed25519 verification")
+	}
+}
+
+func TestMeshCopySpecAndCLIValidation(t *testing.T) {
+	// Windows drive letters must be treated as local paths, not <node>:<path>.
+	for _, localSpec := range []string{`C:\Users\admin\file.txt`, `d:/work/a.bin`, `/tmp/local.bin`, `relative/path.txt`} {
+		node, p, remote := splitMeshCopySpec(localSpec)
+		if remote || node != "" || p != localSpec {
+			t.Fatalf("expected %q to be local, got node=%q path=%q remote=%v", localSpec, node, p, remote)
+		}
+	}
+
+	node, p, remote := splitMeshCopySpec(`win-pc:C:\Temp\out.bin`)
+	if !remote || node != "win-pc" || p != `C:\Temp\out.bin` {
+		t.Fatalf("unexpected remote split: node=%q path=%q remote=%v", node, p, remote)
+	}
+
+	tmp := t.TempDir()
+	localFile := filepath.Join(tmp, "sample.txt")
+	if err := os.WriteFile(localFile, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Validation errors before socket dial:
+	for _, tc := range []struct {
+		src, dst string
+	}{
+		{localFile, filepath.Join(tmp, "dst.txt")}, // both local
+		{"nodeA:/a", "nodeB:/b"},                   // both remote
+		{localFile, "nodeA:"},                      // empty remote path
+		{"nodeA:", filepath.Join(tmp, "dst.txt")},  // empty remote src path
+		{tmp, "nodeA:/tmp/x"},                      // local source is directory
+	} {
+		if err := runMeshCopy(filepath.Join(tmp, "missing.sock"), tc.src, tc.dst); err == nil {
+			t.Fatalf("expected runMeshCopy(%q, %q) to fail validation", tc.src, tc.dst)
+		}
+	}
+
+	// Directory destination auto-resolves remote basename; symlink destination is rejected.
+	resolved, err := resolveLocalCopyDestination(tmp, `C:\Users\Public\report.pdf`)
+	if err != nil || resolved != filepath.Join(tmp, "report.pdf") {
+		t.Fatalf("unexpected resolved destination: %q (err=%v)", resolved, err)
+	}
+	symTarget := filepath.Join(tmp, "secret.txt")
+	_ = os.WriteFile(symTarget, []byte("keep"), 0o600)
+	symLink := filepath.Join(tmp, "link.txt")
+	if err := os.Symlink(symTarget, symLink); err == nil {
+		if _, err := resolveLocalCopyDestination(symLink, "/etc/hosts"); err == nil {
+			t.Fatalf("expected symlink destination to be rejected")
+		}
+		if err := writeLocalFileAtomic(symLink, []byte("overwrite"), 0o644); err == nil {
+			t.Fatalf("expected writeLocalFileAtomic to reject symlink")
+		}
+	}
+
+	// Atomic write creates parent directories and writes exact bytes.
+	nestedOut := filepath.Join(tmp, "sub", "dir", "downloaded.bin")
+	if err := writeLocalFileAtomic(nestedOut, []byte("payload-ok"), 0o644); err != nil {
+		t.Fatalf("writeLocalFileAtomic failed: %v", err)
+	}
+	got, err := os.ReadFile(nestedOut)
+	if err != nil || string(got) != "payload-ok" {
+		t.Fatalf("unexpected atomic file content: %q (err=%v)", string(got), err)
+	}
+}
+
+func TestBuildCLIMeshJoinConfigAndSubcommandGuards(t *testing.T) {
+	t.Setenv("AETHER_KEY", "")
+	t.Setenv("AETHERMESH_CODE", "")
+	t.Setenv("AETHER_BOOTSTRAP", "")
+	t.Setenv("AETHER_DIRECT_ADDR", "")
+
+	// Rejects missing or weak <16-char keys, invalid transport, invalid bootstrap, negative quotas.
+	for _, bad := range [][]string{
+		{},
+		{"--key", "too-short"},
+		{"--key", "0123456789abcdef", "--transport", "invalid-proto"},
+		{"--key", "0123456789abcdef", "--bootstrap", "198.51.100.1"},
+		{"--key", "0123456789abcdef", "--bootstrap", ":443"},
+		{"--key", "0123456789abcdef", "--direct-addr", "203.0.113.2:99999"},
+		{"--key", "0123456789abcdef", "--relay-max-kbps", "-1"},
+	} {
+		if _, _, _, _, err := buildCLIMeshJoinConfig(bad); err == nil {
+			t.Fatalf("expected buildCLIMeshJoinConfig(%v) to fail", bad)
+		}
+	}
+
+	cfg, _, sockPath, enableTUN, err := buildCLIMeshJoinConfig([]string{
+		"--key", "cli-mesh-secret-key-2026",
+		"--name", "mac-dev",
+		"--trust", "friendA:control",
+		"--trust", "friendB:tcp",
+		"--trust", "friendC",
+		"--bootstrap", "198.51.100.20:8443",
+		"--direct-addr", "203.0.113.20:8443",
+		"--no-bt",
+		"--hide-relay",
+		"--socket", "/tmp/custom-mesh.sock",
+	})
+	if err != nil {
+		t.Fatalf("buildCLIMeshJoinConfig valid args failed: %v", err)
+	}
+	if enableTUN || sockPath != "/tmp/custom-mesh.sock" || !cfg.CanRelay || !cfg.HideRelay || !cfg.PrivateOnly {
+		t.Fatalf("unexpected mesh join config: enableTUN=%v sock=%q cfg=%+v", enableTUN, sockPath, cfg)
+	}
+	if cfg.TrustedKeys["friendA"] != "control" || cfg.TrustedKeys["friendB"] != "tcp" || cfg.TrustedKeys["friendC"] != "chat" {
+		t.Fatalf("unexpected TrustedKeys map: %+v", cfg.TrustedKeys)
+	}
+	if len(cfg.BootstrapAddrs) != 1 || cfg.BootstrapAddrs[0] != "198.51.100.20:8443" {
+		t.Fatalf("unexpected BootstrapAddrs: %v", cfg.BootstrapAddrs)
+	}
+
+	// CLI subcommand input guards (upgrade / upload / download / mesh / ota / collectDistArtifacts).
+	tmp := t.TempDir()
+	notPE := filepath.Join(tmp, "bad.exe")
+	_ = os.WriteFile(notPE, []byte("NOT-MZ-HEADER"), 0o644)
+	if err := cmdUpgrade([]string{notPE}); err == nil || !strings.Contains(err.Error(), "MZ") {
+		t.Fatalf("expected cmdUpgrade non-PE error, got %v", err)
+	}
+	if err := cmdUpgrade([]string{tmp}); err == nil {
+		t.Fatalf("expected cmdUpgrade directory error")
+	}
+	if err := cmdUpload([]string{tmp, "/remote/out"}); err == nil {
+		t.Fatalf("expected cmdUpload directory error")
+	}
+	if err := cmdDownload([]string{"--max-bytes", "0", "/remote/in", filepath.Join(tmp, "out")}); err == nil {
+		t.Fatalf("expected cmdDownload --max-bytes=0 error")
+	}
+	if err := cmdMesh(nil); err == nil || !strings.Contains(err.Error(), "cp") || !strings.Contains(err.Error(), "ota") {
+		t.Fatalf("expected cmdMesh usage with cp and ota, got %v", err)
+	}
+	if err := cmdOTA(nil); err == nil {
+		t.Fatalf("expected cmdOTA empty args error")
+	}
+
+	// collectDistArtifacts skips symlinks and rejects empty artifacts.
+	emptyDist := filepath.Join(tmp, "empty-dist", "linux-arm64")
+	_ = os.MkdirAll(emptyDist, 0o755)
+	_ = os.WriteFile(filepath.Join(emptyDist, "aethermesh-router"), nil, 0o755)
+	if _, err := collectDistArtifacts(filepath.Join(tmp, "empty-dist")); err == nil {
+		t.Fatalf("expected empty artifact error from collectDistArtifacts")
 	}
 }

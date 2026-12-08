@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"aethermesh/internal/mesh"
+	"aethermesh/internal/transport"
 )
 
 const (
@@ -64,12 +65,12 @@ type tcpFlowKey struct {
 }
 
 type tcpUnackedSeg struct {
-	seq      uint32
-	flags    byte
-	payload  []byte
-	sentAt   time.Time
-	rto      time.Duration
-	retries  int
+	seq     uint32
+	flags   byte
+	payload []byte
+	sentAt  time.Time
+	rto     time.Duration
+	retries int
 }
 
 type tcpFlowState int
@@ -117,15 +118,15 @@ type userspaceTCPFlow struct {
 // iOS NEPacketTunnelProvider into AetherMesh encrypted streams, virtual DNS,
 // and direct 10.24.0.0/16 overlay frames.
 type UserspaceTUNRouter struct {
-	mu           sync.RWMutex
-	node         PeerResolver
-	mode         string // "global" or "split"
-	exitPeer     string // explicit peer id or "auto"
-	localVIP     string
-	gatewayIP    string
-	upstreamDNS  []string
-	dialMeshTCP  func(ctx context.Context, dstPeer, targetAddr string) (io.ReadWriteCloser, error)
-	closed       bool
+	mu          sync.RWMutex
+	node        PeerResolver
+	mode        string // "global" or "split"
+	exitPeer    string // explicit peer id or "auto"
+	localVIP    string
+	gatewayIP   string
+	upstreamDNS []string
+	dialMeshTCP func(ctx context.Context, dstPeer, targetAddr string) (io.ReadWriteCloser, error)
+	closed      bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -694,7 +695,10 @@ func exchangeDNSOverMeshTCP(
 }
 
 func exchangeUDPDirect(ctx context.Context, serverAddr string, query []byte) ([]byte, error) {
-	dialer := &net.Dialer{Timeout: 2500 * time.Millisecond}
+	dialer := &net.Dialer{
+		Timeout: 2500 * time.Millisecond,
+		Control: transport.BindDialerToPreferredInterface,
+	}
 	conn, err := dialer.DialContext(ctx, "udp4", serverAddr)
 	if err != nil {
 		return nil, err
@@ -774,8 +778,8 @@ func buildDNSAResponse(query []byte, qend int, ip4 net.IP, ttl uint32) []byte {
 	off := qend
 	out[off] = 0xC0 // pointer to QNAME at offset 12
 	out[off+1] = 0x0C
-	binary.BigEndian.PutUint16(out[off+2:off+4], 1)  // TYPE A
-	binary.BigEndian.PutUint16(out[off+4:off+6], 1)  // CLASS IN
+	binary.BigEndian.PutUint16(out[off+2:off+4], 1) // TYPE A
+	binary.BigEndian.PutUint16(out[off+4:off+6], 1) // CLASS IN
 	binary.BigEndian.PutUint32(out[off+6:off+10], ttl)
 	binary.BigEndian.PutUint16(out[off+10:off+12], 4)
 	copy(out[off+12:off+16], ip4)

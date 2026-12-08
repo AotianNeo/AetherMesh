@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	upnpLeaseSeconds   = 3600
-	upnpRenewInterval  = 25 * time.Minute
-	upnpMulticastAddr  = "239.255.255.250:1900"
-	upnpMappingDesc    = "AetherMesh"
+	upnpLeaseSeconds  = 3600
+	upnpRenewInterval = 25 * time.Minute
+	upnpMulticastAddr = "239.255.255.250:1900"
+	upnpMappingDesc   = "AetherMesh"
 )
 
 type upnpGateway struct {
@@ -44,8 +44,9 @@ type UPnPMapper struct {
 	extPort    int
 	publicAddr string
 
-	cancel context.CancelFunc
-	doneCh chan struct{}
+	cancel    context.CancelFunc
+	doneCh    chan struct{}
+	closeOnce sync.Once
 }
 
 // StartUPnP starts asynchronous UPnP IGD discovery, mapping, and lease renewal for localPort.
@@ -74,18 +75,20 @@ func (u *UPnPMapper) Close() error {
 	if u == nil {
 		return nil
 	}
-	u.cancel()
-	<-u.doneCh
+	u.closeOnce.Do(func() {
+		u.cancel()
+		<-u.doneCh
 
-	u.mu.RLock()
-	gw := u.gw
-	extPort := u.extPort
-	u.mu.RUnlock()
-	if gw != nil && extPort > 0 {
-		delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = upnpDeletePortMapping(delCtx, gw, extPort, "TCP")
-		cancel()
-	}
+		u.mu.RLock()
+		gw := u.gw
+		extPort := u.extPort
+		u.mu.RUnlock()
+		if gw != nil && extPort > 0 {
+			delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = upnpDeletePortMapping(delCtx, gw, extPort, "TCP")
+			cancel()
+		}
+	})
 	return nil
 }
 
@@ -205,6 +208,35 @@ func (u *UPnPMapper) run(ctx context.Context) {
 	}
 }
 
+func validateUPnPGatewayURL(rawURL string) (*url.URL, net.IP, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !strings.EqualFold(u.Scheme, "http") || u.User != nil {
+		return nil, nil, errors.New("upnp URL must use plain http without credentials")
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil, nil, errors.New("upnp URL must target a literal IPv4 gateway address")
+	}
+	v4 := ip.To4()
+	if v4 == nil || v4.IsUnspecified() || v4.IsMulticast() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() {
+		return nil, nil, errors.New("disallowed upnp gateway IPv4 address")
+	}
+	// Only permit LAN private ranges (RFC 1918), CGNAT LANs (100.64/10), or loopback (local unit tests);
+	// reject cloud metadata (169.254.169.254), Fake-IP (198.18/15), Mesh VIP (10.24/16), and public WAN IPs.
+	if (v4[0] == 10 && v4[1] == 24) || (v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) {
+		return nil, nil, errors.New("disallowed overlay/fake-ip upnp gateway address")
+	}
+	isCarrierGrade := v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	if !v4.IsPrivate() && !v4.IsLoopback() && !isCarrierGrade {
+		return nil, nil, errors.New("upnp gateway URL must reside on a local private network")
+	}
+	return u, v4, nil
+}
+
 func discoverUPnPGateway(ctx context.Context) (*upnpGateway, error) {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
@@ -237,12 +269,16 @@ func discoverUPnPGateway(ctx context.Context) (*upnpGateway, error) {
 	seenLoc := make(map[string]struct{})
 	buf := make([]byte, 4096)
 	for {
-		n, _, err := conn.ReadFromUDP(buf)
+		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			break
 		}
 		loc := parseSSDPLocation(buf[:n])
 		if loc == "" {
+			continue
+		}
+		_, locIP, uerr := validateUPnPGatewayURL(loc)
+		if uerr != nil || src == nil || src.IP == nil || !locIP.Equal(src.IP.To4()) {
 			continue
 		}
 		if _, dup := seenLoc[loc]; dup {
@@ -283,6 +319,9 @@ type upnpService struct {
 }
 
 func fetchUPnPControlURL(ctx context.Context, descURL string) (*upnpGateway, error) {
+	if _, _, err := validateUPnPGatewayURL(descURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, descURL, nil)
 	if err != nil {
 		return nil, err
@@ -300,6 +339,10 @@ func fetchUPnPControlURL(ctx context.Context, descURL string) (*upnpGateway, err
 }
 
 func parseUPnPDeviceXML(descURL string, body []byte) (*upnpGateway, error) {
+	_, descIP, err := validateUPnPGatewayURL(descURL)
+	if err != nil {
+		return nil, err
+	}
 	var root upnpRootDesc
 	if err := xml.Unmarshal(body, &root); err != nil {
 		return nil, err
@@ -337,8 +380,13 @@ func parseUPnPDeviceXML(descURL string, body []byte) (*upnpGateway, error) {
 	if err != nil {
 		return nil, err
 	}
+	resolved := base.ResolveReference(ref).String()
+	_, ctrlIP, err := validateUPnPGatewayURL(resolved)
+	if err != nil || !ctrlIP.Equal(descIP) {
+		return nil, errors.New("upnp controlURL host mismatch with descriptor gateway")
+	}
 	return &upnpGateway{
-		controlURL:  base.ResolveReference(ref).String(),
+		controlURL:  resolved,
 		serviceType: strings.TrimSpace(svc.ServiceType),
 	}, nil
 }
@@ -379,9 +427,20 @@ func upnpGetExternalIP(ctx context.Context, gw *upnpGateway) (string, error) {
 }
 
 func upnpAddPortMapping(ctx context.Context, gw *upnpGateway, internalIP string, internalPort, externalPort int, proto string, leaseSec int) (int, error) {
+	ip := net.ParseIP(strings.TrimSpace(internalIP))
+	if ip == nil || ip.To4() == nil {
+		return 0, errors.New("invalid upnp internal IPv4 address")
+	}
+	if internalPort <= 0 || internalPort > 65535 || externalPort <= 0 || externalPort > 65535 {
+		return 0, errors.New("invalid upnp port range")
+	}
+	proto = strings.ToUpper(strings.TrimSpace(proto))
+	if proto != "TCP" && proto != "UDP" {
+		return 0, errors.New("invalid upnp protocol")
+	}
 	inner := fmt.Sprintf(
 		"<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>%s</NewProtocol><NewInternalPort>%d</NewInternalPort><NewInternalClient>%s</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>%s</NewPortMappingDescription><NewLeaseDuration>%d</NewLeaseDuration>",
-		externalPort, proto, internalPort, internalIP, upnpMappingDesc, leaseSec,
+		externalPort, proto, internalPort, ip.To4().String(), upnpMappingDesc, leaseSec,
 	)
 	if _, err := upnpSOAPCall(ctx, gw, "AddPortMapping", inner); err != nil {
 		return 0, err
@@ -390,6 +449,13 @@ func upnpAddPortMapping(ctx context.Context, gw *upnpGateway, internalIP string,
 }
 
 func upnpDeletePortMapping(ctx context.Context, gw *upnpGateway, externalPort int, proto string) error {
+	if externalPort <= 0 || externalPort > 65535 {
+		return errors.New("invalid upnp external port")
+	}
+	proto = strings.ToUpper(strings.TrimSpace(proto))
+	if proto != "TCP" && proto != "UDP" {
+		return errors.New("invalid upnp protocol")
+	}
 	inner := fmt.Sprintf(
 		"<NewRemoteHost></NewRemoteHost><NewExternalPort>%d</NewExternalPort><NewProtocol>%s</NewProtocol>",
 		externalPort, proto,

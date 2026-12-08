@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/protocol"
+	"github.com/coder/websocket"
 )
 
 func TestValidateLoopbackUIAddr(t *testing.T) {

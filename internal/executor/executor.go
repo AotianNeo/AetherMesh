@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"aethermesh/internal/protocol"
 )
@@ -175,9 +177,76 @@ func (b *limitedBuffer) Truncated() bool {
 }
 
 func buildEnv(extra map[string]string) []string {
-	env := os.Environ()
+	base := os.Environ()
+	if len(extra) == 0 {
+		return base
+	}
+	filtered := make(map[string]string, len(extra))
+	normKeys := make(map[string]string, len(extra))
 	for k, v := range extra {
+		if k == "" || indexByte(k, '=') >= 0 || indexByte(k, 0) >= 0 || indexByte(v, 0) >= 0 {
+			continue
+		}
+		nk := k
+		if runtime.GOOS == "windows" {
+			nk = asciiLower(k)
+		}
+		normKeys[nk] = k
+		filtered[k] = v
+	}
+	if len(filtered) == 0 {
+		return base
+	}
+	env := make([]string, 0, len(base)+len(filtered))
+	for _, entry := range base {
+		eq := indexByte(entry, '=')
+		if eq > 0 {
+			ek := entry[:eq]
+			if runtime.GOOS == "windows" {
+				ek = asciiLower(ek)
+			}
+			if _, overridden := normKeys[ek]; overridden {
+				continue
+			}
+		}
+		env = append(env, entry)
+	}
+	for k, v := range filtered {
 		env = append(env, k+"="+v)
 	}
 	return env
+}
+
+func indexByte(s string, c byte) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func encodePowerShellCommand(script string) string {
+	// Force UTF-8 on stdin/stdout/stderr and pipeline output so AI Agents never hit GBK mojibake.
+	preamble := "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+		"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+		"$OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n"
+	full := preamble + script
+	u16 := utf16.Encode([]rune(full))
+	raw := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		raw[i*2] = byte(v)
+		raw[i*2+1] = byte(v >> 8)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
 }

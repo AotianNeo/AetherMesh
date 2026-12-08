@@ -106,5 +106,8 @@ echo "[6/6] Signing & verifying APK..."
   "$WORK_DIR/aligned.apk"
 "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
 
+mkdir -p "$HOME/.aethermesh/cache"
+cp -f "$OUT_APK" "$HOME/.aethermesh/cache/AetherMesh-arm64.apk"
+
 shasum -a 256 "$OUT_APK"
 ls -lh "$OUT_APK"

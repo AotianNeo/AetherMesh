@@ -4,17 +4,16 @@ package executor
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 	"syscall"
-	"unicode/utf16"
+	"time"
 
-	"golang.org/x/sys/windows"
 	"aethermesh/internal/protocol"
+	"golang.org/x/sys/windows"
 )
 
 // IsAdmin checks whether the current Windows process token is elevated.
@@ -60,21 +59,6 @@ func resolveShell(requested string) string {
 	}
 }
 
-func encodePowerShellCommand(script string) string {
-	// Force UTF-8 on stdin/stdout/stderr and pipeline output so AI Agents never hit GBK mojibake.
-	preamble := "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-		"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-		"$OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n"
-	full := preamble + script
-	u16 := utf16.Encode([]rune(full))
-	raw := make([]byte, len(u16)*2)
-	for i, v := range u16 {
-		raw[i*2] = byte(v)
-		raw[i*2+1] = byte(v >> 8)
-	}
-	return base64.StdEncoding.EncodeToString(raw)
-}
-
 func execPlatform(ctx context.Context, req protocol.ExecRequest, maxBytes int) protocol.ExecResponse {
 	shell := resolveShell(req.Shell)
 	cwd := req.Cwd
@@ -96,7 +80,8 @@ func execPlatform(ctx context.Context, req protocol.ExecRequest, maxBytes int) p
 	cmd.Dir = cwd
 	cmd.Env = buildEnv(req.Env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true,
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 	}
 
 	stdoutBuf := newLimitedBuffer(maxBytes)
@@ -124,8 +109,14 @@ func execPlatform(ctx context.Context, req protocol.ExecRequest, maxBytes int) p
 	case waitErr = <-waitDone:
 	case <-ctx.Done():
 		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		killProcessTreeWindows(cmd.Process.Pid)
-		waitErr = <-waitDone
+		if cmd.Process != nil {
+			stopProcessTreeWindows(cmd.Process)
+		}
+		select {
+		case waitErr = <-waitDone:
+		case <-time.After(2 * time.Second):
+			waitErr = ctx.Err()
+		}
 	}
 
 	exitCode := 0
@@ -149,8 +140,17 @@ func execPlatform(ctx context.Context, req protocol.ExecRequest, maxBytes int) p
 	}
 }
 
-func killProcessTreeWindows(pid int) {
-	kill := exec.Command("taskkill.exe", "/F", "/T", "/PID", fmt.Sprintf("%d", pid))
-	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = kill.Run()
+func stopProcessTreeWindows(proc *os.Process) {
+	if proc == nil || proc.Pid <= 0 {
+		return
+	}
+	tctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c := exec.CommandContext(tctx, "taskkill.exe", "/F", "/T", "/PID", fmt.Sprintf("%d", proc.Pid))
+	c.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000,
+	}
+	_ = c.Run()
+	_ = proc.Kill()
 }

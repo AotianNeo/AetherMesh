@@ -78,13 +78,13 @@ type dhtChannel struct {
 
 	explicitBootstrap string
 
-	mu              sync.RWMutex
-	routingNodes    map[string]dhtNode
-	discovered      map[string]*net.UDPAddr
-	tokens          map[string][]byte
-	lastAnnounceEnc []byte
-	lastCacheSave   time.Time
-	refreshing      atomic.Bool
+	mu            sync.RWMutex
+	routingNodes  map[string]dhtNode
+	discovered    map[string]*net.UDPAddr
+	tokens        map[string][]byte
+	lastAnnounce  *Message
+	lastCacheSave time.Time
+	refreshing    atomic.Bool
 }
 
 func dhtInfoHash(room, token, dateUTC string) [20]byte {
@@ -493,7 +493,9 @@ func (d *dhtChannel) Send(ctx context.Context, msg Message) error {
 
 	d.mu.Lock()
 	if msg.Type == "announce" {
-		d.lastAnnounceEnc = []byte(wrapped)
+		cp := msg
+		cp.Timestamp = 0
+		d.lastAnnounce = &cp
 	}
 	targets := make([]peerTarget, 0, len(d.discovered))
 	for k, ua := range d.discovered {
@@ -772,10 +774,16 @@ func (d *dhtChannel) handlePacket(raw []byte, remote *net.UDPAddr) {
 		if nodes6Str, ok := r["nodes6"].(string); ok {
 			d.ingestCompactNodes([]byte(nodes6Str), 38, 16)
 		}
-		if tok, ok := r["token"].(string); ok && len(tok) > 0 {
+		if tok, ok := r["token"].(string); ok && len(tok) > 0 && len(tok) <= 256 {
 			tokCopy := []byte(tok)
-			if remote != nil {
+			if remote != nil && isUsablePublicDHTIP(remote.IP, d.explicitBootstrap != "") {
 				d.mu.Lock()
+				if _, exists := d.tokens[remote.String()]; !exists && len(d.tokens) >= 512 {
+					for k := range d.tokens {
+						delete(d.tokens, k)
+						break
+					}
+				}
 				d.tokens[remote.String()] = tokCopy
 				d.mu.Unlock()
 			}
@@ -814,23 +822,37 @@ func (d *dhtChannel) announceToNode(remote *net.UDPAddr, token []byte) {
 }
 
 func (d *dhtChannel) registerPeer(ua *net.UDPAddr) {
-	if ua == nil || ua.Port <= 0 {
+	if ua == nil || ua.Port <= 0 || ua.Port > 65535 {
+		return
+	}
+	if !isUsablePublicDHTIP(ua.IP, d.explicitBootstrap != "") {
 		return
 	}
 	key := ua.String()
 	d.mu.Lock()
 	_, exists := d.discovered[key]
+	if !exists && len(d.discovered) >= 512 {
+		d.mu.Unlock()
+		return
+	}
 	d.discovered[key] = ua
-	annEnc := d.lastAnnounceEnc
+	var annCopy *Message
+	if !exists && d.lastAnnounce != nil {
+		cp := *d.lastAnnounce
+		annCopy = &cp
+	}
 	var tok []byte
 	if t := d.tokens[key]; len(t) > 0 {
 		tok = append([]byte(nil), t...)
 	}
 	d.mu.Unlock()
 
-	if !exists && len(annEnc) > 0 {
-		pkt := d.buildPutPacket(string(annEnc), tok)
-		d.writeUDP(pkt, ua)
+	if !exists && annCopy != nil && d.codec != nil {
+		if enc, err := d.codec.encode(*annCopy); err == nil {
+			wrapped := base64.RawStdEncoding.EncodeToString(enc)
+			pkt := d.buildPutPacket(wrapped, tok)
+			d.writeUDP(pkt, ua)
+		}
 	}
 }
 
@@ -966,17 +988,30 @@ func writeBencode(buf *bytes.Buffer, v any) {
 	}
 }
 
+const maxBencodeDepth = 16
+
 func bencodeDecode(data []byte) (any, int, error) {
+	return bencodeDecodeDepth(data, 0)
+}
+
+func bencodeDecodeDepth(data []byte, depth int) (any, int, error) {
 	if len(data) == 0 {
 		return nil, 0, errors.New("empty bencode")
+	}
+	if depth > maxBencodeDepth {
+		return nil, 0, errors.New("bencode max nesting depth exceeded")
 	}
 	switch data[0] {
 	case 'i':
 		end := bytes.IndexByte(data[1:], 'e')
-		if end < 0 {
-			return nil, 0, errors.New("unterminated bencode int")
+		if end <= 0 || end > 20 {
+			return nil, 0, errors.New("invalid or unterminated bencode int")
 		}
-		n, err := strconv.ParseInt(string(data[1:1+end]), 10, 64)
+		numBytes := data[1 : 1+end]
+		if (len(numBytes) > 1 && numBytes[0] == '0') || (len(numBytes) >= 2 && numBytes[0] == '-' && numBytes[1] == '0') {
+			return nil, 0, errors.New("invalid leading zero in bencode int")
+		}
+		n, err := strconv.ParseInt(string(numBytes), 10, 64)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -985,7 +1020,7 @@ func bencodeDecode(data []byte) (any, int, error) {
 		var list []any
 		pos := 1
 		for pos < len(data) && data[pos] != 'e' {
-			item, n, err := bencodeDecode(data[pos:])
+			item, n, err := bencodeDecodeDepth(data[pos:], depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1000,7 +1035,7 @@ func bencodeDecode(data []byte) (any, int, error) {
 		m := make(map[string]any)
 		pos := 1
 		for pos < len(data) && data[pos] != 'e' {
-			kRaw, kn, err := bencodeDecode(data[pos:])
+			kRaw, kn, err := bencodeDecodeDepth(data[pos:], depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1009,7 +1044,7 @@ func bencodeDecode(data []byte) (any, int, error) {
 				return nil, 0, errors.New("non-string bencode dict key")
 			}
 			pos += kn
-			v, vn, err := bencodeDecode(data[pos:])
+			v, vn, err := bencodeDecodeDepth(data[pos:], depth+1)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1025,8 +1060,11 @@ func bencodeDecode(data []byte) (any, int, error) {
 			return nil, 0, fmt.Errorf("invalid bencode prefix %q", data[0])
 		}
 		colon := bytes.IndexByte(data, ':')
-		if colon < 0 {
-			return nil, 0, errors.New("missing bencode string colon")
+		if colon <= 0 || colon > 10 {
+			return nil, 0, errors.New("missing or oversized bencode string colon")
+		}
+		if colon > 1 && data[0] == '0' {
+			return nil, 0, errors.New("leading zero in bencode string length")
 		}
 		l, err := strconv.Atoi(string(data[:colon]))
 		if err != nil || l < 0 || colon+1+l > len(data) {

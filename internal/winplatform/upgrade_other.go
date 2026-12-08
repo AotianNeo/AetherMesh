@@ -4,13 +4,6 @@ package winplatform
 
 import "errors"
 
-type UpgradeStageOptions struct {
-	NewBinaryPath string
-	ExpectedSHA   string
-	ManifestPath  string
-	PubKeyHex     string
-}
-
 func VerifyUpgradeBinary(_ UpgradeStageOptions) error {
 	return errors.New("self-upgrade binary verification is only supported on Windows hosts")
 }

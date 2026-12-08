@@ -22,6 +22,12 @@ func (m *Manager) Start(_ string, _ protocol.DesktopStartRequest) (protocol.Desk
 func (m *Manager) Stop(_ string) {}
 func (m *Manager) Close()        {}
 
+func (m *Manager) SubscribeBinary(_, _ string) (<-chan []byte, func(), error) {
+	return nil, nil, errors.New("desktop stream disabled in this build")
+}
+
+func (m *Manager) RequestKeyframe() {}
+
 func (m *Manager) InjectInput(_ protocol.DesktopInputEvent) error {
 	return errors.New("desktop input disabled in this build")
 }

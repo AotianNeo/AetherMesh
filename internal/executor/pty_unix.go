@@ -18,8 +18,12 @@ import (
 )
 
 type unixPTYHandle struct {
-	cmd  *exec.Cmd
-	ptmx *os.File
+	cmd      *exec.Cmd
+	ptmx     *os.File
+	once     sync.Once
+	closeErr error
+	mu       sync.Mutex
+	reaped   bool
 }
 
 func (u *unixPTYHandle) Read(p []byte) (int, error)  { return u.ptmx.Read(p) }
@@ -28,13 +32,22 @@ func (u *unixPTYHandle) Resize(cols, rows int) error {
 	return pty.Setsize(u.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
 }
 func (u *unixPTYHandle) Close() error {
-	if u.cmd.Process != nil {
-		_ = syscall.Kill(-u.cmd.Process.Pid, syscall.SIGKILL)
-	}
-	return u.ptmx.Close()
+	u.once.Do(func() {
+		u.mu.Lock()
+		alreadyReaped := u.reaped
+		u.mu.Unlock()
+		if !alreadyReaped && u.cmd != nil && u.cmd.Process != nil {
+			_ = syscall.Kill(-u.cmd.Process.Pid, syscall.SIGKILL)
+		}
+		u.closeErr = u.ptmx.Close()
+	})
+	return u.closeErr
 }
 func (u *unixPTYHandle) Wait(_ context.Context) (int, error) {
 	err := u.cmd.Wait()
+	u.mu.Lock()
+	u.reaped = true
+	u.mu.Unlock()
 	if err == nil {
 		return 0, nil
 	}

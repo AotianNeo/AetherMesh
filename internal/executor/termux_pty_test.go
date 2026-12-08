@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
 	"aethermesh/internal/protocol"
+	"golang.org/x/crypto/ssh"
 )
 
 func startMockTermuxSSHD(t *testing.T, authorizedPub string) (addr string, resizeCh chan [2]int, cleanup func()) {

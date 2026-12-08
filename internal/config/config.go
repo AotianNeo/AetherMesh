@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -144,6 +145,15 @@ func GeneratePairCode() (PairCode, error) {
 	}, nil
 }
 
+func hasSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // ParsePairCode parses a wina-<room>-<token> string.
 func ParsePairCode(raw string) (PairCode, error) {
 	raw = strings.TrimSpace(raw)
@@ -153,6 +163,9 @@ func ParsePairCode(raw string) (PairCode, error) {
 	}
 	if len(parts[1]) < 4 || len(parts[2]) < MinNetworkKeyLength {
 		return PairCode{}, fmt.Errorf("pair code room too short or token under %d chars", MinNetworkKeyLength)
+	}
+	if hasSpaceOrControl(parts[1]) || hasSpaceOrControl(parts[2]) {
+		return PairCode{}, fmt.Errorf("pair code must not contain whitespace or control characters")
 	}
 	return PairCode{
 		Room:  parts[1],
@@ -204,10 +217,22 @@ type HostConfig struct {
 	MeshRoom        string            `json:"mesh_room,omitempty"`
 	MeshToken       string            `json:"mesh_token,omitempty"`
 	MeshName        string            `json:"mesh_name,omitempty"`
-	SignalURL      string   `json:"signal_url,omitempty"`
-	SignalURLs     []string `json:"signal_urls,omitempty"`
-	BootstrapAddrs []string `json:"bootstrap_addrs,omitempty"`
-	STUNServers    []string `json:"stun_servers,omitempty"`
+	SignalURL       string            `json:"signal_url,omitempty"`
+	SignalURLs      []string          `json:"signal_urls,omitempty"`
+	BootstrapAddrs  []string          `json:"bootstrap_addrs,omitempty"`
+	STUNServers     []string          `json:"stun_servers,omitempty"`
+}
+
+func allMemURLs(urls []string) bool {
+	if len(urls) == 0 {
+		return false
+	}
+	for _, u := range urls {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "mem://") {
+			return false
+		}
+	}
+	return true
 }
 
 // EffectiveSignalURLs returns the deduplicated ordered list of active signaling channels.
@@ -218,20 +243,32 @@ func (c HostConfig) EffectiveSignalURLs() []string {
 	if len(c.SignalURLs) > 0 {
 		primary = append(primary, c.SignalURLs...)
 	}
-	if c.SignalURL != "" {
+	if c.SignalURL != "" && len(c.SignalURLs) < 2 {
 		primary = append([]string{c.SignalURL}, primary...)
 	}
+	primary = MergeSignalURLs(primary)
+
 	var out []string
 	if len(primary) == 0 {
 		out = MergeSignalURLs(DefaultSignalURLs)
-	} else if len(c.SignalURLs) >= 2 {
-		// If user explicitly listed multiple channels in SignalURLs, honor them exactly;
-		// if only 1 channel is configured, append built-in redundant brokers automatically.
-		out = MergeSignalURLs(primary)
+	} else if len(c.SignalURLs) >= 2 || allMemURLs(primary) {
+		// If user explicitly listed multiple channels in SignalURLs (or is using an
+		// isolated in-memory test bus), honor them without appending global brokers.
+		out = primary
 	} else {
 		out = MergeSignalURLs(primary, DefaultSignalURLs)
 	}
-	return FilterSignalURLs(out, false)
+	out = FilterSignalURLs(out, false)
+	if EnvNoLAN() {
+		var noLAN []string
+		for _, u := range out {
+			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "lan://") {
+				noLAN = append(noLAN, u)
+			}
+		}
+		out = noLAN
+	}
+	return out
 }
 
 func (c HostConfig) PairCode() PairCode {
@@ -275,10 +312,14 @@ func LoadOrCreateHostConfig(path string) (HostConfig, error) {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return HostConfig{}, fmt.Errorf("parse config %s: %w", path, err)
 		}
-		if cfg.SignalURL == "" {
-			cfg.SignalURL = DefaultDHTSignal
+		if strings.TrimSpace(cfg.SignalURL) == "" {
+			if merged := MergeSignalURLs(cfg.SignalURLs); len(merged) > 0 {
+				cfg.SignalURL = merged[0]
+			} else {
+				cfg.SignalURL = DefaultDHTSignal
+			}
 		}
-		if cfg.Room == "" || cfg.Token == "" {
+		if strings.TrimSpace(cfg.Room) == "" || strings.TrimSpace(cfg.Token) == "" {
 			code, err := GeneratePairCode()
 			if err != nil {
 				return HostConfig{}, err
@@ -311,20 +352,59 @@ func LoadOrCreateHostConfig(path string) (HostConfig, error) {
 	return cfg, nil
 }
 
-// SaveHostConfig persists HostConfig with restricted permissions.
+// SaveHostConfig persists HostConfig atomically with restricted 0600 permissions.
 func SaveHostConfig(path string, cfg HostConfig) error {
 	if path == "" {
 		path = DefaultConfigPath()
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	dirPerm := os.FileMode(0o700)
+	if runtime.GOOS == "windows" {
+		dirPerm = 0o755
+	}
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config %s: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o600); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chmod temp config %s: %w", path, err)
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync config %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("commit config %s: %w", path, err)
+	}
+	cleanupTmp = false
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(path, 0o600)
 	}
 	return nil
 }

@@ -25,8 +25,9 @@ type Manager struct {
 	bySource map[string]string
 	lastList []string
 
-	natter *Natter
+	natter      *Natter
 	closeExtras func()
+	closeOnce   sync.Once
 }
 
 // StartManager launches enabled NAT exposure workers and invokes cfg.OnUpdate
@@ -108,12 +109,14 @@ func (m *Manager) Close() error {
 	if m == nil {
 		return nil
 	}
-	if m.natter != nil {
-		_ = m.natter.Close()
-	}
-	if m.closeExtras != nil {
-		m.closeExtras()
-	}
+	m.closeOnce.Do(func() {
+		if m.natter != nil {
+			_ = m.natter.Close()
+		}
+		if m.closeExtras != nil {
+			m.closeExtras()
+		}
+	})
 	return nil
 }
 

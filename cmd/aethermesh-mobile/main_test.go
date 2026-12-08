@@ -139,3 +139,42 @@ func TestMobileSessionAccountLifecycleAndVPN(t *testing.T) {
 		t.Fatalf("expected 400 when adding self Account ID, got %d", code)
 	}
 }
+
+func TestMobileCLIFlagsAndPTYValidation(t *testing.T) {
+	// Default flags use 127.0.0.1:18089.
+	defFlags, err := parseMobileMainFlags(nil)
+	if err != nil || defFlags.ListenAddr != "127.0.0.1:18089" {
+		t.Fatalf("unexpected default mobile flags: %+v err=%v", defFlags, err)
+	}
+
+	// Explicit IPv6 loopback and localhost succeed.
+	v6Flags, err := parseMobileMainFlags([]string{"--listen", "[::1]:0", "--data-dir", "/tmp/am-mob", "--dns", "1.1.1.1", "--token", "tok123"})
+	if err != nil || v6Flags.ListenAddr != "[::1]:0" || v6Flags.Token != "tok123" {
+		t.Fatalf("unexpected custom mobile flags: %+v err=%v", v6Flags, err)
+	}
+
+	// Non-loopback listen addresses, invalid ports, unknown flags, and positional args MUST fail.
+	for _, badArgs := range [][]string{
+		{"--listen", "0.0.0.0:18089"},
+		{"--listen", ":18089"},
+		{"--listen", "192.168.1.50:18089"},
+		{"--listen", "127.0.0.1:99999"},
+		{"--unknown-flag"},
+		{"unexpected-positional"},
+	} {
+		if _, err := parseMobileMainFlags(badArgs); err == nil {
+			t.Fatalf("expected parseMobileMainFlags(%v) to fail", badArgs)
+		}
+	}
+
+	// runMobilePTYDaemonErr rejects invalid dimensions and unknown flags.
+	if err := runMobilePTYDaemonErr([]string{"--cols", "0"}); err == nil {
+		t.Fatal("expected runMobilePTYDaemonErr(--cols 0) to fail")
+	}
+	if err := runMobilePTYDaemonErr([]string{"--rows", "-5"}); err == nil {
+		t.Fatal("expected runMobilePTYDaemonErr(--rows -5) to fail")
+	}
+	if err := runMobilePTYDaemonErr([]string{"--bad-flag"}); err == nil {
+		t.Fatal("expected runMobilePTYDaemonErr(--bad-flag) to fail")
+	}
+}

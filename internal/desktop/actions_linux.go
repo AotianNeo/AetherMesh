@@ -47,7 +47,9 @@ func runPlatformAction(req protocol.DesktopActionRequest) (protocol.DesktopActio
 	case "task_manager":
 		for _, bin := range []string{"gnome-system-monitor", "plasma-systemmonitor", "xfce4-taskmanager", "ksysguard", "lxtask"} {
 			if _, err := exec.LookPath(bin); err == nil {
-				if err := exec.Command(bin).Start(); err == nil {
+				cmd := exec.Command(bin)
+				if err := cmd.Start(); err == nil {
+					go func() { _ = cmd.Wait() }()
 					return protocol.DesktopActionResponse{OK: true, Message: bin + " opened"}, nil
 				}
 			}

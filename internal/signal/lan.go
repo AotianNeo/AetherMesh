@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"strconv"
@@ -195,8 +196,9 @@ func decodeDNSName(pkt []byte, offset int) (string, int, bool) {
 	cur := offset
 	jumped := false
 	nextOffset := 0
+	totalLen := 0
 	for steps := 0; steps < 64; steps++ {
-		if cur >= len(pkt) {
+		if cur < 0 || cur >= len(pkt) {
 			return "", 0, false
 		}
 		l := int(pkt[cur])
@@ -211,6 +213,10 @@ func decodeDNSName(pkt []byte, offset int) (string, int, bool) {
 				return "", 0, false
 			}
 			ptr := ((l & 0x3F) << 8) | int(pkt[cur+1])
+			// RFC 1035 compression pointers must point strictly backward past the 12-byte header.
+			if ptr < 12 || ptr >= cur {
+				return "", 0, false
+			}
 			if !jumped {
 				nextOffset = cur + 2
 				jumped = true
@@ -218,7 +224,11 @@ func decodeDNSName(pkt []byte, offset int) (string, int, bool) {
 			cur = ptr
 			continue
 		}
-		if l > 63 || cur+1+l > len(pkt) {
+		if (l&0xC0) != 0 || l > 63 || cur+1+l > len(pkt) {
+			return "", 0, false
+		}
+		totalLen += l + 1
+		if totalLen > 255 {
 			return "", 0, false
 		}
 		labels = append(labels, string(pkt[cur+1:cur+1+l]))
@@ -353,6 +363,9 @@ func parseMDNSBeacon(pkt []byte) (port uint16, rpBA, rpHA string, ok bool) {
 		return 0, "", "", false
 	}
 	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
+	if qdCount > 16 {
+		return 0, "", "", false
+	}
 	anCount := int(binary.BigEndian.Uint16(pkt[6:8]))
 	nsCount := int(binary.BigEndian.Uint16(pkt[8:10]))
 	arCount := int(binary.BigEndian.Uint16(pkt[10:12]))
@@ -415,6 +428,9 @@ func parseMDNSBeacon(pkt []byte) (port uint16, rpBA, rpHA string, ok bool) {
 }
 
 func sealLANUnicast(key []byte, aad []byte, env lanUnicastEnvelope) ([]byte, error) {
+	if env.M.Timestamp == 0 {
+		env.M.Timestamp = time.Now().Unix()
+	}
 	plainJSON, err := json.Marshal(env)
 	if err != nil {
 		return nil, err
@@ -476,6 +492,9 @@ func openLANUnicast(key []byte, aad []byte, pkt []byte) (lanUnicastEnvelope, err
 	}
 	if err := json.Unmarshal(plain[2:2+msgLen], &env); err != nil {
 		return env, err
+	}
+	if env.M.Timestamp <= 0 || math.Abs(float64(time.Now().Unix()-env.M.Timestamp)) > signalSkewWindowSeconds {
+		return env, errors.New("stale lan unicast timestamp")
 	}
 	return env, nil
 }
@@ -809,9 +828,6 @@ func (l *lanChannel) readUnicastLoop() {
 			return
 		}
 		pkt := buf[:n]
-		if l.isDuplicate(pkt) {
-			continue
-		}
 		env, err := openLANUnicast(l.codec.key, []byte(l.codec.topic), pkt)
 		if err != nil {
 			// Accept unicast mDNS discovery probes on the unicast socket (used across loopback & QEMU SLIRP).
@@ -828,7 +844,7 @@ func (l *lanChannel) readUnicastLoop() {
 			}
 			continue
 		}
-		if env.S == l.codec.senderID {
+		if env.S == l.codec.senderID || l.isDuplicate(pkt) {
 			continue
 		}
 		// Reverse peer learning: even if multicast was dropped one-way,
@@ -846,19 +862,34 @@ func (l *lanChannel) readUnicastLoop() {
 }
 
 func (l *lanChannel) isDuplicate(pkt []byte) bool {
+	const lanReplayTTL = 200 * time.Second
+	const lanReplayMax = 2048
+
 	sum := sha256.Sum256(pkt)
-	key := hex.EncodeToString(sum[:12])
+	key := hex.EncodeToString(sum[:16])
 	now := time.Now()
 
 	l.dedupMu.Lock()
 	defer l.dedupMu.Unlock()
-	for k, ts := range l.seen {
-		if now.Sub(ts) > 5*time.Second {
-			delete(l.seen, k)
-		}
-	}
-	if _, exists := l.seen[key]; exists {
+	if ts, exists := l.seen[key]; exists && now.Sub(ts) <= lanReplayTTL {
 		return true
+	}
+	if len(l.seen) >= 256 {
+		for k, ts := range l.seen {
+			if now.Sub(ts) > lanReplayTTL {
+				delete(l.seen, k)
+			}
+		}
+		if len(l.seen) >= lanReplayMax {
+			evicted := 0
+			for k := range l.seen {
+				delete(l.seen, k)
+				evicted++
+				if evicted >= lanReplayMax/2 {
+					break
+				}
+			}
+		}
 	}
 	l.seen[key] = now
 	return false

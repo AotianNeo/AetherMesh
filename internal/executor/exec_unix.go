@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"aethermesh/internal/protocol"
 )
@@ -180,8 +181,13 @@ func execPlatform(ctx context.Context, req protocol.ExecRequest, maxBytes int) p
 		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Process.Kill()
 		}
-		waitErr = <-waitDone
+		select {
+		case waitErr = <-waitDone:
+		case <-time.After(2 * time.Second):
+			waitErr = ctx.Err()
+		}
 	}
 
 	exitCode := 0

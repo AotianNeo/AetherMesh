@@ -24,11 +24,11 @@ type stubPeerResolver struct {
 	peers  []mesh.PeerInfo
 }
 
-func (s *stubPeerResolver) NodeID() string                                          { return s.nodeID }
-func (s *stubPeerResolver) VirtualIP() string                                       { return s.vip }
-func (s *stubPeerResolver) Peers() []mesh.PeerInfo                                  { return s.peers }
-func (s *stubPeerResolver) SendIPPacket(context.Context, string, []byte) error      { return nil }
-func (s *stubPeerResolver) SetIPHandler(func(string, []byte))                       {}
+func (s *stubPeerResolver) NodeID() string                                     { return s.nodeID }
+func (s *stubPeerResolver) VirtualIP() string                                  { return s.vip }
+func (s *stubPeerResolver) Peers() []mesh.PeerInfo                             { return s.peers }
+func (s *stubPeerResolver) SendIPPacket(context.Context, string, []byte) error { return nil }
+func (s *stubPeerResolver) SetIPHandler(func(string, []byte))                  {}
 func (s *stubPeerResolver) DialTCP(context.Context, string, string) (io.ReadWriteCloser, error) {
 	return nil, io.EOF
 }

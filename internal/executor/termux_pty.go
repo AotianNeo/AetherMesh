@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/ssh"
 	"aethermesh/internal/protocol"
+	"golang.org/x/crypto/ssh"
 )
 
 const (
@@ -228,15 +228,25 @@ func EnsureTermuxSSHKey(dir string) (string, ssh.Signer, error) {
 	return pubLine, signer, nil
 }
 
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // BuildTermuxSetupCommand constructs an idempotent single-line Termux bootstrap command.
 func BuildTermuxSetupCommand(pubKeyLine string) string {
-	pub := strings.TrimSpace(pubKeyLine)
+	pub := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return -1
+		}
+		return r
+	}, pubKeyLine))
 	if pub == "" {
 		return "pkg install -y openssh && sshd"
 	}
+	q := posixSingleQuote(pub)
 	return fmt.Sprintf(
-		"pkg install -y openssh && mkdir -p ~/.ssh ~/.termux && chmod 700 ~/.ssh && (grep -qF '%s' ~/.ssh/authorized_keys 2>/dev/null || printf '%%s\\n' '%s' >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys && (grep -q '^allow-external-apps *= *true' ~/.termux/termux.properties 2>/dev/null || printf '\\nallow-external-apps = true\\n' >> ~/.termux/termux.properties) && (pgrep -x sshd >/dev/null || sshd) && echo 'AetherMesh Termux Shell 已就绪'",
-		pub, pub,
+		"pkg install -y openssh && mkdir -p ~/.ssh ~/.termux && chmod 700 ~/.ssh && (grep -qF -- %s ~/.ssh/authorized_keys 2>/dev/null || printf '%%s\\n' %s >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys && (grep -q '^allow-external-apps *= *true' ~/.termux/termux.properties 2>/dev/null || printf '\\nallow-external-apps = true\\n' >> ~/.termux/termux.properties) && (pgrep -x sshd >/dev/null || sshd) && echo 'AetherMesh Termux Shell 已就绪'",
+		q, q,
 	)
 }
 
@@ -549,8 +559,8 @@ func execViaTermuxSSH(ctx context.Context, dir string, req protocol.ExecRequest,
 	sess.Stderr = stderrBuf
 
 	cmdStr := fmt.Sprintf("export PATH=%s/bin:$PATH; %s", defaultTermuxPrefix, req.Command)
-	if cwd := strings.TrimSpace(req.Cwd); cwd != "" && cwd != "/" && !strings.Contains(cwd, "net.aethermesh.mobile") {
-		cmdStr = fmt.Sprintf("cd %q 2>/dev/null || true; %s", cwd, cmdStr)
+	if cwd := strings.TrimSpace(req.Cwd); cwd != "" && cwd != "/" && !strings.Contains(cwd, "net.aethermesh.mobile") && !strings.ContainsAny(cwd, "\r\n\x00") {
+		cmdStr = fmt.Sprintf("cd -- %s 2>/dev/null || true; %s", posixSingleQuote(cwd), cmdStr)
 	}
 
 	done := make(chan error, 1)
@@ -609,7 +619,7 @@ func (p *prefixedPTYHandle) Read(buf []byte) (int, error) {
 	return p.inner.Read(buf)
 }
 
-func (p *prefixedPTYHandle) Write(buf []byte) (int, error)          { return p.inner.Write(buf) }
-func (p *prefixedPTYHandle) Resize(cols, rows int) error            { return p.inner.Resize(cols, rows) }
-func (p *prefixedPTYHandle) Close() error                           { return p.inner.Close() }
-func (p *prefixedPTYHandle) Wait(ctx context.Context) (int, error)  { return p.inner.Wait(ctx) }
+func (p *prefixedPTYHandle) Write(buf []byte) (int, error)         { return p.inner.Write(buf) }
+func (p *prefixedPTYHandle) Resize(cols, rows int) error           { return p.inner.Resize(cols, rows) }
+func (p *prefixedPTYHandle) Close() error                          { return p.inner.Close() }
+func (p *prefixedPTYHandle) Wait(ctx context.Context) (int, error) { return p.inner.Wait(ctx) }

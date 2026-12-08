@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"syscall"
 
 	"aethermesh/internal/protocol"
 )
@@ -27,16 +28,20 @@ func runPlatformAction(req protocol.DesktopActionRequest) (protocol.DesktopActio
 		return protocol.DesktopActionResponse{OK: true, Message: "show desktop triggered"}, nil
 
 	case "task_manager":
-		if err := exec.Command("taskmgr.exe").Start(); err != nil {
+		cmd := exec.Command("taskmgr.exe")
+		if err := cmd.Start(); err != nil {
 			return protocol.DesktopActionResponse{}, fmt.Errorf("start taskmgr failed: %w", err)
 		}
+		go func() { _ = cmd.Wait() }()
 		return protocol.DesktopActionResponse{OK: true, Message: "Task Manager opened"}, nil
 
 	case "reboot":
 		if !req.Confirm {
 			return protocol.DesktopActionResponse{OK: false, Message: "confirmation required"}, errors.New("confirmation required for reboot")
 		}
-		if err := exec.Command("shutdown.exe", "/r", "/t", "0").Run(); err != nil {
+		cmd := exec.Command("shutdown.exe", "/r", "/t", "0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		if err := cmd.Run(); err != nil {
 			return protocol.DesktopActionResponse{}, fmt.Errorf("reboot failed: %w", err)
 		}
 		return protocol.DesktopActionResponse{OK: true, Message: "rebooting"}, nil
@@ -45,7 +50,9 @@ func runPlatformAction(req protocol.DesktopActionRequest) (protocol.DesktopActio
 		if !req.Confirm {
 			return protocol.DesktopActionResponse{OK: false, Message: "confirmation required"}, errors.New("confirmation required for shutdown")
 		}
-		if err := exec.Command("shutdown.exe", "/s", "/t", "0").Run(); err != nil {
+		cmd := exec.Command("shutdown.exe", "/s", "/t", "0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		if err := cmd.Run(); err != nil {
 			return protocol.DesktopActionResponse{}, fmt.Errorf("shutdown failed: %w", err)
 		}
 		return protocol.DesktopActionResponse{OK: true, Message: "shutting down"}, nil

@@ -23,9 +23,8 @@ if [ "$EMBED_LOCAL" = "1" ]; then
   set +a
 fi
 
-if [ ! -f "$ROOT/dist/windows-amd64/aethermesh-gui.exe" ]; then
-  (cd "$ROOT" && make gui-windows)
-fi
+(cd "$ROOT" && go run "$ROOT/scripts/gen_winres.go")
+(cd "$ROOT" && make gui-windows)
 
 rm -rf "$PAYLOAD_DIR"
 mkdir -p "$PAYLOAD_DIR"

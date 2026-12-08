@@ -185,6 +185,13 @@ func postTextCG(text string) error {
 }
 
 func injectPlatformInput(ev protocol.DesktopInputEvent) error {
+	// If running as a normal GUI user without Accessibility permission, trigger the official
+	// macOS Accessibility prompt once and return a clear error instead of spawning doomed JXA scripts.
+	if os.Geteuid() != 0 {
+		if err := ensureDarwinAccessibilityPermission(); err != nil {
+			return err
+		}
+	}
 	// If running as root LaunchDaemon without direct Session-0 GUI access, bridge via launchctl asuser.
 	if C.cgDirectProbe() == 0 {
 		return injectJXAInput(ev)

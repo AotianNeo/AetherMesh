@@ -21,6 +21,9 @@ var DefaultSTUNServers = []string{
 // pickRandomSTUNServers selects up to n distinct STUN servers at random without
 // mutating the input slice so each connection does not probe all vendors at once.
 func pickRandomSTUNServers(pool []string, n int) []string {
+	if n <= 0 || len(pool) == 0 {
+		return nil
+	}
 	if len(pool) <= n {
 		out := make([]string, len(pool))
 		copy(out, pool)
@@ -94,10 +97,13 @@ func parseSTUNBindingResponse(raw []byte) (txID [12]byte, ip net.IP, port uint16
 		return txID, nil, 0, false
 	}
 	msgLen := int(binary.BigEndian.Uint16(raw[2:4]))
-	if 20+msgLen > len(raw) {
+	if msgLen < 0 || msgLen%4 != 0 || 20+msgLen > len(raw) {
 		return txID, nil, 0, false
 	}
 	copy(txID[:], raw[8:20])
+
+	var fallbackIP net.IP
+	var fallbackPort uint16
 
 	attrs := raw[20 : 20+msgLen]
 	off := 0
@@ -112,36 +118,60 @@ func parseSTUNBindingResponse(raw []byte) (txID [12]byte, ip net.IP, port uint16
 		off += (attrLen + 3) &^ 3
 
 		switch attrType {
-		case 0x0020: // XOR-MAPPED-ADDRESS
+		case 0x0020: // XOR-MAPPED-ADDRESS (preferred over ALG-mutable MAPPED-ADDRESS)
 			if len(val) < 8 {
 				continue
 			}
 			fam := val[1]
 			p := binary.BigEndian.Uint16(val[2:4]) ^ uint16(stunMagicCookie>>16)
+			if p == 0 {
+				continue
+			}
 			if fam == 0x01 && len(val) >= 8 {
 				outIP := make(net.IP, 4)
 				for i := 0; i < 4; i++ {
 					outIP[i] = val[4+i] ^ raw[4+i]
 				}
-				return txID, outIP, p, true
+				if !outIP.IsUnspecified() {
+					return txID, outIP, p, true
+				}
 			}
 			if fam == 0x02 && len(val) >= 20 {
 				outIP := make(net.IP, 16)
 				for i := 0; i < 16; i++ {
 					outIP[i] = val[4+i] ^ raw[4+i]
 				}
-				return txID, outIP, p, true
+				if !outIP.IsUnspecified() {
+					return txID, outIP, p, true
+				}
 			}
-		case 0x0001: // MAPPED-ADDRESS
-			if len(val) < 8 {
+		case 0x0001: // MAPPED-ADDRESS fallback
+			if len(val) < 8 || fallbackIP != nil {
 				continue
 			}
 			fam := val[1]
 			p := binary.BigEndian.Uint16(val[2:4])
+			if p == 0 {
+				continue
+			}
 			if fam == 0x01 && len(val) >= 8 {
-				return txID, net.IPv4(val[4], val[5], val[6], val[7]).To4(), p, true
+				candIP := net.IPv4(val[4], val[5], val[6], val[7]).To4()
+				if !candIP.IsUnspecified() {
+					fallbackIP = candIP
+					fallbackPort = p
+				}
+			} else if fam == 0x02 && len(val) >= 20 {
+				candIP := make(net.IP, 16)
+				copy(candIP, val[4:20])
+				if !candIP.IsUnspecified() {
+					fallbackIP = candIP
+					fallbackPort = p
+				}
 			}
 		}
+	}
+	if fallbackIP != nil {
+		return txID, fallbackIP, fallbackPort, true
 	}
 	return txID, nil, 0, false
 }

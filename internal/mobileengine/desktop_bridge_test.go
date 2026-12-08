@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/protocol"
+	"github.com/coder/websocket"
 )
 
 type stubCallRecord struct {
@@ -478,15 +478,19 @@ func TestMobileDesktopWebSocketStreamInputBackpressureAndCleanup(t *testing.T) {
 		Envelope: protocol.Envelope{Method: protocol.EventPTYOutput, Params: json.RawMessage(`{}`)},
 	})
 
-	// Rapidly emit 25 frames without reading to verify bounded backpressure drops stale frames.
-	for seq := uint64(1); seq <= 25; seq++ {
+	// Rapidly emit 80 realistic-sized (~22 KiB JSON) frames without reading to verify bounded backpressure drops
+	// stale frames deterministically even under -race (exceeds loopback TCP buffer while staying under WS 32 KiB read limit).
+	const totalFrames = 80
+	dummyFrame := make([]byte, 16*1024)
+	for seq := uint64(1); seq <= totalFrames; seq++ {
+		dummyFrame[0] = byte(seq)
 		frameRaw, _ := json.Marshal(wireDesktopFrameEvent{
 			SessionID:  "sid-1",
 			Seq:        seq,
 			Width:      1280,
 			Height:     720,
 			Format:     "jpeg",
-			DataBase64: base64.StdEncoding.EncodeToString([]byte{byte(seq)}),
+			DataBase64: base64.StdEncoding.EncodeToString(dummyFrame),
 			Timestamp:  int64(1000 + seq),
 		})
 		stub.emit(mesh.Packet{
@@ -495,7 +499,7 @@ func TestMobileDesktopWebSocketStreamInputBackpressureAndCleanup(t *testing.T) {
 		})
 	}
 
-	// Drain available frames until we observe seq=25, verifying stale frames were dropped.
+	// Drain available frames until we observe seq=totalFrames, verifying stale frames were dropped.
 	var receivedSeqs []uint64
 	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer readCancel()
@@ -515,12 +519,12 @@ func TestMobileDesktopWebSocketStreamInputBackpressureAndCleanup(t *testing.T) {
 			t.Fatalf("received frame from wrong session_id=%q", got.SessionID)
 		}
 		receivedSeqs = append(receivedSeqs, got.Seq)
-		if got.Seq == 25 {
+		if got.Seq == totalFrames {
 			break
 		}
 	}
-	if len(receivedSeqs) >= 25 {
-		t.Fatalf("expected backpressure to drop old frames out of 25, got all %d: %v", len(receivedSeqs), receivedSeqs)
+	if len(receivedSeqs) >= totalFrames {
+		t.Fatalf("expected backpressure to drop old frames out of %d, got all %d: %v", totalFrames, len(receivedSeqs), receivedSeqs)
 	}
 
 	// Client sends extended DesktopInputEvent JSON -> forwarded via SendEvent.

@@ -19,8 +19,8 @@ const (
 
 // FileRead reads a file and returns its base64-encoded payload.
 func (e *Engine) FileRead(req protocol.FileReadRequest) (protocol.FileReadResponse, error) {
-	if req.Path == "" {
-		return protocol.FileReadResponse{}, errors.New("path is required")
+	if req.Path == "" || indexByte(req.Path, 0) >= 0 {
+		return protocol.FileReadResponse{}, errors.New("valid path is required")
 	}
 	maxBytes := req.MaxBytes
 	if maxBytes <= 0 {
@@ -65,8 +65,8 @@ func (e *Engine) FileRead(req protocol.FileReadRequest) (protocol.FileReadRespon
 
 // FileWrite decodes base64 content and writes it to disk.
 func (e *Engine) FileWrite(req protocol.FileWriteRequest) (protocol.FileWriteResponse, error) {
-	if req.Path == "" {
-		return protocol.FileWriteResponse{}, errors.New("path is required")
+	if req.Path == "" || indexByte(req.Path, 0) >= 0 {
+		return protocol.FileWriteResponse{}, errors.New("valid path is required")
 	}
 	raw, err := base64.StdEncoding.DecodeString(req.ContentBase64)
 	if err != nil {
@@ -103,6 +103,9 @@ func (e *Engine) FileWrite(req protocol.FileWriteRequest) (protocol.FileWriteRes
 
 // FileList lists files and subdirectories under req.Path.
 func (e *Engine) FileList(req protocol.FileListRequest) (protocol.FileListResponse, error) {
+	if indexByte(req.Path, 0) >= 0 {
+		return protocol.FileListResponse{}, errors.New("invalid path")
+	}
 	target := req.Path
 	if target == "" {
 		var err error

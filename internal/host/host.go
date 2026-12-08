@@ -36,9 +36,64 @@ type Status struct {
 // It validates and launches the detached watchdog process, returning its PID.
 type UpgradeHook func(req protocol.UpgradeRequest) (int, error)
 
+const (
+	maxPendingCandSessions = 64
+	maxPendingCandsPerSess = 64
+	pendingCandTTL         = 60 * time.Second
+	seenOfferTTL           = 5 * time.Minute
+)
+
+func shortSessionID(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
+}
+
+func allMemSignalURLs(urls []string) bool {
+	if len(urls) == 0 {
+		return false
+	}
+	for _, u := range urls {
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(u)), "mem://") {
+			return false
+		}
+	}
+	return true
+}
+
+type pendingCandEntry struct {
+	createdAt time.Time
+	cands     []string
+}
+
 type tunnelResources struct {
-	pty *executor.PTYManager
-	tcp *tunnel.TCPManager
+	pty        *executor.PTYManager
+	tcp        *tunnel.TCPManager
+	engine     *executor.Engine
+	sessMu     sync.Mutex
+	sessionIDs map[string]struct{}
+}
+
+func (r *tunnelResources) addSession(id string) {
+	if r == nil || id == "" {
+		return
+	}
+	r.sessMu.Lock()
+	if r.sessionIDs == nil {
+		r.sessionIDs = make(map[string]struct{})
+	}
+	r.sessionIDs[id] = struct{}{}
+	r.sessMu.Unlock()
+}
+
+func (r *tunnelResources) removeSession(id string) {
+	if r == nil || id == "" {
+		return
+	}
+	r.sessMu.Lock()
+	delete(r.sessionIDs, id)
+	r.sessMu.Unlock()
 }
 
 func (r *tunnelResources) closeAll() {
@@ -50,6 +105,18 @@ func (r *tunnelResources) closeAll() {
 	}
 	if r.tcp != nil {
 		r.tcp.CloseAll()
+	}
+	if r.engine != nil {
+		r.sessMu.Lock()
+		ids := make([]string, 0, len(r.sessionIDs))
+		for id := range r.sessionIDs {
+			ids = append(ids, id)
+		}
+		r.sessionIDs = nil
+		r.sessMu.Unlock()
+		for _, id := range ids {
+			r.engine.SessionClose(id)
+		}
 	}
 }
 
@@ -84,17 +151,22 @@ func NewService(cfg config.HostConfig, onStatus func(Status)) *Service {
 
 // SetUpgradeSupport wires the optional health-probe file and multi-process upgrade hooks.
 func (s *Service) SetUpgradeSupport(healthFile string, hook UpgradeHook, onRequestExit func()) {
+	s.mu.Lock()
 	s.healthFile = healthFile
 	s.onUpgrade = hook
 	s.onRequestExit = onRequestExit
+	s.mu.Unlock()
 }
 
 func (s *Service) markHealthy() {
-	if s.healthFile == "" || s.healthWritten.Swap(true) {
+	s.mu.Lock()
+	healthFile := s.healthFile
+	s.mu.Unlock()
+	if healthFile == "" || s.healthWritten.Swap(true) {
 		return
 	}
 	payload := fmt.Sprintf("pid=%d ts=%d admin=%v\n", os.Getpid(), time.Now().Unix(), executor.IsAdmin())
-	_ = os.WriteFile(s.healthFile, []byte(payload), 0o644)
+	_ = os.WriteFile(healthFile, []byte(payload), 0o600)
 }
 
 func (s *Service) emitStatus() {
@@ -136,6 +208,9 @@ func (s *Service) Run(ctx context.Context) error {
 	}()
 
 	signalURLs := s.cfg.EffectiveSignalURLs()
+	if len(s.cfg.STUNServers) == 0 && allMemSignalURLs(signalURLs) {
+		iceOpts.DisableSTUN = true
+	}
 	s.mu.Lock()
 	s.totalChannels = len(signalURLs)
 	s.mu.Unlock()
@@ -219,10 +294,24 @@ func (s *Service) serveSignaling(
 	seenMu *sync.Mutex,
 ) error {
 	var (
-		sessMu       sync.Mutex
-		sessions     = make(map[string]*p2p.HostSession)
-		pendingCands = make(map[string][]string)
+		sessMu         sync.Mutex
+		sessions       = make(map[string]*p2p.HostSession)
+		pendingCands   = make(map[string]*pendingCandEntry)
+		closedSessions = make(map[string]time.Time)
 	)
+	defer func() {
+		sessMu.Lock()
+		activeSessions := make([]*p2p.HostSession, 0, len(sessions))
+		for _, hs := range sessions {
+			activeSessions = append(activeSessions, hs)
+		}
+		sessMu.Unlock()
+		for _, hs := range activeSessions {
+			if hs != nil && hs.Tunnel != nil {
+				_ = hs.Tunnel.Close()
+			}
+		}
+	}()
 
 	for {
 		select {
@@ -237,10 +326,35 @@ func (s *Service) serveSignaling(
 			}
 
 			if msg.Type == "candidates" {
+				now := time.Now()
 				sessMu.Lock()
+				for id, entry := range pendingCands {
+					if now.Sub(entry.createdAt) > pendingCandTTL {
+						delete(pendingCands, id)
+					}
+				}
+				for id, ts := range closedSessions {
+					if now.Sub(ts) > seenOfferTTL {
+						delete(closedSessions, id)
+					}
+				}
 				hs, exists := sessions[msg.SessionID]
 				if !exists {
-					pendingCands[msg.SessionID] = append(pendingCands[msg.SessionID], msg.Candidates...)
+					if _, alreadyClosed := closedSessions[msg.SessionID]; !alreadyClosed && len(msg.Candidates) > 0 {
+						entry, ok := pendingCands[msg.SessionID]
+						if !ok && len(pendingCands) < maxPendingCandSessions {
+							entry = &pendingCandEntry{createdAt: now}
+							pendingCands[msg.SessionID] = entry
+						}
+						if entry != nil && len(entry.cands) < maxPendingCandsPerSess {
+							rem := maxPendingCandsPerSess - len(entry.cands)
+							if len(msg.Candidates) > rem {
+								entry.cands = append(entry.cands, msg.Candidates[:rem]...)
+							} else {
+								entry.cands = append(entry.cands, msg.Candidates...)
+							}
+						}
+					}
 				}
 				sessMu.Unlock()
 				if exists {
@@ -256,7 +370,7 @@ func (s *Service) serveSignaling(
 			seenMu.Lock()
 			now := time.Now()
 			for id, ts := range seenOffers {
-				if now.Sub(ts) > 5*time.Minute {
+				if now.Sub(ts) > seenOfferTTL {
 					delete(seenOffers, id)
 				}
 			}
@@ -267,9 +381,10 @@ func (s *Service) serveSignaling(
 			seenOffers[msg.SessionID] = now
 			seenMu.Unlock()
 
-			log.Printf("[host] received encrypted P2P offer (session=%s), starting Trickle ICE hole-punching...", msg.SessionID[:8])
+			log.Printf("[host] received encrypted P2P offer (session=%s), starting Trickle ICE hole-punching...", shortSessionID(msg.SessionID))
 			go func(offer signal.Message) {
 				var res *tunnelResources
+				var offerClosed bool
 				hs, err := p2p.AcceptOffer(
 					ctx,
 					offer,
@@ -313,7 +428,7 @@ func (s *Service) serveSignaling(
 								}
 							},
 						)
-						res = &tunnelResources{pty: ptyMgr, tcp: tcpMgr}
+						res = &tunnelResources{pty: ptyMgr, tcp: tcpMgr, engine: s.engine}
 						return s.makeHandler(t, res)
 					},
 					func(t *p2p.Tunnel) {
@@ -321,13 +436,14 @@ func (s *Service) serveSignaling(
 							t.RPC.SetEventHandler(s.makeEventHandler(res))
 						}
 						ci := t.ConnInfo()
+						peerInfo := fmt.Sprintf("%s <-> %s (direct=%v)", ci.LocalCandidate, ci.RemoteCandidate, ci.DirectP2P)
 						s.mu.Lock()
 						s.activeTunnels[t] = res
-						s.lastPeerInfo = fmt.Sprintf("%s <-> %s (direct=%v)", ci.LocalCandidate, ci.RemoteCandidate, ci.DirectP2P)
+						s.lastPeerInfo = peerInfo
 						s.mu.Unlock()
 						s.markHealthy()
 						s.emitStatus()
-						log.Printf("[host] P2P tunnel OPEN: %s", s.lastPeerInfo)
+						log.Printf("[host] P2P tunnel OPEN: %s", peerInfo)
 					},
 					func(t *p2p.Tunnel) {
 						s.mu.Lock()
@@ -335,7 +451,12 @@ func (s *Service) serveSignaling(
 						delete(s.activeTunnels, t)
 						s.mu.Unlock()
 						r.closeAll()
+						if res != nil && res != r {
+							res.closeAll()
+						}
 						sessMu.Lock()
+						offerClosed = true
+						closedSessions[offer.SessionID] = time.Now()
 						delete(sessions, offer.SessionID)
 						delete(pendingCands, offer.SessionID)
 						sessMu.Unlock()
@@ -344,12 +465,22 @@ func (s *Service) serveSignaling(
 					},
 				)
 				if err != nil {
+					res.closeAll()
+					sessMu.Lock()
+					closedSessions[offer.SessionID] = time.Now()
+					delete(pendingCands, offer.SessionID)
+					sessMu.Unlock()
 					log.Printf("[host] accept offer failed: %v", err)
 					return
 				}
+				var queued []string
 				sessMu.Lock()
-				sessions[offer.SessionID] = hs
-				queued := pendingCands[offer.SessionID]
+				if !offerClosed {
+					sessions[offer.SessionID] = hs
+					if entry, ok := pendingCands[offer.SessionID]; ok {
+						queued = entry.cands
+					}
+				}
 				delete(pendingCands, offer.SessionID)
 				sessMu.Unlock()
 				if len(queued) > 0 {
@@ -362,23 +493,38 @@ func (s *Service) serveSignaling(
 
 func (s *Service) makeEventHandler(res *tunnelResources) func(protocol.Envelope) {
 	return func(ev protocol.Envelope) {
+		if res == nil {
+			return
+		}
 		switch ev.Method {
 		case protocol.EventPTYInput:
+			if res.pty == nil {
+				return
+			}
 			var p protocol.PTYDataEvent
 			if err := json.Unmarshal(ev.Params, &p); err == nil {
 				_ = res.pty.WriteInput(p.PTYID, p.DataBase64)
 			}
 		case protocol.EventPTYResize:
+			if res.pty == nil {
+				return
+			}
 			var p protocol.PTYResizeEvent
 			if err := json.Unmarshal(ev.Params, &p); err == nil {
 				_ = res.pty.Resize(p.PTYID, p.Cols, p.Rows)
 			}
 		case protocol.EventTCPData:
+			if res.tcp == nil {
+				return
+			}
 			var p protocol.TCPDataEvent
 			if err := json.Unmarshal(ev.Params, &p); err == nil {
 				_ = res.tcp.Write(p.StreamID, p.DataBase64)
 			}
 		case protocol.EventTCPClose:
+			if res.tcp == nil {
+				return
+			}
 			var p protocol.TCPCloseEvent
 			if err := json.Unmarshal(ev.Params, &p); err == nil {
 				res.tcp.Close(p.StreamID)
@@ -394,7 +540,11 @@ func (s *Service) makeHandler(t *p2p.Tunnel, res *tunnelResources) protocol.Requ
 			return okEnvelope(map[string]any{"pong": true, "ts": time.Now().UnixMilli()})
 
 		case protocol.MethodSysInfo:
-			return okEnvelope(s.engine.SysInfo(t.ConnInfo()))
+			var ci protocol.ConnInfo
+			if t != nil {
+				ci = t.ConnInfo()
+			}
+			return okEnvelope(s.engine.SysInfo(ci))
 
 		case protocol.MethodExec:
 			var p protocol.ExecRequest
@@ -443,32 +593,37 @@ func (s *Service) makeHandler(t *p2p.Tunnel, res *tunnelResources) protocol.Requ
 					return errEnvelope("invalid session_create params: " + err.Error())
 				}
 			}
-			res, err := s.engine.SessionCreate(p)
+			out, err := s.engine.SessionCreate(p)
 			if err != nil {
 				return errEnvelope(err.Error())
 			}
-			return okEnvelope(res)
+			res.addSession(out.SessionID)
+			return okEnvelope(out)
 
 		case protocol.MethodSessionExec:
 			var p protocol.SessionExecRequest
 			if err := json.Unmarshal(req.Params, &p); err != nil {
 				return errEnvelope("invalid session_exec params: " + err.Error())
 			}
-			res, err := s.engine.SessionExec(ctx, p)
+			out, err := s.engine.SessionExec(ctx, p)
 			if err != nil {
 				return errEnvelope(err.Error())
 			}
-			return okEnvelope(res)
+			return okEnvelope(out)
 
 		case protocol.MethodSessionClose:
 			var p protocol.SessionCloseRequest
 			if err := json.Unmarshal(req.Params, &p); err != nil {
 				return errEnvelope("invalid session_close params: " + err.Error())
 			}
+			res.removeSession(p.SessionID)
 			s.engine.SessionClose(p.SessionID)
 			return okEnvelope(map[string]any{"closed": true})
 
 		case protocol.MethodPTYOpen:
+			if res == nil || res.pty == nil {
+				return errEnvelope("pty manager unavailable")
+			}
 			var p protocol.PTYOpenRequest
 			if len(req.Params) > 0 {
 				if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -482,6 +637,9 @@ func (s *Service) makeHandler(t *p2p.Tunnel, res *tunnelResources) protocol.Requ
 			return okEnvelope(out)
 
 		case protocol.MethodPTYClose:
+			if res == nil || res.pty == nil {
+				return errEnvelope("pty manager unavailable")
+			}
 			var p protocol.PTYCloseRequest
 			if err := json.Unmarshal(req.Params, &p); err != nil {
 				return errEnvelope("invalid pty_close params: " + err.Error())
@@ -490,6 +648,9 @@ func (s *Service) makeHandler(t *p2p.Tunnel, res *tunnelResources) protocol.Requ
 			return okEnvelope(map[string]any{"closed": true})
 
 		case protocol.MethodTCPDial:
+			if res == nil || res.tcp == nil {
+				return errEnvelope("tcp manager unavailable")
+			}
 			var p protocol.TCPDialRequest
 			if err := json.Unmarshal(req.Params, &p); err != nil {
 				return errEnvelope("invalid tcp_dial params: " + err.Error())
@@ -501,14 +662,18 @@ func (s *Service) makeHandler(t *p2p.Tunnel, res *tunnelResources) protocol.Requ
 			return okEnvelope(out)
 
 		case protocol.MethodSelfUpgrade:
-			if s.onUpgrade == nil {
+			s.mu.Lock()
+			hook := s.onUpgrade
+			exitFn := s.onRequestExit
+			s.mu.Unlock()
+			if hook == nil {
 				return errEnvelope("self-upgrade is not enabled on this host")
 			}
 			var p protocol.UpgradeRequest
 			if err := json.Unmarshal(req.Params, &p); err != nil {
 				return errEnvelope("invalid self_upgrade params: " + err.Error())
 			}
-			updaterPID, err := s.onUpgrade(p)
+			updaterPID, err := hook(p)
 			if err != nil {
 				return errEnvelope(err.Error())
 			}
@@ -516,8 +681,8 @@ func (s *Service) makeHandler(t *p2p.Tunnel, res *tunnelResources) protocol.Requ
 			// so the detached watchdog can atomically replace our executable.
 			go func() {
 				time.Sleep(600 * time.Millisecond)
-				if s.onRequestExit != nil {
-					s.onRequestExit()
+				if exitFn != nil {
+					exitFn()
 				} else {
 					os.Exit(0)
 				}

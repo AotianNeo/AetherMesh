@@ -17,12 +17,13 @@ import (
 // StandaloneTunnel runs the AetherMesh node and UserspaceTUNRouter inside an
 // isolated OS NetworkExtension process (such as iOS NEPacketTunnelProvider).
 type StandaloneTunnel struct {
-	mu      sync.Mutex
-	account *mesh.SessionAccount
-	node    *mesh.Node
-	cancel  context.CancelFunc
-	router  *UserspaceTUNRouter
-	vip     string
+	mu        sync.Mutex
+	account   *mesh.SessionAccount
+	node      *mesh.Node
+	cancel    context.CancelFunc
+	startDone chan struct{}
+	router    *UserspaceTUNRouter
+	vip       string
 }
 
 // StartStandaloneTunnel loads the persisted Session Account from dataDir,
@@ -55,6 +56,24 @@ func StartStandaloneTunnel(dataDir, mode, exitPeer, dnsServers string) (*Standal
 		}
 	}
 
+	var bootstrapAddrs []string
+	if raw, err := os.ReadFile(filepath.Join(dataDir, "vpn_settings.json")); err == nil {
+		var vst vpnSettings
+		if json.Unmarshal(raw, &vst) == nil {
+			if strings.TrimSpace(mode) == "" && (vst.Mode == "global" || vst.Mode == "split") {
+				mode = vst.Mode
+			}
+			if strings.TrimSpace(exitPeer) == "" && strings.TrimSpace(vst.ExitPeer) != "" {
+				exitPeer = strings.TrimSpace(vst.ExitPeer)
+			}
+			for _, addr := range vst.BootstrapAddrs {
+				if trimmed := strings.TrimSpace(addr); trimmed != "" {
+					bootstrapAddrs = append(bootstrapAddrs, trimmed)
+				}
+			}
+		}
+	}
+
 	displayName := strings.TrimSpace(acc.DisplayName)
 	if displayName == "" && len(acc.AccountID) >= 8 {
 		displayName = "ios-" + acc.AccountID[2:8]
@@ -80,18 +99,23 @@ func StartStandaloneTunnel(dataDir, mode, exitPeer, dnsServers string) (*Standal
 		CanRelay:         false,
 		TransportMode:    "auto",
 		DirectListenAddr: ":0",
+		BootstrapAddrs:   bootstrapAddrs,
+		PeerCachePath:    filepath.Join(dataDir, "known_peers.json"),
 	}, p2p.ICEOptions{})
 
 	router := NewUserspaceTUNRouter(node, mode, exitPeer, vip)
+	startDone := make(chan struct{})
 	st := &StandaloneTunnel{
-		account: acc,
-		node:    node,
-		cancel:  cancel,
-		router:  router,
-		vip:     vip,
+		account:   acc,
+		node:      node,
+		cancel:    cancel,
+		startDone: startDone,
+		router:    router,
+		vip:       vip,
 	}
 
 	go func() {
+		defer close(startDone)
 		if err := node.Start(ctx); err == nil {
 			if nv := strings.TrimSpace(node.VirtualIP()); nv != "" {
 				router.UpdateConfig(node, mode, exitPeer, nv)
@@ -143,6 +167,8 @@ func (s *StandaloneTunnel) Close() error {
 	s.node = nil
 	cancel := s.cancel
 	s.cancel = nil
+	startDone := s.startDone
+	s.startDone = nil
 	acc := s.account
 	s.account = nil
 	s.mu.Unlock()
@@ -152,6 +178,9 @@ func (s *StandaloneTunnel) Close() error {
 	}
 	if cancel != nil {
 		cancel()
+	}
+	if startDone != nil {
+		<-startDone
 	}
 	if node != nil {
 		_ = node.Close()

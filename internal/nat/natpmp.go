@@ -35,8 +35,9 @@ type NATPMPMapper struct {
 	extPort    int
 	publicAddr string
 
-	cancel context.CancelFunc
-	doneCh chan struct{}
+	cancel    context.CancelFunc
+	doneCh    chan struct{}
+	closeOnce sync.Once
 }
 
 // StartNATPMP starts asynchronous NAT-PMP discovery, mapping, and lease renewal.
@@ -65,18 +66,20 @@ func (m *NATPMPMapper) Close() error {
 	if m == nil {
 		return nil
 	}
-	m.cancel()
-	<-m.doneCh
+	m.closeOnce.Do(func() {
+		m.cancel()
+		<-m.doneCh
 
-	m.mu.RLock()
-	gw := m.activeGW
-	extPort := m.extPort
-	m.mu.RUnlock()
-	if gw != nil && extPort > 0 {
-		delCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		_, _ = natPMPMapTCP(delCtx, gw, m.localPort, extPort, 0)
-		cancel()
-	}
+		m.mu.RLock()
+		gw := m.activeGW
+		extPort := m.extPort
+		m.mu.RUnlock()
+		if gw != nil && extPort > 0 {
+			delCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			_, _ = natPMPMapTCP(delCtx, gw, m.localPort, extPort, 0)
+			cancel()
+		}
+	})
 	return nil
 }
 
@@ -175,6 +178,9 @@ func (m *NATPMPMapper) run(ctx context.Context) {
 				}
 				if m.allowPrivateForTest || IsPublicIPv4(newIP) {
 					extPort = newPort
+					m.mu.Lock()
+					m.extPort = newPort
+					m.mu.Unlock()
 					m.setPublicAddr(net.JoinHostPort(newIP.String(), strconv.Itoa(newPort)))
 				} else {
 					m.setPublicAddr("")
@@ -187,6 +193,9 @@ func (m *NATPMPMapper) run(ctx context.Context) {
 }
 
 func natPMPExchange(ctx context.Context, gw net.IP, port int, req []byte) ([]byte, error) {
+	if gw == nil || gw.To4() == nil {
+		return nil, errors.New("invalid nat-pmp gateway ip")
+	}
 	if port <= 0 {
 		port = natPMPPort
 	}
@@ -243,6 +252,9 @@ func natPMPMapTCP(ctx context.Context, gw net.IP, intPort, extPort int, lifetime
 }
 
 func natPMPMapTCPOnPort(ctx context.Context, gw net.IP, port int, intPort, extPort int, lifetime uint32) (int, error) {
+	if intPort <= 0 || intPort > 65535 || extPort < 0 || extPort > 65535 {
+		return 0, errors.New("invalid nat-pmp port range")
+	}
 	var req [12]byte
 	req[0] = natPMPVersion
 	req[1] = natPMPOpMapTCP
@@ -262,5 +274,8 @@ func natPMPMapTCPOnPort(ctx context.Context, gw net.IP, port int, intPort, extPo
 		return 0, fmt.Errorf("nat-pmp map error code %d", code)
 	}
 	mappedExt := int(binary.BigEndian.Uint16(resp[10:12]))
+	if lifetime > 0 && mappedExt <= 0 {
+		return 0, errors.New("nat-pmp returned zero external port")
+	}
 	return mappedExt, nil
 }

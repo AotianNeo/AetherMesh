@@ -26,6 +26,9 @@ func createPlatformTUN(mtu int) (wgtun.Device, string, error) {
 }
 
 func configureInterface(ifaceName, localIP string, mtu int) error {
+	if err := validateInterfaceParams(ifaceName, localIP, mtu); err != nil {
+		return err
+	}
 	if out, err := exec.Command("ifconfig", ifaceName, "inet", localIP, localIP, "netmask", "255.255.0.0", "mtu", fmt.Sprintf("%d", mtu), "up").CombinedOutput(); err != nil {
 		return fmt.Errorf("ifconfig %s: %v (%s)", ifaceName, err, string(out))
 	}

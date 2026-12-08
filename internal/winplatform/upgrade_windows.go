@@ -3,13 +3,8 @@
 package winplatform
 
 import (
-	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -18,89 +13,19 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/windows"
 	"aethermesh/internal/config"
 	"aethermesh/internal/mesh"
-	"aethermesh/internal/protocol"
+	"golang.org/x/sys/windows"
 )
 
 const (
 	upgradeHealthWait = 45 * time.Second
 )
 
-// UpgradeStageOptions specifies parameters for launching the detached updater watchdog.
-type UpgradeStageOptions struct {
-	NewBinaryPath string
-	ExpectedSHA   string
-	ManifestPath  string
-	PubKeyHex     string
-}
-
 // VerifyUpgradeBinary verifies the staged Windows binary's SHA-256, PE header,
 // version non-downgrade, and offline Ed25519 publisher manifest signature before binary swap.
 func VerifyUpgradeBinary(opts UpgradeStageOptions) error {
-	if opts.NewBinaryPath == "" {
-		return errors.New("new binary path is required")
-	}
-	info, err := os.Stat(opts.NewBinaryPath)
-	if err != nil {
-		return fmt.Errorf("stat staged binary: %w", err)
-	}
-	if info.IsDir() || info.Size() <= 0 {
-		return errors.New("staged binary path is invalid or empty")
-	}
-	gotSHA, err := sha256File(opts.NewBinaryPath)
-	if err != nil {
-		return fmt.Errorf("hash staged binary: %w", err)
-	}
-	if opts.ExpectedSHA != "" && !strings.EqualFold(gotSHA, strings.TrimSpace(opts.ExpectedSHA)) {
-		return fmt.Errorf("sha256 mismatch: got %s, expected %s", gotSHA, opts.ExpectedSHA)
-	}
-	if err := verifyPEHeader(opts.NewBinaryPath); err != nil {
-		return err
-	}
-
-	var pubKey ed25519.PublicKey
-	if strings.TrimSpace(opts.PubKeyHex) != "" {
-		pubKey, err = mesh.ParseOTAPublicKeyHex(opts.PubKeyHex)
-	} else {
-		pubKey, err = mesh.ResolveOTAPublisherPublicKey()
-	}
-	if err != nil {
-		return fmt.Errorf("resolve OTA publisher Ed25519 public key: %w", err)
-	}
-
-	candidates := make([]string, 0, 4)
-	if strings.TrimSpace(opts.ManifestPath) != "" {
-		candidates = append(candidates, strings.TrimSpace(opts.ManifestPath))
-	}
-	candidates = append(candidates,
-		opts.NewBinaryPath+".manifest.json",
-		filepath.Join(filepath.Dir(opts.NewBinaryPath), "manifest.json"),
-		filepath.Join(filepath.Dir(filepath.Dir(opts.NewBinaryPath)), "manifest.json"),
-	)
-
-	var lastErr error
-	for _, cand := range candidates {
-		raw, err := os.ReadFile(cand)
-		if err != nil {
-			continue
-		}
-		var m protocol.OTAManifest
-		if err := json.Unmarshal(raw, &m); err != nil {
-			lastErr = fmt.Errorf("parse signed manifest %s: %w", cand, err)
-			continue
-		}
-		if err := mesh.VerifyOTABinaryManifest(pubKey, m, "windows", mesh.BuildVersion, gotSHA, info.Size()); err != nil {
-			lastErr = err
-			continue
-		}
-		return nil
-	}
-	if lastErr != nil {
-		return fmt.Errorf("refusing upgrade without valid Ed25519 publisher signature: %w", lastErr)
-	}
-	return errors.New("refusing upgrade: missing Ed25519 signed OTA manifest")
+	return verifyUpgradeBinaryCommon(opts, mesh.BuildVersion)
 }
 
 // StageSelfUpgrade verifies the uploaded binary's SHA-256, PE header, and Ed25519 publisher signature,
@@ -157,8 +82,7 @@ func RunUpgradeWatchdog(targetExe, backupExe string, oldPID int, healthFile stri
 	if err != nil {
 		return err
 	}
-	if targetExe == "" || backupExe == "" || !filepath.IsAbs(targetExe) || !strings.HasSuffix(strings.ToLower(targetExe), ".exe") {
-		err := fmt.Errorf("invalid upgrade watchdog arguments: target=%q backup=%q", targetExe, backupExe)
+	if err := validateUpgradeWatchdogPaths(selfExe, targetExe, backupExe, healthFile); err != nil {
 		log.Printf("[upgrade] ABORT: %v", err)
 		return err
 	}
@@ -249,7 +173,10 @@ func rollback(targetExe, backupExe string) {
 	}
 	_ = os.Remove(targetExe)
 	if err := os.Rename(backupExe, targetExe); err != nil {
-		_ = copyFile(backupExe, targetExe)
+		if cerr := copyFile(backupExe, targetExe); cerr != nil {
+			log.Printf("[upgrade] rollback error: failed to restore backup %s -> %s: %v", backupExe, targetExe, cerr)
+			return
+		}
 	}
 	relaunch := exec.Command(targetExe, "--tray")
 	relaunch.Dir = filepath.Dir(targetExe)
@@ -261,10 +188,11 @@ func rollback(targetExe, backupExe string) {
 		log.Printf("[upgrade] rollback relaunch failed: %v", err)
 		// Last resort: trigger scheduled task
 		tcmd := exec.Command("schtasks.exe", "/Run", "/TN", TaskName)
-		tcmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		tcmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 		_ = tcmd.Run()
 		return
 	}
+	go func() { _ = relaunch.Wait() }()
 	log.Printf("[upgrade] rollback complete; previous host relaunched pid=%d", relaunch.Process.Pid)
 }
 
@@ -279,33 +207,4 @@ func waitForProcessExit(pid int, maxWait time.Duration) {
 		_ = windows.TerminateProcess(h, 0)
 		_, _ = windows.WaitForSingleObject(h, 3000)
 	}
-}
-
-func sha256File(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func verifyPEHeader(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(f, hdr); err != nil {
-		return fmt.Errorf("read binary header: %w", err)
-	}
-	if hdr[0] != 'M' || hdr[1] != 'Z' {
-		return errors.New("staged file is not a valid Windows PE executable (missing MZ header)")
-	}
-	return nil
 }

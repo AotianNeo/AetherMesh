@@ -4,10 +4,11 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c
-#cgo LDFLAGS: -framework Cocoa -framework WebKit
+#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework QuartzCore
 
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
 @interface AetherBreakoutDockView : NSView
@@ -308,32 +309,767 @@ static BOOL gShouldPlayInitialBreakout = NO;
 }
 @end
 
-@interface AetherWebView : WKWebView
-@property (strong) NSEvent *lastMouseDownEvent;
+@interface WKWebView (AetherPresSync)
+- (void)_doAfterNextPresentationUpdate:(void (^)(void))block;
 @end
 
-@implementation AetherWebView
-- (void)mouseDown:(NSEvent *)event {
-    self.lastMouseDownEvent = event;
-    NSPoint loc = [self convertPoint:[event locationInWindow] fromView:nil];
-    CGFloat topDist = self.bounds.size.height - loc.y;
-    // Direct native drag & double-click zoom on the top-left sidebar titlebar strip
-    // (to the right of the traffic lights, above the brand header where no controls live).
-    if (topDist >= 0 && topDist <= 34.0 && loc.x >= 76.0 && loc.x <= 264.0) {
-        if ([event clickCount] >= 2) {
-            [self.window performZoom:nil];
-            return;
-        }
-        [self.window performWindowDragWithEvent:event];
-        return;
+enum {
+    AetherResizeNone   = 0,
+    AetherResizeLeft   = 1 << 0,
+    AetherResizeRight  = 1 << 1,
+    AetherResizeTop    = 1 << 2,
+    AetherResizeBottom = 1 << 3,
+};
+
+@interface AetherRightFillView : NSView
+@property (nonatomic, copy) NSString *themeMode;
+- (void)syncLayerBackgroundColor;
+@end
+
+@implementation AetherRightFillView
+- (void)syncLayerBackgroundColor {
+    if (![self layer]) return;
+    BOOL dark = NO;
+    if ([self.themeMode isEqualToString:@"dark"]) {
+        dark = YES;
+    } else if ([self.themeMode isEqualToString:@"light"]) {
+        dark = NO;
+    } else {
+        NSAppearanceName match = [[self effectiveAppearance] bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
+        dark = [match isEqualToString:NSAppearanceNameDarkAqua];
     }
-    [super mouseDown:event];
+    NSColor *c = dark
+        ? [NSColor colorWithSRGBRed:(15.0/255.0) green:(18.0/255.0) blue:(25.0/255.0) alpha:1.0]
+        : [NSColor colorWithSRGBRed:(244.0/255.0) green:(247.0/255.0) blue:(251.0/255.0) alpha:1.0];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [[self layer] setBackgroundColor:[c CGColor]];
+    [CATransaction commit];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self syncLayerBackgroundColor];
+}
+- (void)dealloc {
+    [_themeMode release];
+    [super dealloc];
 }
 @end
 
-@interface AetherAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate>
-@property (strong) NSWindow *window;
-@property (assign) AetherWebView *webView;
+@interface AetherWindow : NSWindow {
+    CGRect *_dragRects;
+    NSUInteger _dragCount;
+    CGRect *_noDragRects;
+    NSUInteger _noDragCount;
+    BOOL _hasSyncedRegions;
+    CGFloat _cachedSidebarWidth;
+
+    // Saved unzoomed frame for smooth lockstep zoom/restore toggle
+    NSRect _savedUnzoomedFrame;
+    BOOL _hasSavedUnzoomedFrame;
+    uint64_t _zoomAnimGen;
+    BOOL _isZoomAnimating;
+
+    // Non-blocking async reverse-lockstep interactive edge/corner resize state
+    int _activeResizeMask;
+    NSPoint _resizeStartMouse;
+    NSRect _resizeStartFrame;
+    NSRect _pendingResizeFrame;
+    BOOL _hasPendingResizeFrame;
+    BOOL _resizePaintInFlight;
+    NSSize _lastPaintedWebSize;
+    uint64_t _resizeStepToken;
+    CADisplayLink *_resizeDisplayLink;
+    BOOL _resizePrevCoalescing;
+    BOOL _resizeHasCoalescingOverride;
+}
+@property (assign) WKWebView *dragWebView;
+@property (assign) AetherRightFillView *rightFillView;
+@property (assign) BOOL isActivelyDragging;
+- (void)updateDragRegionsFromDictionary:(NSDictionary *)dict;
+- (BOOL)isCSSPointInDragRegion:(NSPoint)cssPt;
+- (void)performLockstepAnimatedZoomToFrame:(NSRect)targetFrame;
+- (void)toggleLockstepZoom;
+@end
+
+static CGRect *parseRectArray(id raw, NSUInteger *outCount) {
+    *outCount = 0;
+    if (![raw isKindOfClass:[NSArray class]]) {
+        return NULL;
+    }
+    NSArray *arr = (NSArray *)raw;
+    NSUInteger n = [arr count];
+    if (n == 0) {
+        return NULL;
+    }
+    if (n > 2048) {
+        n = 2048;
+    }
+    CGRect *buf = (CGRect *)calloc(n, sizeof(CGRect));
+    if (!buf) {
+        return NULL;
+    }
+    NSUInteger k = 0;
+    for (NSUInteger i = 0; i < n; i++) {
+        id item = arr[i];
+        if (![item isKindOfClass:[NSArray class]]) continue;
+        NSArray *nums = (NSArray *)item;
+        if ([nums count] < 4) continue;
+        CGFloat x = [nums[0] doubleValue];
+        CGFloat y = [nums[1] doubleValue];
+        CGFloat w = [nums[2] doubleValue];
+        CGFloat h = [nums[3] doubleValue];
+        if (w <= 0.0 || h <= 0.0) continue;
+        buf[k++] = CGRectMake(x, y, w, h);
+    }
+    if (k == 0) {
+        free(buf);
+        return NULL;
+    }
+    *outCount = k;
+    return buf;
+}
+
+@implementation AetherWindow
+- (void)dealloc {
+    if (_resizeDisplayLink) {
+        [_resizeDisplayLink invalidate];
+        [_resizeDisplayLink release];
+        _resizeDisplayLink = nil;
+    }
+    if (_dragRects) {
+        free(_dragRects);
+        _dragRects = NULL;
+    }
+    if (_noDragRects) {
+        free(_noDragRects);
+        _noDragRects = NULL;
+    }
+    [super dealloc];
+}
+
+- (void)updateDragRegionsFromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSUInteger newDragCount = 0;
+    CGRect *newDrag = parseRectArray(dict[@"drag"], &newDragCount);
+    NSUInteger newNoDragCount = 0;
+    CGRect *newNoDrag = parseRectArray(dict[@"noDrag"], &newNoDragCount);
+
+    if (_dragRects) free(_dragRects);
+    if (_noDragRects) free(_noDragRects);
+    _dragRects = newDrag;
+    _dragCount = newDragCount;
+    _noDragRects = newNoDrag;
+    _noDragCount = newNoDragCount;
+    _hasSyncedRegions = YES;
+
+    id swObj = dict[@"sidebarWidth"];
+    if (swObj && [swObj respondsToSelector:@selector(doubleValue)]) {
+        CGFloat sw = [swObj doubleValue];
+        if (sw < 0.0) sw = 0.0;
+        _cachedSidebarWidth = sw;
+        if (self.rightFillView && [self contentView] && !_isZoomAnimating && _activeResizeMask == 0 && !_resizePaintInFlight) {
+            NSRect b = [[self contentView] bounds];
+            if (sw > b.size.width) sw = b.size.width;
+            NSRect cur = [self.rightFillView frame];
+            NSRect want = NSMakeRect(sw, 0.0, b.size.width - sw, b.size.height);
+            if (fabs(cur.origin.x - want.origin.x) > 0.5 || fabs(cur.size.width - want.size.width) > 0.5) {
+                [self.rightFillView setFrame:want];
+            }
+        }
+    }
+}
+
+- (BOOL)isCSSPointInDragRegion:(NSPoint)cssPt {
+    if (!_hasSyncedRegions) {
+        return (cssPt.y >= 0.0 && cssPt.y <= 34.0 && cssPt.x > 78.0 && cssPt.x <= 264.0);
+    }
+    CGPoint pt = CGPointMake(cssPt.x, cssPt.y);
+    BOOL inDrag = NO;
+    for (NSUInteger i = 0; i < _dragCount; i++) {
+        if (CGRectContainsPoint(_dragRects[i], pt)) {
+            inDrag = YES;
+            break;
+        }
+    }
+    if (!inDrag) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < _noDragCount; i++) {
+        if (CGRectContainsPoint(_noDragRects[i], pt)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+- (NSRect)snapRectToBacking:(NSRect)r {
+    CGFloat s = [self backingScaleFactor];
+    if (s < 1.0) s = 2.0;
+    return NSMakeRect(
+        round(r.origin.x * s) / s,
+        round(r.origin.y * s) / s,
+        round(r.size.width * s) / s,
+        round(r.size.height * s) / s
+    );
+}
+
+- (void)commitLockstepWindowFrame:(NSRect)f {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self setFrame:f display:YES];
+    if (self.dragWebView) {
+        [self.dragWebView setFrame:NSMakeRect(0.0, 0.0, f.size.width, f.size.height)];
+    }
+    if (self.rightFillView) {
+        CGFloat sw = _cachedSidebarWidth > 0.0 ? _cachedSidebarWidth : 274.0;
+        if (sw > f.size.width) sw = f.size.width;
+        [self.rightFillView setFrame:NSMakeRect(sw, 0.0, f.size.width - sw, f.size.height)];
+    }
+    [CATransaction commit];
+    _lastPaintedWebSize = f.size;
+}
+
+- (void)preLayoutWebViewForTargetSize:(NSSize)sz {
+    if (!self.dragWebView || ![self contentView]) return;
+    CGFloat curWinH = [[self contentView] bounds].size.height;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self.dragWebView setFrame:NSMakeRect(0.0, curWinH - sz.height, sz.width, sz.height)];
+    [CATransaction commit];
+}
+
+- (double)currentDisplayFrameInterval {
+    NSScreen *scr = [self screen] ?: [NSScreen mainScreen];
+    NSInteger maxFPS = 60;
+    if (scr && [scr respondsToSelector:@selector(maximumFramesPerSecond)]) {
+        maxFPS = [scr maximumFramesPerSecond];
+    }
+    if (maxFPS < 30) maxFPS = 60;
+    if (maxFPS > 480) maxFPS = 480;
+    return 1.0 / (double)maxFPS;
+}
+
+- (void)performLockstepAnimatedZoomToFrame:(NSRect)targetFrame {
+    targetFrame = [self snapRectToBacking:targetFrame];
+    NSRect startFrame = [self frame];
+    if (fabs(startFrame.origin.x - targetFrame.origin.x) < 1.0 &&
+        fabs(startFrame.origin.y - targetFrame.origin.y) < 1.0 &&
+        fabs(startFrame.size.width - targetFrame.size.width) < 1.0 &&
+        fabs(startFrame.size.height - targetFrame.size.height) < 1.0) {
+        return;
+    }
+    if (!self.dragWebView || ![self.dragWebView respondsToSelector:@selector(_doAfterNextPresentationUpdate:)]) {
+        [self setFrame:targetFrame display:YES animate:YES];
+        return;
+    }
+
+    uint64_t gen = ++_zoomAnimGen;
+    if (_resizeDisplayLink) {
+        [_resizeDisplayLink invalidate];
+        [_resizeDisplayLink release];
+        _resizeDisplayLink = nil;
+    }
+    if (_resizeHasCoalescingOverride) {
+        [self enableCursorRects];
+        [NSEvent setMouseCoalescingEnabled:_resizePrevCoalescing];
+        _resizeHasCoalescingOverride = NO;
+    }
+    _isZoomAnimating = YES;
+    _activeResizeMask = AetherResizeNone;
+    _hasPendingResizeFrame = NO;
+    [[self contentView] setAutoresizesSubviews:NO];
+    [self.dragWebView evaluateJavaScript:@"document.documentElement.dataset.resizing='1';" completionHandler:nil];
+
+    CFAbsoluteTime tStart = CFAbsoluteTimeGetCurrent();
+    double duration = (double)[self animationResizeTime:targetFrame];
+    if (duration < 0.08) duration = 0.20;
+    if (duration > 1.20) duration = 1.20;
+    AetherWindow *winRef = self;
+
+    __block void (^runStep)(void) = nil;
+    void (^cleanupCanceled)(void) = ^{
+        if (winRef->_activeResizeMask == AetherResizeNone) {
+            [[winRef contentView] setAutoresizesSubviews:YES];
+        }
+        if (runStep) {
+            [runStep release];
+            runStep = nil;
+        }
+    };
+    void (^stepBody)(void) = ^{
+        if (winRef->_zoomAnimGen != gen) {
+            cleanupCanceled();
+            return;
+        }
+        // Sample at upcoming VSync presentation time (+1 live display frame interval) using Apple's exact
+        // NSWindow cosine S-curve: ease(p) = 0.5 * (1 - cos(pi * p)), adapting automatically to 60/75/120/240Hz.
+        double frameDt = [winRef currentDisplayFrameInterval];
+        double elapsed = (CFAbsoluteTimeGetCurrent() - tStart) + frameDt;
+        double p = elapsed / duration;
+        if (p >= 1.0) p = 1.0;
+        double ease = 0.5 * (1.0 - cos(M_PI * p));
+        NSRect stepF = [winRef snapRectToBacking:NSMakeRect(
+            startFrame.origin.x + (targetFrame.origin.x - startFrame.origin.x) * ease,
+            startFrame.origin.y + (targetFrame.origin.y - startFrame.origin.y) * ease,
+            startFrame.size.width + (targetFrame.size.width - startFrame.size.width) * ease,
+            startFrame.size.height + (targetFrame.size.height - startFrame.size.height) * ease
+        )];
+
+        void (^finishStep)(void) = ^{
+            if (winRef->_zoomAnimGen != gen) {
+                cleanupCanceled();
+                return;
+            }
+            [winRef commitLockstepWindowFrame:stepF];
+            if (p >= 1.0) {
+                winRef->_isZoomAnimating = NO;
+                [[winRef contentView] setAutoresizesSubviews:YES];
+                [winRef.dragWebView evaluateJavaScript:@"delete document.documentElement.dataset.resizing; window.__aetherSyncMacDragRegions && window.__aetherSyncMacDragRegions();" completionHandler:nil];
+                if (runStep) {
+                    [runStep release];
+                    runStep = nil;
+                }
+            } else if (runStep) {
+                runStep();
+            }
+        };
+
+        if (fabs(stepF.size.width - winRef->_lastPaintedWebSize.width) < 0.5 &&
+            fabs(stepF.size.height - winRef->_lastPaintedWebSize.height) < 0.5) {
+            dispatch_async(dispatch_get_main_queue(), finishStep);
+            return;
+        }
+
+        __block BOOL committed = NO;
+        void (^onceCommit)(void) = [^{
+            if (committed) return;
+            committed = YES;
+            finishStep();
+        } copy];
+
+        [winRef preLayoutWebViewForTargetSize:stepF.size];
+        [winRef.dragWebView _doAfterNextPresentationUpdate:onceCommit];
+        int64_t watchdogNs = (int64_t)(fmax(28.0, frameDt * 2500.0) * (double)NSEC_PER_MSEC);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, watchdogNs), dispatch_get_main_queue(), onceCommit);
+        [onceCommit release];
+    };
+    runStep = [stepBody copy];
+    runStep();
+}
+
+- (void)toggleLockstepZoom {
+    NSScreen *scr = [self screen] ?: [NSScreen mainScreen];
+    if (!scr) return;
+    NSRect vis = [scr visibleFrame];
+    NSRect cur = [self frame];
+    BOOL currentlyZoomed = (fabs(cur.origin.x - vis.origin.x) <= 4.0 &&
+                            fabs(cur.origin.y - vis.origin.y) <= 4.0 &&
+                            fabs(cur.size.width - vis.size.width) <= 4.0 &&
+                            fabs(cur.size.height - vis.size.height) <= 4.0);
+    if (currentlyZoomed && _hasSavedUnzoomedFrame) {
+        _hasSavedUnzoomedFrame = NO;
+        [self performLockstepAnimatedZoomToFrame:_savedUnzoomedFrame];
+    } else {
+        if (!currentlyZoomed) {
+            _savedUnzoomedFrame = cur;
+            _hasSavedUnzoomedFrame = YES;
+        }
+        [self performLockstepAnimatedZoomToFrame:vis];
+    }
+}
+
+- (void)performNativeDoubleClickAction {
+    NSString *action = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
+    if ([action isEqualToString:@"Minimize"]) {
+        [self performMiniaturize:nil];
+    } else if ([action isEqualToString:@"None"]) {
+        return;
+    } else {
+        [self toggleLockstepZoom];
+    }
+}
+
+static NSPoint clampOriginForScreens(NSPoint origin, CGSize winSize, NSPoint cursor) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSScreen *curScreen = nil;
+    for (NSScreen *scr in screens) {
+        if (NSPointInRect(cursor, [scr frame])) {
+            curScreen = scr;
+            break;
+        }
+    }
+    if (!curScreen) {
+        return origin;
+    }
+    NSRect curFrame = [curScreen frame];
+    NSRect visFrame = [curScreen visibleFrame];
+
+    BOOL hasScreenAbove = NO;
+    for (NSScreen *other in screens) {
+        if (other == curScreen) continue;
+        NSRect of = [other frame];
+        if (of.origin.y >= NSMaxY(curFrame) - 2.0 &&
+            cursor.x >= NSMinX(of) && cursor.x <= NSMaxX(of)) {
+            hasScreenAbove = YES;
+            break;
+        }
+    }
+    if (!hasScreenAbove) {
+        CGFloat maxOriginY = NSMaxY(visFrame) - winSize.height;
+        if (origin.y > maxOriginY) {
+            origin.y = maxOriginY;
+        }
+    }
+    CGFloat minOriginY = NSMinY(visFrame) + 28.0 - winSize.height;
+    BOOL hasScreenBelow = NO;
+    for (NSScreen *other in screens) {
+        if (other == curScreen) continue;
+        NSRect of = [other frame];
+        if (NSMaxY(of) <= NSMinY(curFrame) + 2.0 &&
+            cursor.x >= NSMinX(of) && cursor.x <= NSMaxX(of)) {
+            hasScreenBelow = YES;
+            break;
+        }
+    }
+    if (!hasScreenBelow && origin.y < minOriginY) {
+        origin.y = minOriginY;
+    }
+    return origin;
+}
+
+- (void)performZeroDeadZoneLowLatencyDrag {
+    NSPoint startMouse = [NSEvent mouseLocation];
+    NSRect startFrame = [self frame];
+    NSPoint startOrigin = startFrame.origin;
+    CGSize winSize = startFrame.size;
+    CGFloat scale = [self backingScaleFactor];
+    if (scale < 1.0) scale = 2.0;
+    __block NSPoint lastOrigin = startOrigin;
+
+    // Disable AppKit's VSync hold-buffer coalescing so the first HID packet wakes us immediately
+    // before the upcoming VSync deadline, and freeze WKWebView cursor/tracking IPC during motion.
+    BOOL prevCoalescing = [NSEvent isMouseCoalescingEnabled];
+    [NSEvent setMouseCoalescingEnabled:NO];
+    [self disableCursorRects];
+    self.isActivelyDragging = YES;
+
+    @try {
+        [self trackEventsMatchingMask:(NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp)
+                              timeout:NSEventDurationForever
+                                 mode:NSEventTrackingRunLoopMode
+                              handler:^(NSEvent *ev, BOOL *stop) {
+            if (!ev || [ev type] == NSEventTypeLeftMouseUp || ([NSEvent pressedMouseButtons] & 1) == 0) {
+                *stop = YES;
+                return;
+            }
+            // Drain any queued high-rate HID drag packets non-blockingly so we jump straight to latest cursor.
+            while ([NSApp nextEventMatchingMask:NSEventMaskLeftMouseDragged
+                                      untilDate:[NSDate distantPast]
+                                         inMode:NSEventTrackingRunLoopMode
+                                        dequeue:YES] != nil) {
+                if (([NSEvent pressedMouseButtons] & 1) == 0) {
+                    *stop = YES;
+                    return;
+                }
+            }
+            NSPoint cur = [NSEvent mouseLocation];
+            NSPoint nextOrigin = NSMakePoint(
+                startOrigin.x + (cur.x - startMouse.x),
+                startOrigin.y + (cur.y - startMouse.y)
+            );
+            nextOrigin = clampOriginForScreens(nextOrigin, winSize, cur);
+            // Snap to exact physical Retina pixel grid to eliminate sub-pixel resampling & redundant IPC.
+            nextOrigin.x = round(nextOrigin.x * scale) / scale;
+            nextOrigin.y = round(nextOrigin.y * scale) / scale;
+
+            if (fabs(nextOrigin.x - lastOrigin.x) >= (0.5 / scale) ||
+                fabs(nextOrigin.y - lastOrigin.y) >= (0.5 / scale)) {
+                lastOrigin = nextOrigin;
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                [self setFrameOrigin:nextOrigin];
+                [CATransaction commit];
+            }
+        }];
+    } @finally {
+        self.isActivelyDragging = NO;
+        [self enableCursorRects];
+        [NSEvent setMouseCoalescingEnabled:prevCoalescing];
+    }
+}
+
+- (int)hitResizeMaskAtWindowPoint:(NSPoint)pt {
+    NSSize sz = [self frame].size;
+    CGFloat edge = 6.0;
+    CGFloat corner = 14.0;
+    int mask = AetherResizeNone;
+    if (pt.x <= edge) {
+        mask |= AetherResizeLeft;
+        if (pt.y <= corner) mask |= AetherResizeBottom;
+        else if (pt.y >= sz.height - corner) mask |= AetherResizeTop;
+    } else if (pt.x >= sz.width - edge) {
+        mask |= AetherResizeRight;
+        if (pt.y <= corner) mask |= AetherResizeBottom;
+        else if (pt.y >= sz.height - corner) mask |= AetherResizeTop;
+    } else if (pt.y <= edge) {
+        mask |= AetherResizeBottom;
+        if (pt.x <= corner) mask |= AetherResizeLeft;
+        else if (pt.x >= sz.width - corner) mask |= AetherResizeRight;
+    } else if (pt.y >= sz.height - edge) {
+        mask |= AetherResizeTop;
+        if (pt.x <= corner) mask |= AetherResizeLeft;
+        else if (pt.x >= sz.width - corner) mask |= AetherResizeRight;
+    }
+    return mask;
+}
+
+- (NSRect)computeResizedFrameForMouse:(NSPoint)curMouse {
+    CGFloat dx = curMouse.x - _resizeStartMouse.x;
+    CGFloat dy = curMouse.y - _resizeStartMouse.y;
+    NSRect f = _resizeStartFrame;
+    NSSize minSz = [self minSize];
+
+    if (_activeResizeMask & AetherResizeRight) {
+        f.size.width = MAX(minSz.width, _resizeStartFrame.size.width + dx);
+    } else if (_activeResizeMask & AetherResizeLeft) {
+        CGFloat newW = MAX(minSz.width, _resizeStartFrame.size.width - dx);
+        f.origin.x = NSMaxX(_resizeStartFrame) - newW;
+        f.size.width = newW;
+    }
+
+    if (_activeResizeMask & AetherResizeTop) {
+        CGFloat newH = MAX(minSz.height, _resizeStartFrame.size.height + dy);
+        NSScreen *scr = [self screen];
+        if (scr) {
+            CGFloat maxTop = NSMaxY([scr visibleFrame]);
+            if (_resizeStartFrame.origin.y + newH > maxTop) {
+                newH = MAX(minSz.height, maxTop - _resizeStartFrame.origin.y);
+            }
+        }
+        f.size.height = newH;
+    } else if (_activeResizeMask & AetherResizeBottom) {
+        CGFloat newH = MAX(minSz.height, _resizeStartFrame.size.height - dy);
+        f.origin.y = NSMaxY(_resizeStartFrame) - newH;
+        f.size.height = newH;
+    }
+    return [self snapRectToBacking:f];
+}
+
+- (void)teardownInteractiveResizeIfIdle {
+    if (_activeResizeMask != AetherResizeNone || _resizePaintInFlight || _hasPendingResizeFrame) {
+        return;
+    }
+    if (_resizeDisplayLink) {
+        [_resizeDisplayLink invalidate];
+        [_resizeDisplayLink release];
+        _resizeDisplayLink = nil;
+    }
+    if (_resizeHasCoalescingOverride) {
+        [self enableCursorRects];
+        [NSEvent setMouseCoalescingEnabled:_resizePrevCoalescing];
+        _resizeHasCoalescingOverride = NO;
+    }
+    [[self contentView] setAutoresizesSubviews:YES];
+    if (self.dragWebView) {
+        [self.dragWebView evaluateJavaScript:@"delete document.documentElement.dataset.resizing; window.__aetherSyncMacDragRegions && window.__aetherSyncMacDragRegions();" completionHandler:nil];
+    }
+}
+
+- (void)startResizeDisplayLink {
+    if (_resizeDisplayLink) {
+        return;
+    }
+    if ([self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
+        CADisplayLink *dl = [self displayLinkWithTarget:self selector:@selector(onResizeDisplayLink:)];
+        if (dl) {
+            _resizeDisplayLink = [dl retain];
+            [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+    }
+}
+
+- (void)onResizeDisplayLink:(CADisplayLink *)sender {
+    (void)sender;
+    if (_activeResizeMask != AetherResizeNone && ([NSEvent pressedMouseButtons] & 1) == 0) {
+        _pendingResizeFrame = [self computeResizedFrameForMouse:[NSEvent mouseLocation]];
+        _hasPendingResizeFrame = YES;
+        _activeResizeMask = AetherResizeNone;
+    }
+    if (_resizePaintInFlight) {
+        return;
+    }
+    if (_activeResizeMask != AetherResizeNone) {
+        NSRect freshF = [self computeResizedFrameForMouse:[NSEvent mouseLocation]];
+        NSRect curWinF = [self frame];
+        if (fabs(freshF.size.width - _lastPaintedWebSize.width) >= 0.5 ||
+            fabs(freshF.size.height - _lastPaintedWebSize.height) >= 0.5 ||
+            fabs(freshF.origin.x - curWinF.origin.x) >= 0.5 ||
+            fabs(freshF.origin.y - curWinF.origin.y) >= 0.5) {
+            _pendingResizeFrame = freshF;
+            _hasPendingResizeFrame = YES;
+        }
+    }
+    if (_hasPendingResizeFrame) {
+        [self pumpLockstepInteractiveResize];
+    } else if (_activeResizeMask == AetherResizeNone) {
+        [self teardownInteractiveResizeIfIdle];
+    }
+}
+
+- (void)pumpLockstepInteractiveResize {
+    if (_resizePaintInFlight || !_hasPendingResizeFrame) {
+        return;
+    }
+    NSRect nextF = _pendingResizeFrame;
+    _hasPendingResizeFrame = NO;
+
+    if (!self.dragWebView || ![self.dragWebView respondsToSelector:@selector(_doAfterNextPresentationUpdate:)] ||
+        (fabs(nextF.size.width - _lastPaintedWebSize.width) < 0.5 &&
+         fabs(nextF.size.height - _lastPaintedWebSize.height) < 0.5)) {
+        [self commitLockstepWindowFrame:nextF];
+        [self teardownInteractiveResizeIfIdle];
+        return;
+    }
+
+    _resizePaintInFlight = YES;
+    uint64_t tok = ++_resizeStepToken;
+    AetherWindow *winRef = self;
+
+    __block BOOL done = NO;
+    void (^onReady)(void) = [^{
+        if (done || winRef->_resizeStepToken != tok) return;
+        done = YES;
+        winRef->_resizePaintInFlight = NO;
+        [winRef commitLockstepWindowFrame:nextF];
+        // CRITICAL: Never start the next preLayoutWebViewForTargetSize: synchronously in the same RunLoop/CATransaction
+        // turn as commitLockstepWindowFrame:, otherwise dragWebView.frame.origin.y gets overwritten to (H1 - H2) before
+        // WindowServer latches H1, causing bottom-anchored elements (#sidebarNav) to oscillate by +/-dH at VSync!
+        if (winRef->_resizeDisplayLink) {
+            if (winRef->_activeResizeMask == AetherResizeNone && !winRef->_hasPendingResizeFrame) {
+                [winRef teardownInteractiveResizeIfIdle];
+            }
+        } else if (winRef->_hasPendingResizeFrame) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [winRef pumpLockstepInteractiveResize];
+            });
+        } else {
+            [winRef teardownInteractiveResizeIfIdle];
+        }
+    } copy];
+
+    [self preLayoutWebViewForTargetSize:nextF.size];
+    [self.dragWebView _doAfterNextPresentationUpdate:onReady];
+    int64_t watchdogNs = (int64_t)(fmax(28.0, [self currentDisplayFrameInterval] * 2500.0) * (double)NSEC_PER_MSEC);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, watchdogNs), dispatch_get_main_queue(), onReady);
+    [onReady release];
+}
+
+- (void)sendEvent:(NSEvent *)event {
+    if (event && _activeResizeMask != AetherResizeNone) {
+        NSEventType et = [event type];
+        if (et == NSEventTypeLeftMouseDragged) {
+            _pendingResizeFrame = [self computeResizedFrameForMouse:[NSEvent mouseLocation]];
+            _hasPendingResizeFrame = YES;
+            if (!_resizeDisplayLink) {
+                [self pumpLockstepInteractiveResize];
+            }
+            return;
+        }
+        if (et == NSEventTypeLeftMouseUp) {
+            _pendingResizeFrame = [self computeResizedFrameForMouse:[NSEvent mouseLocation]];
+            _hasPendingResizeFrame = YES;
+            _activeResizeMask = AetherResizeNone;
+            if (!_resizeDisplayLink) {
+                [self pumpLockstepInteractiveResize];
+            }
+            return;
+        }
+    }
+
+    if (event && [event type] == NSEventTypeLeftMouseDown &&
+        (!event.window || event.window == self) &&
+        [self attachedSheet] == nil &&
+        ([self styleMask] & NSWindowStyleMaskFullScreen) == 0 &&
+        self.dragWebView != nil) {
+        NSEventModifierFlags mods = [event modifierFlags] & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift);
+        if (mods == 0) {
+            NSPoint winPt = [event locationInWindow];
+            NSView *frameView = [[self contentView] superview];
+            NSView *themeHit = frameView ? [frameView hitTest:winPt] : nil;
+            BOOL hitNativeControl = (themeHit != nil && [themeHit isKindOfClass:[NSControl class]]);
+
+            int rMask = hitNativeControl ? AetherResizeNone : [self hitResizeMaskAtWindowPoint:winPt];
+            if (rMask != AetherResizeNone) {
+                if (_resizeDisplayLink) {
+                    [_resizeDisplayLink invalidate];
+                    [_resizeDisplayLink release];
+                    _resizeDisplayLink = nil;
+                }
+                _zoomAnimGen++;
+                _isZoomAnimating = NO;
+                _resizeStepToken++;
+                _resizePaintInFlight = NO;
+                _hasPendingResizeFrame = NO;
+                _activeResizeMask = rMask;
+                _resizeStartMouse = [NSEvent mouseLocation];
+                _resizeStartFrame = [self frame];
+                _lastPaintedWebSize = _resizeStartFrame.size;
+                _hasSavedUnzoomedFrame = NO;
+                if (!_resizeHasCoalescingOverride) {
+                    _resizePrevCoalescing = [NSEvent isMouseCoalescingEnabled];
+                    [NSEvent setMouseCoalescingEnabled:NO];
+                    [self disableCursorRects];
+                    _resizeHasCoalescingOverride = YES;
+                }
+                [[self contentView] setAutoresizesSubviews:NO];
+                [self.dragWebView evaluateJavaScript:@"document.documentElement.dataset.resizing='1';" completionHandler:nil];
+                [self startResizeDisplayLink];
+                return;
+            }
+
+            NSPoint vPt = [self.dragWebView convertPoint:winPt fromView:nil];
+            CGFloat cssX = vPt.x;
+            CGFloat cssY = [self.dragWebView isFlipped] ? vPt.y : (self.dragWebView.bounds.size.height - vPt.y);
+            BOOL inTrafficLights = (cssY <= 34.0 && cssX <= 78.0);
+
+            if (!inTrafficLights && !hitNativeControl && [self isCSSPointInDragRegion:NSMakePoint(cssX, cssY)]) {
+                _zoomAnimGen++;
+                _isZoomAnimating = NO;
+                if (![self isKeyWindow]) {
+                    [self makeKeyAndOrderFront:nil];
+                }
+                if ([event clickCount] >= 2 && cssY <= 60.0) {
+                    [self performNativeDoubleClickAction];
+                    return;
+                }
+                [self performZeroDeadZoneLowLatencyDrag];
+                return;
+            }
+        }
+    }
+    [super sendEvent:event];
+}
+@end
+
+@interface AetherWebView : WKWebView
+@end
+
+@implementation AetherWebView
+- (NSView *)hitTest:(NSPoint)point {
+    NSWindow *w = [self window];
+    if ([w isKindOfClass:[AetherWindow class]] && ((AetherWindow *)w).isActivelyDragging) {
+        return nil;
+    }
+    return [super hitTest:point];
+}
+@end
+
+@interface AetherAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
+@property (strong) AetherWindow *window;
+@property (assign) WKWebView *webView;
 - (void)replayDockFromMenu:(id)sender;
 @end
 
@@ -348,6 +1084,7 @@ static void applyFreeformIconAndBreakJail(NSApplication *app);
         gShouldPlayInitialBreakout = NO;
         [webView evaluateJavaScript:@"window.playBrandBreakout && window.playBrandBreakout();" completionHandler:nil];
     }
+    [webView evaluateJavaScript:@"window.__aetherSyncMacDragRegions && window.__aetherSyncMacDragRegions();" completionHandler:nil];
 }
 - (void)replayDockFromMenu:(id)sender {
     if (gDockBreakoutView) {
@@ -358,21 +1095,10 @@ static void applyFreeformIconAndBreakJail(NSApplication *app);
     }
 }
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
-    if ([[message name] isEqualToString:@"windowDrag"] && self.window) {
-        NSEvent *ev = [NSApp currentEvent];
-        if (!ev || (ev.type != NSEventTypeLeftMouseDown && ev.type != NSEventTypeLeftMouseDragged)) {
-            NSEvent *cached = self.webView ? self.webView.lastMouseDownEvent : nil;
-            if (cached && ([NSEvent pressedMouseButtons] & 1) != 0) {
-                ev = cached;
-            }
+    if ([[message name] isEqualToString:@"dragRegions"] && self.window) {
+        if ([message.body isKindOfClass:[NSDictionary class]]) {
+            [self.window updateDragRegionsFromDictionary:(NSDictionary *)message.body];
         }
-        if (ev) {
-            [self.window performWindowDragWithEvent:ev];
-        }
-        return;
-    }
-    if ([[message name] isEqualToString:@"windowZoom"] && self.window) {
-        [self.window performZoom:nil];
         return;
     }
     if ([[message name] isEqualToString:@"replayDock"] && gDockBreakoutView) {
@@ -389,7 +1115,57 @@ static void applyFreeformIconAndBreakJail(NSApplication *app);
             } else {
                 [self.window setAppearance:nil];
             }
+            if (self.window.rightFillView) {
+                self.window.rightFillView.themeMode = mode;
+                [self.window.rightFillView syncLayerBackgroundColor];
+            }
         });
+    }
+}
+- (BOOL)windowShouldZoom:(NSWindow *)window toFrame:(NSRect)newFrame {
+    if ([window isKindOfClass:[AetherWindow class]]) {
+        [(AetherWindow *)window toggleLockstepZoom];
+        return NO;
+    }
+    return YES;
+}
+- (void)windowWillStartLiveResize:(NSNotification *)notification {
+    if (self.webView) {
+        [self.webView evaluateJavaScript:@"document.documentElement.dataset.resizing='1';" completionHandler:nil];
+    }
+}
+- (void)windowDidEndLiveResize:(NSNotification *)notification {
+    if (self.webView) {
+        [self.webView evaluateJavaScript:@"delete document.documentElement.dataset.resizing; window.__aetherSyncMacDragRegions && window.__aetherSyncMacDragRegions();" completionHandler:nil];
+    }
+}
+- (void)webView:(WKWebView *)webView
+    runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+              initiatedByFrame:(WKFrameInfo *)frame
+             completionHandler:(void (^)(NSArray<NSURL *> *URLs))completionHandler {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    [panel setCanChooseFiles:YES];
+    BOOL canChooseDirs = NO;
+    if (parameters && [parameters respondsToSelector:@selector(allowsDirectories)]) {
+        canChooseDirs = [parameters allowsDirectories];
+    }
+    [panel setCanChooseDirectories:canChooseDirs];
+    [panel setAllowsMultipleSelection:(parameters ? [parameters allowsMultipleSelection] : NO)];
+    [panel setResolvesAliases:YES];
+    void (^copiedHandler)(NSArray<NSURL *> *) = [completionHandler copy];
+    if (self.window) {
+        [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
+            if (result == NSModalResponseOK) {
+                copiedHandler([panel URLs]);
+            } else {
+                copiedHandler(nil);
+            }
+            [copiedHandler release];
+        }];
+    } else {
+        NSModalResponse res = [panel runModal];
+        copiedHandler(res == NSModalResponseOK ? [panel URLs] : nil);
+        [copiedHandler release];
     }
 }
 - (void)windowWillClose:(NSNotification *)notification {
@@ -527,11 +1303,12 @@ static void launchWKWebView(const char *cTitle, const char *cURL) {
 
         NSRect frame = NSMakeRect(0, 0, 1180, 760);
         NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        AetherWindow *window = [[AetherWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
         [window setTitle:[NSString stringWithUTF8String:cTitle]];
         [window setTitlebarAppearsTransparent:YES];
         [window setTitleVisibility:NSWindowTitleHidden];
-        [window setMovableByWindowBackground:YES];
+        [window setMovableByWindowBackground:NO];
+        [window setPreservesContentDuringLiveResize:NO];
         [window setMinSize:NSMakeSize(880, 580)];
         [window center];
         [window setDelegate:delegate];
@@ -544,34 +1321,132 @@ static void launchWKWebView(const char *cTitle, const char *cURL) {
         [vibrancyView setBlendingMode:NSVisualEffectBlendingModeBehindWindow];
         [vibrancyView setState:NSVisualEffectStateFollowsWindowActiveState];
 
+        // Pure CALayer right-pane pre-fill inside vibrancyView (x = 274..width): keeps 0..274 native behind-window
+        // frosted glass 100% intact while expanding at 0.000ms in the UI process during rapid right/bottom resize.
+        AetherRightFillView *rightFill = [[AetherRightFillView alloc] initWithFrame:NSMakeRect(274.0, 0.0, contentBounds.size.width - 274.0, contentBounds.size.height)];
+        [rightFill setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
+        [rightFill setWantsLayer:YES];
+        rightFill.themeMode = @"auto";
+        [rightFill syncLayerBackgroundColor];
+        [vibrancyView addSubview:rightFill];
+        window.rightFillView = rightFill;
+
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         [[cfg userContentController] addScriptMessageHandler:delegate name:@"replayDock"];
         [[cfg userContentController] addScriptMessageHandler:delegate name:@"setTheme"];
-        [[cfg userContentController] addScriptMessageHandler:delegate name:@"windowDrag"];
-        [[cfg userContentController] addScriptMessageHandler:delegate name:@"windowZoom"];
+        [[cfg userContentController] addScriptMessageHandler:delegate name:@"dragRegions"];
         NSString *nativeScriptSrc =
             @"document.documentElement.dataset.macosNative='1';"
              "(function(){"
              "  if (window.__aetherMacDragBound) return;"
              "  window.__aetherMacDragBound = true;"
-             "  var noDragSel = 'button,a,input,select,textarea,label,summary,[role=\"button\"],[contenteditable=\"true\"],.btn,.icon-btn,.pill-btn,.pill-switch-btn,.nav-btn,.nav-item,.peer-list,.peer-item,.peer-card,.brand-icon-wrap,.chip,.pty-tab,.tab-btn,canvas,.xterm';"
-             "  document.addEventListener('mousedown', function(e) {"
-             "    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;"
-             "    var t = e.target;"
-             "    if (!t || !t.closest) return;"
-             "    if (t.closest(noDragSel)) return;"
-             "    var inDragRegion = (e.clientY <= 52) || Boolean(t.closest('.topbar, .brand, .sec-title, .sidebar'));"
-             "    if (!inDragRegion) return;"
-             "    if (e.detail === 2) {"
-             "      e.preventDefault();"
-             "      window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.windowZoom && window.webkit.messageHandlers.windowZoom.postMessage(1);"
-             "      return;"
+             "  var noDragSel = 'button,a,input,select,textarea,label,summary,[role=\"button\"],[contenteditable=\"true\"],.btn,.icon-btn,.pill-btn,.pill-switch-btn,.nav-btn,.nav-item,.peer-card,.peer-item,.brand-icon-wrap,.chip,.pty-tab,.tab-btn,canvas,.xterm,[data-no-drag=\"1\"]';"
+             "  var lastSig = '';"
+             "  var rafId = 0;"
+             "  function isVisible(el) {"
+             "    if (!el || !el.getBoundingClientRect) return false;"
+             "    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;"
+             "    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none')) return false;"
+             "    var r = el.getBoundingClientRect();"
+             "    return r.width > 0.5 && r.height > 0.5;"
+             "  }"
+             "  function intersectsAny(r, list) {"
+             "    for (var i = 0; i < list.length; i++) {"
+             "      var d = list[i];"
+             "      if (r.right > d[0] && r.left < d[0] + d[2] && r.bottom > d[1] && r.top < d[1] + d[3]) return true;"
              "    }"
-             "    if (e.detail === 1) {"
-             "      e.preventDefault();"
-             "      window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.windowDrag && window.webkit.messageHandlers.windowDrag.postMessage(1);"
+             "    return false;"
+             "  }"
+             "  function computeRegions() {"
+             "    var vw = window.innerWidth || 0;"
+             "    var vh = window.innerHeight || 0;"
+             "    if (vw <= 0 || vh <= 0) return { drag: [], noDrag: [] };"
+             "    var uu = document.getElementById('uuDesktopOverlay');"
+             "    if (uu && !uu.classList.contains('is-hidden')) return { drag: [], noDrag: [], sidebarWidth: 0 };"
+             "    var sbEl = document.querySelector('.sidebar');"
+             "    var curSw = isVisible(sbEl) ? Math.round(sbEl.getBoundingClientRect().width) : 0;"
+             "    if (document.querySelector('.modal-backdrop.open')) return { drag: [], noDrag: [], sidebarWidth: curSw };"
+             "    var drag = [];"
+             "    var noDrag = [];"
+             "    var sidebarWidth = 0;"
+             "    var ob = document.getElementById('onboardingLayer');"
+             "    if (ob && !ob.classList.contains('is-hidden')) {"
+             "      drag.push([0, 0, vw, 44]);"
+             "    } else {"
+             "      drag.push([0, 0, vw, 34]);"
+             "      var topbar = document.querySelector('.topbar');"
+             "      if (isVisible(topbar)) {"
+             "        var tr = topbar.getBoundingClientRect();"
+             "        drag.push([Math.floor(tr.left), Math.floor(tr.top), Math.ceil(tr.width), Math.ceil(tr.height)]);"
+             "      }"
+             "      var sidebar = document.querySelector('.sidebar');"
+             "      if (isVisible(sidebar)) {"
+             "        var sr = sidebar.getBoundingClientRect();"
+             "        sidebarWidth = Math.round(sr.width);"
+             "        drag.push([Math.floor(sr.left), Math.floor(sr.top), Math.ceil(sr.width), Math.ceil(sr.height)]);"
+             "      }"
              "    }"
-             "  }, true);"
+             "    var items = document.querySelectorAll(noDragSel);"
+             "    for (var i = 0; i < items.length; i++) {"
+             "      var el = items[i];"
+             "      if (!isVisible(el)) continue;"
+             "      var r = el.getBoundingClientRect();"
+             "      if (!intersectsAny(r, drag)) continue;"
+             "      noDrag.push([Math.floor(r.left - 1), Math.floor(r.top - 1), Math.ceil(r.width + 2), Math.ceil(r.height + 2)]);"
+             "    }"
+             "    var peerList = document.getElementById('peerList');"
+             "    if (peerList && isVisible(peerList) && peerList.scrollHeight > peerList.clientHeight + 2) {"
+             "      var pr = peerList.getBoundingClientRect();"
+             "      noDrag.push([Math.floor(pr.right - 14), Math.floor(pr.top), 16, Math.ceil(pr.height)]);"
+             "    }"
+             "    return { drag: drag, noDrag: noDrag, sidebarWidth: sidebarWidth };"
+             "  }"
+             "  function syncNow() {"
+             "    rafId = 0;"
+             "    var mh = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.dragRegions;"
+             "    if (!mh) return;"
+             "    var payload = computeRegions();"
+             "    var sig = JSON.stringify(payload);"
+             "    if (sig === lastSig) return;"
+             "    lastSig = sig;"
+             "    mh.postMessage(payload);"
+             "  }"
+             "  function scheduleSync() {"
+             "    if (rafId) return;"
+             "    rafId = window.requestAnimationFrame(syncNow);"
+             "  }"
+             "  window.__aetherSyncMacDragRegions = function() { lastSig = ''; scheduleSync(); };"
+             "  function attachObservers() {"
+             "    scheduleSync();"
+             "    if (typeof ResizeObserver === 'function') {"
+             "      var ro = new ResizeObserver(scheduleSync);"
+             "      if (document.documentElement) ro.observe(document.documentElement);"
+             "      ['.topbar', '.sidebar', '#peerList'].forEach(function(s){"
+             "        var el = document.querySelector(s); if (el) ro.observe(el);"
+             "      });"
+             "    }"
+             "    if (typeof MutationObserver === 'function' && document.body) {"
+             "      var mo = new MutationObserver(scheduleSync);"
+             "      mo.observe(document.body, { childList: true });"
+             "      ['.topbar', '.sidebar'].forEach(function(s){"
+             "        var el = document.querySelector(s);"
+             "        if (el) mo.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });"
+             "      });"
+             "      document.querySelectorAll('#uuDesktopOverlay, #onboardingLayer, .modal-backdrop').forEach(function(el){"
+             "        mo.observe(el, { attributes: true, attributeFilter: ['class', 'style', 'aria-hidden'] });"
+             "      });"
+             "    }"
+             "    var pl = document.getElementById('peerList');"
+             "    if (pl) pl.addEventListener('scroll', scheduleSync, { passive: true });"
+             "    setTimeout(scheduleSync, 250);"
+             "  }"
+             "  window.addEventListener('resize', scheduleSync, { passive: true });"
+             "  if (document.readyState === 'loading') {"
+             "    document.addEventListener('DOMContentLoaded', attachObservers, { once: true });"
+             "  } else {"
+             "    attachObservers();"
+             "  }"
+             "  window.addEventListener('load', function(){ lastSig = ''; scheduleSync(); }, { once: true });"
              "})();";
         WKUserScript *nativeTagScript = [[WKUserScript alloc] initWithSource:nativeScriptSrc
                                                                injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -580,9 +1455,14 @@ static void launchWKWebView(const char *cTitle, const char *cURL) {
 
         AetherWebView *webview = [[AetherWebView alloc] initWithFrame:[vibrancyView bounds] configuration:cfg];
         [webview setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
+        if ([webview respondsToSelector:@selector(setClipsToBounds:)]) {
+            [webview setClipsToBounds:NO];
+        }
         [webview setValue:@NO forKey:@"drawsBackground"];
         [webview setNavigationDelegate:delegate];
+        [webview setUIDelegate:delegate];
         delegate.webView = webview;
+        window.dragWebView = webview;
 
         [vibrancyView addSubview:webview];
         [window setContentView:vibrancyView];

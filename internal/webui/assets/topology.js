@@ -159,6 +159,7 @@
     var canvasH = 0;
     var destroyed = false;
     var resizeObserver = null;
+    var resizeRafId = 0;
 
     function clampCoord(x, y, w, h) {
       var padX = Math.min(54, w * 0.14);
@@ -931,8 +932,20 @@
       render();
     }
 
+    function scheduleResize() {
+      if (destroyed || resizeRafId) return;
+      if (typeof global.requestAnimationFrame === 'function') {
+        resizeRafId = global.requestAnimationFrame(function (ts) {
+          resizeRafId = 0;
+          if (!destroyed && syncSize()) render(ts);
+        });
+      } else if (syncSize()) {
+        render();
+      }
+    }
+
     function onWindowResize() {
-      if (syncSize()) render();
+      scheduleResize();
     }
 
     function onVisibilityChange() {
@@ -945,14 +958,14 @@
     canvasEl.addEventListener('pointercancel', finishPointer);
     canvasEl.addEventListener('pointerleave', onPointerLeave);
     if (typeof global.addEventListener === 'function') {
-      global.addEventListener('resize', onWindowResize);
+      global.addEventListener('resize', onWindowResize, { passive: true });
     }
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(function () {
-        if (!destroyed && syncSize()) render();
+        if (!destroyed) scheduleResize();
       });
       resizeObserver.observe(canvasEl.parentElement || canvasEl);
     }
@@ -998,6 +1011,10 @@
       if (rafId && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
         rafId = 0;
+      }
+      if (resizeRafId && typeof global.cancelAnimationFrame === 'function') {
+        global.cancelAnimationFrame(resizeRafId);
+        resizeRafId = 0;
       }
       if (resizeObserver) {
         resizeObserver.disconnect();

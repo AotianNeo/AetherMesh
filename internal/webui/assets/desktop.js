@@ -100,7 +100,7 @@
       toastShotSaved: '已保存屏幕截图 PNG',
       toastShotEmpty: '暂无可保存的画面帧',
       toastUploadOk: '文件已上传到远端',
-      toastUploadTooBig: '单个上传文件不能超过 16 MiB',
+      toastUploadTooBig: '单个上传文件不能超过 256 MiB',
       toastDownloadOk: '文件下载已保存',
       toastDownloadTruncated: '文件较大已截断下载',
       toastViewOnlyBlocked: '当前为只看模式，已锁定远端输入'
@@ -190,7 +190,7 @@
       toastShotSaved: 'Screenshot saved as PNG',
       toastShotEmpty: 'No rendered frame available yet',
       toastUploadOk: 'File uploaded to remote computer',
-      toastUploadTooBig: 'Upload exceeds 16 MiB limit',
+      toastUploadTooBig: 'Upload exceeds 256 MiB limit',
       toastDownloadOk: 'File downloaded',
       toastDownloadTruncated: 'File was truncated due to size limit',
       toastViewOnlyBlocked: 'View-only mode is active; remote input is locked'
@@ -301,10 +301,17 @@
     var panY = 0;
 
     var quality = parseInt(safeGetLS(STORAGE_KEYS.quality, '72'), 10) || 72;
-    var fps = parseInt(safeGetLS(STORAGE_KEYS.fps, '15'), 10) || 15;
-    var maxWidth = parseInt(safeGetLS(STORAGE_KEYS.maxWidth, '1280'), 10) || 1280;
+    var fps = parseInt(safeGetLS(STORAGE_KEYS.fps, '60'), 10) || 60;
+    var maxWidth = parseInt(safeGetLS(STORAGE_KEYS.maxWidth, '1920'), 10) || 1920;
     var viewOnly = false;
     var annotateMode = false;
+    var activeCodec = 'jpeg';
+    var videoDecoder = null;
+    var videoDecoderCodec = '';
+    var videoWaitingKey = true;
+    var lastKeyReqAt = 0;
+    var pointerLocked = false;
+    var canvasCtx = null;
 
     var defaultTouch = (API && API.getProfile && API.getProfile() === 'mobile') || isTouchCapable() ? 'trackpad' : 'direct';
     var controlMode = safeGetLS(STORAGE_KEYS.controlMode, defaultTouch);
@@ -536,9 +543,14 @@
 
       if (fpsEl) fpsEl.textContent = fpsVal + ' FPS';
       if (rttEl) rttEl.textContent = measuredRttMs > 0 ? (measuredRttMs + ' ms') : '— ms';
-      if (bwEl) bwEl.textContent = kbpsVal + ' KB/s';
+      if (bwEl) {
+        bwEl.textContent = kbpsVal >= 1024 ? ((kbpsVal * 8 / 1024).toFixed(1) + ' Mbps') : (kbpsVal + ' KB/s');
+      }
       if (resEl) resEl.textContent = (frameW && frameH) ? (frameW + '×' + frameH) : '--×--';
-      if (protoEl) protoEl.textContent = formatPeerProto(peerInfo);
+      if (protoEl) {
+        var codecTag = activeCodec === 'h264' ? 'H.264 HW' : 'JPEG';
+        protoEl.textContent = codecTag + ' · ' + formatPeerProto(peerInfo);
+      }
       if (modeEl) {
         if (annotateMode) modeEl.textContent = tr('annotatingTag');
         else if (viewOnly) modeEl.textContent = tr('viewOnlyTag');
@@ -574,6 +586,14 @@
       if (fsBtn) {
         var isFs = typeof document !== 'undefined' && Boolean(document.fullscreenElement);
         fsBtn.textContent = isFs ? tr('exitFullscreen') : tr('fullscreen');
+      }
+      var plBtn = byId('uuMiniPointerLockBtn');
+      if (plBtn) {
+        var canLock = typeof document !== 'undefined' && typeof HTMLElement !== 'undefined' &&
+          Boolean(HTMLElement.prototype.requestPointerLock) && !viewOnly && !annotateMode;
+        plBtn.classList.toggle('is-hidden', !canLock);
+        plBtn.classList.toggle('uu-mini-accent', pointerLocked);
+        plBtn.textContent = pointerLocked ? '解锁鼠标' : '锁鼠标';
       }
     }
 
@@ -784,11 +804,21 @@
       updateControlPanelUI();
     }
 
+    function getLowLatencyCanvasCtx(canvas) {
+      if (!canvas || typeof canvas.getContext !== 'function') return null;
+      if (canvasCtx && canvasCtx.canvas === canvas) return canvasCtx;
+      try {
+        canvasCtx = canvas.getContext('2d', { desynchronized: true, alpha: false }) || canvas.getContext('2d');
+      } catch (_) {
+        canvasCtx = canvas.getContext('2d');
+      }
+      return canvasCtx;
+    }
+
     function drawBitmapToCanvas(bmp, w, h) {
       var canvas = byId('uuDesktopCanvas');
-      if (!canvas || typeof canvas.getContext !== 'function') return;
-      var ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      var ctx = getLowLatencyCanvasCtx(canvas);
+      if (!canvas || !ctx) return;
 
       var sizeChanged = (canvas.width !== w || canvas.height !== h || frameW !== w || frameH !== h);
       if (sizeChanged) {
@@ -804,6 +834,156 @@
       if (mask && !mask.classList.contains('is-hidden')) {
         mask.classList.add('is-hidden');
       }
+    }
+
+    function canUseWebCodecsH264() {
+      return typeof global.VideoDecoder === 'function' && typeof global.EncodedVideoChunk === 'function';
+    }
+
+    function requestRemoteKeyframe() {
+      var now = Date.now();
+      if (now - lastKeyReqAt < 250) return;
+      lastKeyReqAt = now;
+      if (ws && ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({ kind: 'request_keyframe', session_id: sessionId }));
+        } catch (_) {}
+      }
+    }
+
+    function hex2(b) {
+      var s = (b & 0xff).toString(16);
+      return s.length < 2 ? ('0' + s) : s;
+    }
+
+    // Parse SPS NALU (type 7) inside an Annex-B IDR frame to build the exact WebCodecs avc1.PPCCLL codec string.
+    function parseAnnexBSPSCodec(u8) {
+      for (var i = 0; i + 7 < u8.length; i++) {
+        if (u8[i] === 0 && u8[i + 1] === 0) {
+          var startLen = 0;
+          if (u8[i + 2] === 1) startLen = 3;
+          else if (u8[i + 2] === 0 && u8[i + 3] === 1) startLen = 4;
+          if (startLen > 0) {
+            var nalPos = i + startLen;
+            if (nalPos + 3 < u8.length && (u8[nalPos] & 0x1f) === 7) {
+              return 'avc1.' + hex2(u8[nalPos + 1]) + hex2(u8[nalPos + 2]) + hex2(u8[nalPos + 3]);
+            }
+          }
+        }
+      }
+      return 'avc1.4d0032';
+    }
+
+    function resetVideoDecoder() {
+      if (videoDecoder) {
+        try { videoDecoder.close(); } catch (_) {}
+        videoDecoder = null;
+      }
+      videoDecoderCodec = '';
+      videoWaitingKey = true;
+    }
+
+    function ensureVideoDecoder(codecStr) {
+      if (!canUseWebCodecsH264()) return false;
+      if (videoDecoder && videoDecoder.state === 'configured' && videoDecoderCodec === codecStr) {
+        return true;
+      }
+      resetVideoDecoder();
+      try {
+        videoDecoder = new global.VideoDecoder({
+          output: function (videoFrame) {
+            try {
+              if (active) {
+                var w = videoFrame.displayWidth || videoFrame.codedWidth || frameW || 1280;
+                var h = videoFrame.displayHeight || videoFrame.codedHeight || frameH || 720;
+                drawBitmapToCanvas(videoFrame, w, h);
+              }
+            } finally {
+              videoFrame.close();
+            }
+          },
+          error: function () {
+            resetVideoDecoder();
+            requestRemoteKeyframe();
+          }
+        });
+        videoDecoder.configure({
+          codec: codecStr,
+          optimizeForLatency: true,
+          hardwareAcceleration: 'prefer-hardware'
+        });
+        videoDecoderCodec = codecStr;
+        videoWaitingKey = true;
+        return true;
+      } catch (_) {
+        resetVideoDecoder();
+        return false;
+      }
+    }
+
+    function decodeH264AEDVFrame(u8, isKey, tsUS, byteCount) {
+      frameSamples.push({ t: Date.now(), bytes: byteCount });
+      activeCodec = 'h264';
+      if (videoWaitingKey && !isKey) {
+        requestRemoteKeyframe();
+        return;
+      }
+      if (isKey) {
+        var codecStr = parseAnnexBSPSCodec(u8);
+        if (!ensureVideoDecoder(codecStr)) {
+          // Hardware H.264 decoder unavailable at runtime: hot-fallback to binary JPEG.
+          hotUpdateStream({ codec: 'jpeg' });
+          return;
+        }
+      }
+      if (!videoDecoder || videoDecoder.state !== 'configured') {
+        requestRemoteKeyframe();
+        return;
+      }
+      // Guard against decode queue buildup under heavy GPU load: drop non-key delta & recover on next IDR.
+      if (!isKey && videoDecoder.decodeQueueSize > 4) {
+        videoWaitingKey = true;
+        requestRemoteKeyframe();
+        return;
+      }
+      try {
+        var chunk = new global.EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: tsUS >= 0 ? tsUS : Date.now() * 1000,
+          data: u8
+        });
+        videoDecoder.decode(chunk);
+        if (isKey) videoWaitingKey = false;
+      } catch (_) {
+        resetVideoDecoder();
+        requestRemoteKeyframe();
+      }
+    }
+
+    function handleAEDVBinaryPacket(u8) {
+      if (!u8 || u8.length < 26) return false;
+      if (u8[0] !== 0x41 || u8[1] !== 0x45 || u8[2] !== 0x44 || u8[3] !== 0x56) return false;
+      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      var codec = u8[4];
+      var isKey = (u8[5] & 0x01) !== 0;
+      var hiTS = dv.getUint32(14, false);
+      var loTS = dv.getUint32(18, false);
+      var tsUS = hiTS * 4294967296 + loTS;
+      var payloadLen = dv.getUint32(22, false);
+      if (payloadLen <= 0 || 26 + payloadLen > u8.length) return true;
+      var payload = u8.subarray(26, 26 + payloadLen);
+
+      if (codec === 1) {
+        decodeH264AEDVFrame(payload, isKey, tsUS, payloadLen);
+        return true;
+      }
+      if (codec === 2) {
+        activeCodec = 'jpeg';
+        pendingFrame = new Blob([payload], { type: 'image/jpeg' });
+        pumpFrameQueue();
+        return true;
+      }
+      return true;
     }
 
     function decodeAndDrawBlob(blob, byteCount) {
@@ -897,12 +1077,19 @@
       wsManualClose = false;
       var url = API.desktopWSURL(target, sessionId);
       var sock = new WebSocket(url);
-      sock.binaryType = 'blob';
+      sock.binaryType = 'arraybuffer';
       sock.onopen = function () {
+        if (activeCodec === 'h264') {
+          requestRemoteKeyframe();
+        }
         syncHUD();
       };
       sock.onmessage = function (ev) {
         if (!active) return;
+        if (ev.data instanceof ArrayBuffer) {
+          var u8 = new Uint8Array(ev.data);
+          if (handleAEDVBinaryPacket(u8)) return;
+        }
         pendingFrame = ev.data;
         pumpFrameQueue();
       };
@@ -944,18 +1131,23 @@
 
       try {
         var t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        var reqCodec = patch.codec !== undefined ? patch.codec : (canUseWebCodecsH264() ? 'h264' : 'jpeg');
         var r = await API.startDesktop(target, {
           fps: fps,
           quality: quality,
           max_width: maxWidth,
           view_only: viewOnly,
-          show_cursor: showCursor
+          show_cursor: showCursor,
+          codec: reqCodec
         });
         var t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         measuredRttMs = Math.max(1, Math.round(t1 - t0));
+        if (r && r.codec) activeCodec = r.codec;
         if (r && r.session_id && r.session_id !== sessionId) {
           sessionId = r.session_id;
           connectWebSocket();
+        } else if (activeCodec === 'h264') {
+          requestRemoteKeyframe();
         }
         syncHUD();
       } catch (err) {
@@ -1020,19 +1212,23 @@
       hudTimer = setInterval(syncHUD, 450);
 
       try {
+        resetVideoDecoder();
         var t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        var preferredCodec = opts.codec || (canUseWebCodecsH264() ? 'h264' : 'jpeg');
         var r = await API.startDesktop(target, {
           fps: fps,
           quality: quality,
           max_width: maxWidth,
           view_only: viewOnly,
-          show_cursor: showCursor
+          show_cursor: showCursor,
+          codec: preferredCodec
         });
         var t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         measuredRttMs = Math.max(1, Math.round(t1 - t0));
         if (!active) return;
 
         sessionId = (r && r.session_id) || '';
+        activeCodec = (r && r.codec) || 'jpeg';
         if (r && r.width && r.height) {
           frameW = r.width;
           frameH = r.height;
@@ -1066,6 +1262,11 @@
       hudTimer = null;
       pendingFrame = null;
       decodeBusy = false;
+      resetVideoDecoder();
+      if (typeof document !== 'undefined' && document.pointerLockElement && typeof document.exitPointerLock === 'function') {
+        try { document.exitPointerLock(); } catch (_) {}
+      }
+      pointerLocked = false;
 
       if (ws) {
         wsManualClose = true;
@@ -1399,14 +1600,24 @@
     }
 
     async function downloadRemoteFile(remotePath, filename) {
-      if (!fileTarget || !API || typeof API.readFile !== 'function') return;
+      if (!fileTarget || !API) return;
       var statusEl = byId('uuFileStatusText');
       if (statusEl) statusEl.textContent = filename + ' ...';
       try {
-        var r = await API.readFile(fileTarget, remotePath);
-        var bytes = base64ToBytes(r.content_base64 || '');
-        if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof document !== 'undefined') {
-          var blob = new Blob([bytes], { type: 'application/octet-stream' });
+        var blob, byteLen = 0, truncated = false;
+        if (typeof API.downloadFileStream === 'function') {
+          var sr = await API.downloadFileStream(fileTarget, remotePath);
+          blob = sr.blob;
+          byteLen = blob ? blob.size : sr.size;
+          truncated = Boolean(sr.truncated);
+        } else if (typeof API.readFile === 'function') {
+          var r = await API.readFile(fileTarget, remotePath);
+          var bytes = base64ToBytes(r.content_base64 || '');
+          blob = new Blob([bytes], { type: 'application/octet-stream' });
+          byteLen = bytes.length;
+          truncated = Boolean(r.truncated);
+        }
+        if (blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof document !== 'undefined') {
           var url = URL.createObjectURL(blob);
           var a = document.createElement('a');
           a.href = url;
@@ -1416,8 +1627,8 @@
           document.body.removeChild(a);
           setTimeout(function () { URL.revokeObjectURL(url); }, 2500);
         }
-        onToast(r.truncated ? tr('toastDownloadTruncated') : (tr('toastDownloadOk') + ': ' + filename));
-        if (statusEl) statusEl.textContent = filename + ' (' + formatBytes(bytes.length) + ')';
+        onToast(truncated ? tr('toastDownloadTruncated') : (tr('toastDownloadOk') + ': ' + filename));
+        if (statusEl) statusEl.textContent = filename + ' (' + formatBytes(byteLen) + ')';
       } catch (err) {
         onToast((err && err.message) || String(err));
         if (statusEl) statusEl.textContent = (err && err.message) || String(err);
@@ -1425,20 +1636,24 @@
     }
 
     async function uploadLocalFiles(fileList) {
-      if (!fileList || !fileList.length || !fileTarget || !API || typeof API.writeFile !== 'function') return;
+      if (!fileList || !fileList.length || !fileTarget || !API) return;
       var statusEl = byId('uuFileStatusText');
       for (var i = 0; i < fileList.length; i++) {
         var f = fileList[i];
-        if (f.size > 16 * 1024 * 1024) {
+        if (f.size > 256 * 1024 * 1024) {
           onToast(tr('toastUploadTooBig') + ': ' + f.name);
           continue;
         }
         if (statusEl) statusEl.textContent = f.name + ' ...';
         try {
-          var buf = await f.arrayBuffer();
-          var b64 = bytesToBase64(new Uint8Array(buf));
           var remotePath = joinRemotePath(fileCurrentPath || '/', f.name);
-          await API.writeFile(fileTarget, remotePath, b64, { create_dirs: true });
+          if (typeof API.uploadFileStream === 'function') {
+            await API.uploadFileStream(fileTarget, remotePath, f);
+          } else {
+            var buf = await f.arrayBuffer();
+            var b64 = bytesToBase64(new Uint8Array(buf));
+            await API.writeFile(fileTarget, remotePath, b64, { create_dirs: true });
+          }
           onToast(tr('toastUploadOk') + ': ' + f.name);
         } catch (err) {
           onToast((err && err.message) || String(err));
@@ -1482,9 +1697,16 @@
 
     function sendNormalizedMove(x, y, force) {
       var now = Date.now();
-      if (!force && now - lastMoveSentAt < 22) return;
+      if (!force && now - lastMoveSentAt < 4) return;
       lastMoveSentAt = now;
       sendInput({ kind: 'move', x: x, y: y });
+    }
+
+    function sendRelativeGamingMove(dxPx, dyPx) {
+      if (!dxPx && !dyPx) return;
+      var w = Math.max(frameW || 1280, 640);
+      var h = Math.max(frameH || 720, 360);
+      sendInput({ kind: 'rel_move', dx: clamp(dxPx / w, -0.5, 0.5), dy: clamp(dyPx / h, -0.5, 0.5) });
     }
 
     function bindStageInteractions() {
@@ -1533,11 +1755,34 @@
       // Desktop mouse interactions (Direct mode)
       canvas.addEventListener('mousemove', function (e) {
         if (!active || viewOnly || annotateMode || controlMode !== 'direct') return;
+        if (pointerLocked) {
+          sendRelativeGamingMove(e.movementX || 0, e.movementY || 0);
+          return;
+        }
         var p = normCanvasPoint(e.clientX, e.clientY);
         cursorX = p.x;
         cursorY = p.y;
         sendNormalizedMove(p.x, p.y, false);
       });
+      if (typeof document !== 'undefined') {
+        document.addEventListener('pointerlockchange', function () {
+          pointerLocked = Boolean(document.pointerLockElement && document.pointerLockElement === canvas);
+          updateTopMiniBar();
+        });
+      }
+      var plBtn = byId('uuMiniPointerLockBtn');
+      if (plBtn) {
+        plBtn.addEventListener('click', function () {
+          if (!active || viewOnly || annotateMode) return;
+          if (pointerLocked) {
+            if (typeof document !== 'undefined' && typeof document.exitPointerLock === 'function') {
+              try { document.exitPointerLock(); } catch (_) {}
+            }
+          } else if (canvas && typeof canvas.requestPointerLock === 'function') {
+            try { canvas.requestPointerLock(); } catch (_) {}
+          }
+        });
+      }
       canvas.addEventListener('mousedown', function (e) {
         if (!active || viewOnly || annotateMode || controlMode !== 'direct') return;
         e.preventDefault();
@@ -1957,19 +2202,28 @@
         });
       });
 
-      if (typeof window !== 'undefined') {
-        window.addEventListener('blur', releaseAllInputs);
-        window.addEventListener('resize', function () {
-          if (!active) return;
-          applyBallPosition();
-          applyViewportLayout();
-        });
-        window.addEventListener('orientationchange', function () {
-          if (!active) return;
-          setTimeout(function () {
+      var layoutRafId = 0;
+      var scheduleViewportSync = function () {
+        if (!active || layoutRafId) return;
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          layoutRafId = window.requestAnimationFrame(function () {
+            layoutRafId = 0;
+            if (!active) return;
             applyBallPosition();
             applyViewportLayout();
-          }, 120);
+          });
+        } else {
+          applyBallPosition();
+          applyViewportLayout();
+        }
+      };
+
+      if (typeof window !== 'undefined') {
+        window.addEventListener('blur', releaseAllInputs);
+        window.addEventListener('resize', scheduleViewportSync, { passive: true });
+        window.addEventListener('orientationchange', function () {
+          if (!active) return;
+          setTimeout(scheduleViewportSync, 120);
         });
       }
       document.addEventListener('visibilitychange', function () {
@@ -1987,8 +2241,17 @@
       bindGlobalKeyboard();
 
       if (typeof ResizeObserver !== 'undefined' && byId('uuDesktopStage')) {
+        var roRaf = 0;
         resizeObserver = new ResizeObserver(function () {
-          if (active) applyViewportLayout();
+          if (!active || roRaf) return;
+          if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            roRaf = window.requestAnimationFrame(function () {
+              roRaf = 0;
+              if (active) applyViewportLayout();
+            });
+          } else {
+            applyViewportLayout();
+          }
         });
         resizeObserver.observe(byId('uuDesktopStage'));
       }
@@ -2354,6 +2617,29 @@
       return false;
     }
 
+    function getPredictiveBackTarget() {
+      if (confirmActionPending) {
+        var cm = byId('uuConfirmModal');
+        return { kind: 'sheet', el: (cm && cm.querySelector('.sheet')) || cm, backdropEl: cm };
+      }
+      if (fileModalOpen) {
+        var fm = byId('uuFileModal');
+        return { kind: 'sheet', el: (fm && fm.querySelector('.sheet')) || fm, backdropEl: fm };
+      }
+      if (active) {
+        if (ctrlOpen && byId('uuControlPanel')) {
+          return { kind: 'panel', el: byId('uuControlPanel'), backdropEl: null };
+        }
+        if (keyDrawerOpen && byId('uuKeyDrawer')) {
+          return { kind: 'sheet', el: byId('uuKeyDrawer'), backdropEl: null };
+        }
+        if (byId('uuDesktopOverlay')) {
+          return { kind: 'overlay', el: byId('uuDesktopOverlay'), backdropEl: null };
+        }
+      }
+      return null;
+    }
+
     bindControlDOM();
 
     return {
@@ -2365,6 +2651,7 @@
       openFileManager: openFileManager,
       closeFileManager: closeFileManager,
       handleBack: handleBack,
+      getPredictiveBackTarget: getPredictiveBackTarget,
       hotUpdateStream: hotUpdateStream,
       pullClipboard: pullClipboard,
       pushClipboard: pushClipboard,

@@ -139,25 +139,19 @@
       banner_vision_title: '当前以普通用户权限运行，已自动退回 Real TCP',
       btn_install_daemon: '一次授权后台服务',
       btn_copy_sudo: '复制 sudo 命令',
-      kpi_mesh_status: 'Mesh 网络状态',
-      kpi_local_agent: '本地双协议 Agent (SOCKS5 / HTTP)',
-      kpi_selected_device: '当前选中设备',
-      lbl_address: '地址',
+      kpi_mesh_status: 'Mesh 网络与虚拟网卡',
+      kpi_local_agent: '本地智能出口 (SOCKS5 / HTTP)',
+      kpi_selected_device: '当前目标设备',
+      lbl_address: '监听',
       btn_copy: '复制',
-      card_exit_title: '一键切换智能 Agent 出口设备',
-      card_exit_desc: '访问 *.mesh:<端口> 会自动直连对应设备；其它流量走下方选中的出口设备',
-      card_quick_actions: '快捷操作',
-      qa_open_term: '打开当前设备终端',
-      qa_sysinfo: '查询设备系统详情',
-      qa_chat: '发送端到端消息',
-      qa_desktop: '打开远程桌面',
-      qa_mnemonic: '查看本机助记词',
-      qa_copy_router: '复制路由器地址 192.168.1.1',
-      qa_copy_mesh: '复制 .mesh 魔法域名',
+      card_exit_title: '智能出口设备选择',
+      card_exit_desc: '访问 *.mesh:<端口> 自动直连对应设备；其余流量经下方选中的出口设备加密转发',
+      qa_copy_mesh: '复制域名',
       topo_online: '在线对端',
       topo_direct: '直连链路',
       topo_relay: '多跳链路',
       topo_self_vip: '本机虚拟 IP',
+      topo_legend_direct: '直连 P2P',
       topo_legend_relay: '多跳中继',
       topo_mode_split: '并排',
       topo_mode_graph: '拓扑',
@@ -234,25 +228,19 @@
       banner_vision_title: 'Running Without Root — Using Real TCP Fallback',
       btn_install_daemon: 'Authorize Service',
       btn_copy_sudo: 'Copy sudo Command',
-      kpi_mesh_status: 'Mesh Status',
-      kpi_local_agent: 'Local Dual-Stack Agent (SOCKS5 / HTTP)',
-      kpi_selected_device: 'Selected Device',
-      lbl_address: 'Address',
+      kpi_mesh_status: 'Mesh & Virtual NIC',
+      kpi_local_agent: 'Local Smart Exit (SOCKS5 / HTTP)',
+      kpi_selected_device: 'Selected Target',
+      lbl_address: 'Listen',
       btn_copy: 'Copy',
-      card_exit_title: 'One-Click Smart Exit Selection',
-      card_exit_desc: '*.mesh:<port> connects directly to matching devices; other traffic routes via the selected exit below',
-      card_quick_actions: 'Quick Actions',
-      qa_open_term: 'Open Terminal',
-      qa_sysinfo: 'System Info',
-      qa_chat: 'Encrypted Chat',
-      qa_desktop: 'Remote Desktop',
-      qa_mnemonic: 'Recovery Phrase',
-      qa_copy_router: 'Copy Router 192.168.1.1',
-      qa_copy_mesh: 'Copy .mesh Domain',
+      card_exit_title: 'Smart Exit Device Selection',
+      card_exit_desc: '*.mesh:<port> connects directly; other traffic routes via the selected exit below',
+      qa_copy_mesh: 'Copy .mesh',
       topo_online: 'Online Peers',
       topo_direct: 'Direct Links',
       topo_relay: 'Multi-Hop',
       topo_self_vip: 'Local Virtual IP',
+      topo_legend_direct: 'Direct P2P',
       topo_legend_relay: 'Multi-Hop Relay',
       topo_mode_split: 'Split',
       topo_mode_graph: 'Graph',
@@ -332,6 +320,11 @@
         window.webkit.messageHandlers.aetherBridge.postMessage({ action: 'setTheme', theme: effective });
       }
     } catch (_) {}
+    try {
+      if (typeof window.__aetherSetWinTheme === 'function') {
+        window.__aetherSetWinTheme(themeMode === 'auto' ? 'auto' : effective);
+      }
+    } catch (_) {}
 
     document.querySelectorAll('#themeModeGroup [data-theme-opt]').forEach(btn => {
       btn.classList.toggle('active', btn.getAttribute('data-theme-opt') === themeMode);
@@ -375,7 +368,7 @@
     updateNavIndicators();
     if (persist) {
       lastChatLen = -1;
-      refresh();
+      refreshState().catch(() => {});
     }
   }
 
@@ -590,6 +583,9 @@
     if (name === 'desktop' && !canRemoteDesktop()) name = 'overview';
     if (name === 'chat' || name === 'settings') {
       lastChatSettingsTab = name;
+    }
+    if (name !== 'console' && typeof closeTerminalSelectOverlay === 'function') {
+      closeTerminalSelectOverlay();
     }
     currentTab = name;
 
@@ -903,7 +899,8 @@
       agent_exit: state.agentExit || (state.config && state.config.agent_exit) || '',
       disable_lan: !!($('cfgDisableLAN') && $('cfgDisableLAN').checked),
       hide_relay: !!($('cfgHideRelay') && $('cfgHideRelay').checked),
-      guard_peers: (state.config && Array.isArray(state.config.guard_peers)) ? state.config.guard_peers : undefined
+      guard_peers: (state.config && Array.isArray(state.config.guard_peers)) ? state.config.guard_peers : undefined,
+      bootstrap_addrs: (state.config && Array.isArray(state.config.bootstrap_addrs)) ? state.config.bootstrap_addrs : undefined
     };
     try {
       await API.connect(cfg);
@@ -1604,7 +1601,7 @@
       : (Array.isArray(peer.route) && peer.route.length
         ? peer.route.join(' → ')
         : (peer.next_hop ? (selfId + ' → ' + peer.next_hop + ' → ' + peer.node_id) : '多跳加密隧道'));
-    addPeerKV('路由路径' + (peer.hops > 0 ? ` (${peer.hops} 跳)` : ''), routeText);
+    addPeerKV('路由路径' + (peer.hops > 0 ? ` (${peer.hops} 跳${peer.rtt_ms > 0 ? ' · ' + Math.round(peer.rtt_ms) + ' ms' : ''})` : ''), routeText);
 
     const nbrs = Array.isArray(peer.display_neighbors) ? peer.display_neighbors : [];
     const nbrKv = document.createElement('div');
@@ -1639,36 +1636,41 @@
     card.appendChild(kvList);
 
     const actions = document.createElement('div');
-    actions.className = 'topo-detail-actions';
+    actions.className = 'topo-detail-actions-grid';
 
     const mkActionBtn = (label, cls, fn) => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'btn ' + cls;
+      b.className = 'btn btn-sm ' + cls;
       b.textContent = label;
       b.addEventListener('click', fn);
       actions.appendChild(b);
     };
 
-    mkActionBtn(isTarget ? '已是当前目标' : '设为当前目标', isTarget ? 'btn-ghost' : 'btn-primary', () => {
-      selectPeer(peer.node_id);
-      toast('已设为当前目标：' + peer.node_id);
-    });
-    if (canRemoteDesktop()) {
-      mkActionBtn(tr('act_desktop'), 'btn-primary', () => openRemoteDesktop(peer.node_id, { viewOnly: false }));
-      mkActionBtn(tr('act_view_only'), 'btn-ghost', () => openRemoteDesktop(peer.node_id, { viewOnly: true }));
-    }
-    if (canFileTransfer()) {
-      mkActionBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(peer.node_id));
-    }
-    mkActionBtn('打开交互终端', 'btn-ghost', () => openInteractiveTerminal(peer.node_id));
-    if (state.profile !== 'mobile' && !(peer.friend && peer.scope === 'chat')) {
-      const isAndroidPeer = String(peer.os || '').toLowerCase().includes('android');
-      mkActionBtn('给对方更新最新版本', isAndroidPeer ? 'btn-soft-green' : 'btn-ghost', () => openPeerUpdateSheet(peer));
-    }
-    mkActionBtn('命令执行与系统详情', 'btn-ghost', () => openDeviceTool(peer));
-    if (state.caps.chat) {
-      mkActionBtn('发送端到端消息', 'btn-ghost', () => openChatRoom(peer.node_id, peer.node_id));
+    const isLinuxPeer = String(peer.os || '').toLowerCase().includes('linux');
+    if (peer.friend && peer.scope === 'chat') {
+      if (state.caps.chat) {
+        mkActionBtn('加密聊天', 'btn-primary', () => openChatRoom(peer.node_id, peer.node_id));
+      }
+      mkActionBtn(tr('act_more') + ' ⋯', 'btn-ghost', () => openDeviceTool(peer));
+    } else if (isLinuxPeer) {
+      mkActionBtn(tr('act_term'), 'btn-primary', () => openInteractiveTerminal(peer.node_id));
+      if (canFileTransfer()) {
+        mkActionBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(peer.node_id));
+      }
+      if (canRemoteDesktop()) {
+        mkActionBtn(tr('act_desktop'), 'btn-ghost', () => openRemoteDesktop(peer.node_id, { viewOnly: false }));
+      }
+      mkActionBtn(tr('act_more') + ' ⋯', 'btn-ghost', () => openDeviceTool(peer));
+    } else {
+      if (canRemoteDesktop()) {
+        mkActionBtn(tr('act_desktop'), 'btn-primary', () => openRemoteDesktop(peer.node_id, { viewOnly: false }));
+      }
+      mkActionBtn(tr('act_term'), canRemoteDesktop() ? 'btn-ghost' : 'btn-primary', () => openInteractiveTerminal(peer.node_id));
+      if (canFileTransfer()) {
+        mkActionBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(peer.node_id));
+      }
+      mkActionBtn(tr('act_more') + ' ⋯', 'btn-ghost', () => openDeviceTool(peer));
     }
     card.appendChild(actions);
   }
@@ -1729,16 +1731,20 @@
   }
 
   function formatLatencyBadge(p) {
-    if (p && p.rtt_ms > 0) return { cls: 'pill-green', text: Math.round(p.rtt_ms) + ' ms' };
+    if (p && p.rtt_ms > 0) {
+      const ms = Math.round(p.rtt_ms);
+      return { cls: ms < 80 ? 'pill-green' : 'pill-amber', text: ms + ' ms' };
+    }
     if (p && p.lan) return { cls: 'pill-green', text: uiLang === 'en' ? 'LAN · <2ms' : '局域网 · <2ms' };
     if (p && p.direct) return { cls: 'pill-green', text: uiLang === 'en' ? 'P2P · 1 hop' : '直连 · 1跳' };
     if (p && p.hops > 0) return { cls: 'pill-amber', text: (uiLang === 'en' ? 'Relay · ' : '中继 · ') + p.hops + (uiLang === 'en' ? 'h' : '跳') };
     return { cls: 'pill-muted', text: formatHopText(p) };
   }
 
-  function createUUDeviceCard(p) {
+  function createUUDeviceCard(p, cardContext) {
     const card = document.createElement('div');
     card.className = 'device-card-item uu-device-card' + (p.node_id === selectedNode ? ' selected' : '');
+    card.addEventListener('click', () => selectPeer(p.node_id));
 
     const head = document.createElement('div');
     head.className = 'uu-card-head';
@@ -1817,19 +1823,37 @@
       });
       actRow.appendChild(b);
     };
-    if (canRemoteDesktop()) {
-      mkBtn(tr('act_desktop'), 'btn-primary', () => openRemoteDesktop(p.node_id, { viewOnly: false }));
-      mkBtn(tr('act_view_only'), 'btn-ghost', () => openRemoteDesktop(p.node_id, { viewOnly: true }));
+    const isDesktopHub = cardContext === 'desktop';
+    const isLinuxPeer = String(p.os || '').toLowerCase().includes('linux');
+    if (isDesktopHub) {
+      if (canRemoteDesktop()) {
+        mkBtn(tr('btn_start_control'), 'btn-primary', () => openRemoteDesktop(p.node_id, { viewOnly: false }));
+        mkBtn(tr('act_view_only'), 'btn-ghost', () => openRemoteDesktop(p.node_id, { viewOnly: true }));
+      }
+      if (canFileTransfer()) {
+        mkBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(p.node_id));
+      }
+    } else if (p.friend && p.scope === 'chat') {
+      if (state.caps.chat) {
+        mkBtn(uiLang === 'en' ? 'Chat' : '聊天', 'btn-primary', () => openChatRoom(p.node_id, p.node_id));
+      }
+      mkBtn('⋯', 'btn-ghost', () => openDeviceTool(p));
+    } else if (isLinuxPeer) {
+      mkBtn(tr('act_term'), 'btn-primary', () => openInteractiveTerminal(p.node_id));
+      if (canFileTransfer()) {
+        mkBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(p.node_id));
+      }
+      mkBtn(tr('act_more') + ' ⋯', 'btn-ghost', () => openDeviceTool(p));
+    } else {
+      if (canRemoteDesktop()) {
+        mkBtn(tr('act_desktop'), 'btn-primary', () => openRemoteDesktop(p.node_id, { viewOnly: false }));
+      }
+      mkBtn(tr('act_term'), canRemoteDesktop() ? 'btn-ghost' : 'btn-primary', () => openInteractiveTerminal(p.node_id));
+      if (canFileTransfer()) {
+        mkBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(p.node_id));
+      }
+      mkBtn(tr('act_more') + ' ⋯', 'btn-ghost', () => openDeviceTool(p));
     }
-    if (canFileTransfer()) {
-      mkBtn(tr('act_files'), 'btn-ghost', () => openFileTransfer(p.node_id));
-    }
-    mkBtn(tr('act_term'), 'btn-ghost', () => openInteractiveTerminal(p.node_id));
-    if (state.profile !== 'mobile' && !(p.friend && p.scope === 'chat')) {
-      const isAndroidPeer = String(p.os || '').toLowerCase().includes('android');
-      mkBtn(tr('act_update'), isAndroidPeer ? 'btn-soft-green' : 'btn-ghost', () => openPeerUpdateSheet(p));
-    }
-    mkBtn(tr('act_more'), 'btn-ghost', () => openDeviceTool(p));
     card.appendChild(actRow);
     return card;
   }
@@ -1875,7 +1899,7 @@
     const listEl = $('deviceCardsList');
     if (listEl) {
       listEl.querySelectorAll('.uu-device-card').forEach(card => {
-        const nameEl = card.querySelector('.uu-card-name');
+        const nameEl = card.querySelector('.device-card-title');
         card.classList.toggle('selected', Boolean(nameEl && nameEl.textContent === peer.node_id));
       });
     }
@@ -1920,7 +1944,59 @@
     return (n / (1024 * 1024)).toFixed(2) + ' MB';
   }
 
+  function peerUpdateProfile(peer) {
+    const osRaw = String((peer && peer.os) || '').toLowerCase();
+    const archRaw = String((peer && peer.arch) || '').toLowerCase();
+    if (osRaw.includes('win')) {
+      return {
+        os: 'windows',
+        arch: archRaw || 'amd64',
+        pkgLabel: 'EXE 安装包',
+        defaultName: 'AetherMesh-Setup.exe',
+        pickBtn: '选择本地 EXE',
+        accept: '.exe',
+        doneToast: 'Windows 设备已完成更新并重新上线！',
+        note: '通过现有端到端加密 Mesh 隧道直接传输并校验 SHA-256；传输过程自动使用 .bin 暂存避免 Defender 拦截。若目标设备已具备管理员权限将静默覆盖安装并自动重启，否则将保存安装包到桌面并拉起 UAC 安装确认。'
+      };
+    }
+    if (osRaw.includes('linux')) {
+      return {
+        os: 'linux',
+        arch: archRaw || 'amd64',
+        pkgLabel: 'Linux 二进制',
+        defaultName: 'aethermesh',
+        pickBtn: '选择本地二进制',
+        accept: '*',
+        doneToast: 'Linux 设备已完成更新并重新上线！',
+        note: '通过现有端到端加密 Mesh 隧道直接传输对应架构的 Linux ELF 二进制并校验 SHA-256，校验及烟测通过后原子替换并平滑重启服务。'
+      };
+    }
+    if (osRaw.includes('darwin') || osRaw.includes('mac')) {
+      return {
+        os: 'darwin',
+        arch: archRaw || 'arm64',
+        pkgLabel: 'macOS 安装包',
+        defaultName: 'AetherMesh.app',
+        pickBtn: '仅支持本机更新',
+        accept: '.pkg,.dmg',
+        doneToast: '设备已完成更新并重新上线！',
+        note: 'macOS 应用包请在本机直接更新，暂不支持远程覆盖替换 .app。'
+      };
+    }
+    return {
+      os: 'android',
+      arch: archRaw || 'arm64',
+      pkgLabel: 'APK',
+      defaultName: 'AetherMesh-arm64.apk',
+      pickBtn: '选择本地 APK',
+      accept: '.apk,application/vnd.android.package-archive',
+      doneToast: '手机端已完成更新并重新上线！',
+      note: '通过现有端到端加密 Mesh 隧道直接传输并校验 SHA-256；已 Root 的 Android 手机将自动静默覆盖安装并拉起新版 App，未 Root 设备将自动把安装包保存到手机目录。'
+    };
+  }
+
   function renderPeerUpdatePkgUI() {
+    const prof = peerUpdateProfile(peerUpdTargetPeer);
     const nameEl = $('peerUpdPkgName');
     const metaEl = $('peerUpdPkgMeta');
     const pathEl = $('peerUpdPkgPath');
@@ -1929,14 +2005,14 @@
       if (nameEl) nameEl.textContent = peerUpdCustomFile.name + '（已手动选择）';
       if (metaEl) metaEl.textContent = formatSizeMB(peerUpdCustomFile.size) + ' · 本地文件直传';
       if (pathEl) {
-        pathEl.textContent = '将直接上传此 APK 并自动校验 SHA-256';
+        pathEl.textContent = '将直接上传此 ' + prof.pkgLabel + ' 并自动校验 SHA-256';
         pathEl.classList.remove('is-hidden');
       }
-      if (startBtn && !peerUpdRunning) startBtn.disabled = false;
+      if (startBtn && !peerUpdRunning) startBtn.disabled = prof.os === 'darwin';
       return;
     }
     if (peerUpdLocalPkg && peerUpdLocalPkg.found) {
-      if (nameEl) nameEl.textContent = peerUpdLocalPkg.filename || 'AetherMesh-arm64.apk';
+      if (nameEl) nameEl.textContent = peerUpdLocalPkg.filename || prof.defaultName;
       const shortHash = peerUpdLocalPkg.sha256 ? peerUpdLocalPkg.sha256.slice(0, 12) : '';
       if (metaEl) {
         metaEl.textContent = [
@@ -1949,22 +2025,31 @@
         pathEl.textContent = (peerUpdLocalPkg.source ? '[' + peerUpdLocalPkg.source + '] ' : '') + (peerUpdLocalPkg.path || '');
         pathEl.classList.remove('is-hidden');
       }
-      if (startBtn && !peerUpdRunning) startBtn.disabled = false;
+      if (startBtn && !peerUpdRunning) startBtn.disabled = prof.os === 'darwin';
     } else {
-      if (nameEl) nameEl.textContent = '未自动检测到本地 APK';
-      if (metaEl) metaEl.textContent = '请点击右侧「选择本地 APK」指定 AetherMesh-arm64.apk';
+      if (nameEl) nameEl.textContent = prof.os === 'darwin' ? 'macOS 暂不支持远程推送覆盖' : ('未自动检测到本地 ' + prof.pkgLabel);
+      if (metaEl) metaEl.textContent = (peerUpdLocalPkg && peerUpdLocalPkg.error) || ('请点击右侧「' + prof.pickBtn + '」指定 ' + prof.defaultName);
       if (pathEl) pathEl.classList.add('is-hidden');
       if (startBtn && !peerUpdRunning) startBtn.disabled = true;
     }
   }
 
   async function refreshLocalUpdatePackage() {
+    const prof = peerUpdateProfile(peerUpdTargetPeer);
     peerUpdCustomFile = null;
-    if ($('peerUpdFileInput')) $('peerUpdFileInput').value = '';
-    if ($('peerUpdPkgName')) $('peerUpdPkgName').textContent = '正在检测本机最新 APK...';
-    if ($('peerUpdPkgMeta')) $('peerUpdPkgMeta').textContent = '自动搜索本机构建产物与桌面目录...';
+    if ($('peerUpdFileInput')) {
+      $('peerUpdFileInput').value = '';
+      $('peerUpdFileInput').setAttribute('accept', prof.accept);
+    }
+    if ($('btnPeerUpdPickFile')) {
+      $('btnPeerUpdPickFile').textContent = prof.pickBtn;
+      $('btnPeerUpdPickFile').disabled = prof.os === 'darwin';
+    }
+    if ($('peerUpdNote')) $('peerUpdNote').textContent = prof.note;
+    if ($('peerUpdPkgName')) $('peerUpdPkgName').textContent = '正在检测本机最新 ' + prof.pkgLabel + '...';
+    if ($('peerUpdPkgMeta')) $('peerUpdPkgMeta').textContent = '自动搜索 ' + prof.os + '/' + prof.arch + ' 构建产物与桌面目录...';
     try {
-      peerUpdLocalPkg = await API.fetchLocalUpdatePackage();
+      peerUpdLocalPkg = await API.fetchLocalUpdatePackage(prof.os, prof.arch);
     } catch (err) {
       peerUpdLocalPkg = { found: false, error: errMsg(err) };
     }
@@ -2030,9 +2115,253 @@
         startBtn.textContent = st === 'done' ? '再次推送更新' : '重试推送更新';
       }
       if (st === 'done') {
-        refreshAll().catch(() => {});
+        refreshState().catch(() => {});
       }
-      toast(st === 'done' ? '手机端已完成更新并重新上线！' : ('更新失败：' + ((job && job.error) || '未知错误')));
+      const prof = peerUpdateProfile(peerUpdTargetPeer);
+      toast(st === 'done' ? (job && job.install_mode === 'win_setup_uac' ? '已推送至 Windows 桌面，请点一下 UAC 确认' : prof.doneToast) : ('更新失败：' + ((job && job.error) || '未知错误')));
+    }
+  }
+
+  /* ==================== Node-to-Node Zero-Disk Speedtest ==================== */
+  let peerSpdTargetPeer = null;
+  let peerSpdPollTimer = null;
+  let peerSpdRunning = false;
+  let peerSpdJobId = '';
+  let peerSpdDurationSec = 5;
+  let peerSpdStreams = 4;
+
+  function stopPeerSpeedtestPolling() {
+    if (peerSpdPollTimer) {
+      clearInterval(peerSpdPollTimer);
+      peerSpdPollTimer = null;
+    }
+  }
+
+  function formatSpdRate(mbps) {
+    const v = Number(mbps || 0);
+    if (!Number.isFinite(v) || v <= 0) return '-- Mbps';
+    if (v >= 1000) return (v / 1000).toFixed(2) + ' Gbps';
+    return v.toFixed(v >= 100 ? 1 : 2) + ' Mbps';
+  }
+
+  function updatePeerSpeedtestControlButtons() {
+    document.querySelectorAll('#peerSpdDurationGroup [data-spd-dur]').forEach(btn => {
+      const active = Number(btn.getAttribute('data-spd-dur')) === peerSpdDurationSec;
+      btn.classList.toggle('btn-primary', active);
+      btn.classList.toggle('btn-ghost', !active);
+    });
+    document.querySelectorAll('#peerSpdStreamsGroup [data-spd-streams]').forEach(btn => {
+      const active = Number(btn.getAttribute('data-spd-streams')) === peerSpdStreams;
+      btn.classList.toggle('btn-primary', active);
+      btn.classList.toggle('btn-ghost', !active);
+    });
+  }
+
+  function resetPeerSpeedtestCards() {
+    if ($('spdValPing')) $('spdValPing').textContent = '-- ms';
+    if ($('spdSubPing')) $('spdSubPing').textContent = '最小 -- / 最大 --';
+    if ($('spdValSingleDL')) $('spdValSingleDL').textContent = '-- Mbps';
+    if ($('spdSubSingleDL')) $('spdSubSingleDL').textContent = '-- MB/s · 0 MB';
+    if ($('spdValMultiDL')) $('spdValMultiDL').textContent = '-- Mbps';
+    if ($('spdSubMultiDL')) $('spdSubMultiDL').textContent = '-- MB/s · 0 MB';
+    if ($('spdValMultiUL')) $('spdValMultiUL').textContent = '-- Mbps';
+    if ($('spdSubMultiUL')) $('spdSubMultiUL').textContent = '-- MB/s · 0 MB';
+    ['spdCardPing', 'spdCardSingleDL', 'spdCardMultiDL', 'spdCardMultiUL'].forEach(id => {
+      if ($(id)) $(id).classList.remove('is-active');
+    });
+    for (let i = 1; i <= 4; i++) {
+      const el = $('peerSpdStep' + i);
+      if (el) el.classList.remove('done', 'active', 'err');
+    }
+    if ($('peerSpdBarFill')) {
+      $('peerSpdBarFill').style.width = '0%';
+      $('peerSpdBarFill').classList.remove('is-done', 'is-err');
+    }
+    if ($('peerSpdMsg')) {
+      $('peerSpdMsg').textContent = '点击下方开始测速（零磁盘读写、不额外开端口）';
+      $('peerSpdMsg').classList.remove('is-done', 'is-err');
+    }
+    if ($('peerSpdMetrics')) $('peerSpdMetrics').textContent = '0%';
+    if ($('peerSpdMetaLine')) $('peerSpdMetaLine').classList.add('is-hidden');
+  }
+
+  function renderPeerSpeedtestJob(job) {
+    if (!job) return;
+    const st = job.state || 'running';
+    const phase = job.phase || 'ping';
+    const step = Number(job.step || 1);
+    const pct = st === 'done' ? 100 : Math.max(0, Math.min(100, Number(job.percent || 0)));
+
+    for (let i = 1; i <= 4; i++) {
+      const el = $('peerSpdStep' + i);
+      if (!el) continue;
+      el.classList.toggle('done', st === 'done' || i < step);
+      el.classList.toggle('active', st === 'running' && i === step);
+      el.classList.toggle('err', st === 'error' && i === step);
+    }
+    const cardMap = { ping: 'spdCardPing', dl_single: 'spdCardSingleDL', dl_multi: 'spdCardMultiDL', ul_multi: 'spdCardMultiUL' };
+    Object.keys(cardMap).forEach(k => {
+      const el = $(cardMap[k]);
+      if (el) el.classList.toggle('is-active', st === 'running' && phase === k);
+    });
+
+    if ($('peerSpdBarFill')) {
+      $('peerSpdBarFill').style.width = pct + '%';
+      $('peerSpdBarFill').classList.toggle('is-done', st === 'done');
+      $('peerSpdBarFill').classList.toggle('is-err', st === 'error');
+    }
+    if ($('peerSpdMsg')) {
+      $('peerSpdMsg').textContent = job.message || job.error || '测速中...';
+      $('peerSpdMsg').classList.toggle('is-done', st === 'done');
+      $('peerSpdMsg').classList.toggle('is-err', st === 'error');
+    }
+    if ($('peerSpdMetrics')) {
+      const parts = [pct + '%'];
+      if (st === 'running' && job.live_mbps > 0) parts.push(formatSpdRate(job.live_mbps));
+      if ((st === 'done' || st === 'error') && job.duration_ms > 0) parts.push((job.duration_ms / 1000).toFixed(1) + 's');
+      $('peerSpdMetrics').textContent = parts.join(' · ');
+    }
+
+    const r = job.result;
+    if (r) {
+      if (r.ping_avg_ms > 0) {
+        if ($('spdValPing')) $('spdValPing').textContent = r.ping_avg_ms.toFixed(1) + ' ms';
+        if ($('spdSubPing')) $('spdSubPing').textContent = '最小 ' + r.ping_min_ms.toFixed(1) + ' / 最大 ' + r.ping_max_ms.toFixed(1) + ' · 抖动 ' + r.jitter_ms.toFixed(1) + ' ms';
+      }
+      if (r.single_dl && (r.single_dl.bytes > 0 || r.single_dl.mbps > 0)) {
+        if ($('spdValSingleDL')) $('spdValSingleDL').textContent = formatSpdRate(r.single_dl.mbps);
+        if ($('spdSubSingleDL')) $('spdSubSingleDL').textContent = r.single_dl.mb_per_sec.toFixed(2) + ' MB/s · ' + formatSizeMB(r.single_dl.bytes);
+      } else if (st === 'running' && phase === 'dl_single' && job.live_mbps > 0) {
+        if ($('spdValSingleDL')) $('spdValSingleDL').textContent = formatSpdRate(job.live_mbps);
+        if ($('spdSubSingleDL')) $('spdSubSingleDL').textContent = Number(job.live_mb_per_sec || 0).toFixed(2) + ' MB/s · ' + formatSizeMB(job.bytes_so_far);
+      }
+      if (r.multi_dl && (r.multi_dl.bytes > 0 || r.multi_dl.mbps > 0)) {
+        if ($('spdValMultiDL')) $('spdValMultiDL').textContent = formatSpdRate(r.multi_dl.mbps);
+        if ($('spdSubMultiDL')) $('spdSubMultiDL').textContent = r.multi_dl.mb_per_sec.toFixed(2) + ' MB/s · ' + formatSizeMB(r.multi_dl.bytes) + ' (' + r.multi_dl.streams + '流)';
+      } else if (st === 'running' && phase === 'dl_multi' && job.live_mbps > 0) {
+        if ($('spdValMultiDL')) $('spdValMultiDL').textContent = formatSpdRate(job.live_mbps);
+        if ($('spdSubMultiDL')) $('spdSubMultiDL').textContent = Number(job.live_mb_per_sec || 0).toFixed(2) + ' MB/s · ' + formatSizeMB(job.bytes_so_far);
+      }
+      if (r.multi_ul && (r.multi_ul.bytes > 0 || r.multi_ul.mbps > 0)) {
+        if ($('spdValMultiUL')) $('spdValMultiUL').textContent = formatSpdRate(r.multi_ul.mbps);
+        if ($('spdSubMultiUL')) $('spdSubMultiUL').textContent = r.multi_ul.mb_per_sec.toFixed(2) + ' MB/s · ' + formatSizeMB(r.multi_ul.bytes) + ' (' + r.multi_ul.streams + '流)';
+      } else if (st === 'running' && phase === 'ul_multi' && job.live_mbps > 0) {
+        if ($('spdValMultiUL')) $('spdValMultiUL').textContent = formatSpdRate(job.live_mbps);
+        if ($('spdSubMultiUL')) $('spdSubMultiUL').textContent = Number(job.live_mb_per_sec || 0).toFixed(2) + ' MB/s · ' + formatSizeMB(job.bytes_so_far);
+      }
+
+      const linkPill = $('peerSpdLinkPill');
+      if (linkPill) {
+        const modeTxt = (r.direct ? '直连 ' : '中继 ') + (r.transport || 'mesh') + (r.pool_size > 1 ? (' ×' + r.pool_size) : '');
+        linkPill.textContent = modeTxt;
+        linkPill.className = 'pill ' + (r.direct ? 'pill-green' : 'pill-amber');
+      }
+      const metaEl = $('peerSpdMetaLine');
+      if (metaEl) {
+        const viaTxt = (r.via && r.via.length) ? ('路由: ' + r.via.join(' → ')) : '';
+        const osTxt = [r.remote_os, r.remote_arch].filter(Boolean).join('/');
+        metaEl.textContent = [
+          osTxt ? ('对端: ' + osTxt) : '',
+          r.pool_size > 0 ? ('底层连接池: ' + r.pool_size + ' 条') : '',
+          viaTxt
+        ].filter(Boolean).join(' · ');
+        if (metaEl.textContent) metaEl.classList.remove('is-hidden');
+      }
+    }
+
+    if (st === 'done' || st === 'error' || st === 'canceled') {
+      peerSpdRunning = false;
+      peerSpdJobId = '';
+      stopPeerSpeedtestPolling();
+      const startBtn = $('btnPeerSpdStart');
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.textContent = st === 'done' ? '重新测速' : '再次测速';
+      }
+      if (st === 'done' && r) {
+        toast('测速完成：并发下载 ' + formatSpdRate(r.multi_dl && r.multi_dl.mbps) + ' · 上传 ' + formatSpdRate(r.multi_ul && r.multi_ul.mbps));
+      } else if (st === 'error') {
+        toast('测速失败：' + (job.error || '未知错误'));
+      }
+    }
+  }
+
+  function openPeerSpeedtestSheet(peer) {
+    if (!peer || !peer.node_id) return toast('请先选择目标设备');
+    closeModal('deviceToolSheet');
+    stopPeerSpeedtestPolling();
+    if (peerSpdRunning && peerSpdJobId) {
+      API.cancelPeerSpeedtest(peerSpdJobId).catch(() => {});
+    }
+    peerSpdRunning = false;
+    peerSpdJobId = '';
+    peerSpdTargetPeer = peer;
+
+    if ($('peerSpdTargetLine')) {
+      $('peerSpdTargetLine').textContent = '目标设备：' + peer.node_id + (peer.virtual_ip ? (' (' + peer.virtual_ip + ')') : '');
+    }
+    const pill = $('peerSpdLinkPill');
+    if (pill) {
+      pill.textContent = (peer.direct ? '直连 ' : '中继 ') + (peer.transport || 'mesh');
+      pill.className = 'pill ' + (peer.direct ? 'pill-green' : 'pill-blue');
+    }
+    if ($('btnPeerSpdStart')) {
+      $('btnPeerSpdStart').textContent = '开始测速';
+      $('btnPeerSpdStart').disabled = false;
+    }
+    updatePeerSpeedtestControlButtons();
+    resetPeerSpeedtestCards();
+    openModal('peerSpeedtestSheet');
+  }
+
+  async function startPeerSpeedtestRun() {
+    if (peerSpdRunning) {
+      if (peerSpdJobId) {
+        await API.cancelPeerSpeedtest(peerSpdJobId).catch(() => {});
+      }
+      return;
+    }
+    if (!peerSpdTargetPeer || !peerSpdTargetPeer.node_id) return toast('未选择目标设备');
+    if (!state.connected) return toast('请先连接 Mesh 网络');
+
+    peerSpdRunning = true;
+    resetPeerSpeedtestCards();
+    const startBtn = $('btnPeerSpdStart');
+    if (startBtn) startBtn.textContent = '停止测速';
+
+    try {
+      const resp = await API.startPeerSpeedtest(peerSpdTargetPeer.node_id, {
+        streams: peerSpdStreams,
+        duration_sec: peerSpdDurationSec,
+        max_mb_per_stream: peerSpdDurationSec >= 10 ? 128 : 64
+      });
+      const job = resp && resp.job;
+      if (!job || !job.job_id) throw new Error('未能创建测速任务');
+      peerSpdJobId = job.job_id;
+      renderPeerSpeedtestJob(job);
+
+      stopPeerSpeedtestPolling();
+      let pollBusy = false;
+      peerSpdPollTimer = setInterval(async () => {
+        if (pollBusy || !peerSpdJobId) return;
+        pollBusy = true;
+        try {
+          const cur = await API.fetchPeerSpeedtestStatus(peerSpdJobId);
+          renderPeerSpeedtestJob(cur);
+        } catch (err) {
+          peerSpdRunning = false;
+          peerSpdJobId = '';
+          stopPeerSpeedtestPolling();
+          renderPeerSpeedtestJob({ state: 'error', step: 1, message: '查询测速状态失败', error: errMsg(err) });
+        } finally {
+          pollBusy = false;
+        }
+      }, 300);
+    } catch (err) {
+      peerSpdRunning = false;
+      peerSpdJobId = '';
+      if (startBtn) startBtn.textContent = '重新测速';
+      renderPeerSpeedtestJob({ state: 'error', step: 1, message: errMsg(err), error: errMsg(err) });
     }
   }
 
@@ -2067,8 +2396,10 @@
     if (peerUpdRunning) return;
     if (!peerUpdTargetPeer || !peerUpdTargetPeer.node_id) return toast('未选择目标设备');
     if (!state.connected) return toast('请先连接 Mesh 网络');
+    const prof = peerUpdateProfile(peerUpdTargetPeer);
+    if (prof.os === 'darwin') return toast('macOS 设备请直接在本地更新');
     if (!peerUpdCustomFile && !(peerUpdLocalPkg && peerUpdLocalPkg.found)) {
-      return toast('请先选择本地 APK 安装包');
+      return toast('请先选择本地 ' + prof.pkgLabel);
     }
 
     peerUpdRunning = true;
@@ -2080,8 +2411,8 @@
 
     try {
       const opts = peerUpdCustomFile
-        ? { file: peerUpdCustomFile }
-        : { package_path: peerUpdLocalPkg.path };
+        ? { file: peerUpdCustomFile, target_os: prof.os, target_arch: prof.arch }
+        : { package_path: peerUpdLocalPkg.path, target_os: prof.os, target_arch: prof.arch };
       const resp = await API.startPeerUpdate(peerUpdTargetPeer.node_id, opts);
       const job = resp && resp.job;
       if (!job || !job.job_id) throw new Error('未能创建更新任务');
@@ -2192,6 +2523,158 @@
     }
   }
 
+  let termSelectOpen = false;
+  let termSelectLastSnap = null;
+
+  function isTermSelectOpen() {
+    const ov = $('termSelectOverlay');
+    return Boolean(termSelectOpen && ov && !ov.classList.contains('is-hidden'));
+  }
+
+  function getTermSelectOverlayText() {
+    const pre = $('termSelectPre');
+    if (!pre || typeof window.getSelection !== 'function') return '';
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return '';
+    const anchor = sel.anchorNode;
+    const focus = sel.focusNode;
+    if ((anchor && pre.contains(anchor)) || (focus && pre.contains(focus))) {
+      return sel.toString() || '';
+    }
+    return '';
+  }
+
+  function updateTerminalSelectToolbar() {
+    const btn = $('btnTermCopySel');
+    const hint = $('termSelectHint');
+    if (!btn) return;
+    const sel = getTermSelectOverlayText();
+    if (sel) {
+      const n = sel.length;
+      btn.textContent = `复制选中 (${n}字)`;
+      if (hint) hint.textContent = `已选中 ${n} 个字符 · 可继续拖动水滴微调`;
+    } else {
+      btn.textContent = '复制选中';
+      if (hint) hint.textContent = '长按或拖动文字自由选区';
+    }
+  }
+
+  function selectWordAtPointInPre(preEl, clientX, clientY) {
+    if (!preEl || typeof window.getSelection !== 'function') return false;
+    try {
+      let node = null;
+      let offset = 0;
+      if (typeof document.caretPositionFromPoint === 'function') {
+        const pos = document.caretPositionFromPoint(clientX, clientY);
+        if (pos && pos.offsetNode) {
+          node = pos.offsetNode;
+          offset = pos.offset || 0;
+        }
+      } else if (typeof document.caretRangeFromPoint === 'function') {
+        const r = document.caretRangeFromPoint(clientX, clientY);
+        if (r && r.startContainer) {
+          node = r.startContainer;
+          offset = r.startOffset || 0;
+        }
+      }
+      if (!node || !preEl.contains(node) || node.nodeType !== 3) return false;
+      const text = node.textContent || '';
+      if (!text) return false;
+      const len = text.length;
+      let idx = Math.max(0, Math.min(offset, len - 1));
+      const isSpace = ch => /\s/.test(ch);
+      if (isSpace(text[idx]) && idx > 0 && !isSpace(text[idx - 1])) idx--;
+      if (isSpace(text[idx])) return false;
+
+      let start = idx;
+      let end = idx + 1;
+      const maxSpan = 160;
+      while (start > 0 && !isSpace(text[start - 1]) && (end - start) < maxSpan) start--;
+      while (end < len && !isSpace(text[end]) && (end - start) < maxSpan) end++;
+
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function openTerminalSelectOverlay(longPressPos) {
+    const ov = $('termSelectOverlay');
+    const pre = $('termSelectPre');
+    const scroll = $('termSelectScroll');
+    if (!ov || !pre || !termCtrl || typeof termCtrl.getBufferSnapshot !== 'function') return false;
+    const snap = termCtrl.getBufferSnapshot();
+    if (!snap || !snap.fullText) {
+      toast('当前终端暂无可复制文字');
+      return false;
+    }
+    termSelectLastSnap = snap;
+    termSelectOpen = true;
+    if (typeof termCtrl.blur === 'function') termCtrl.blur();
+    pre.textContent = snap.fullText;
+    ov.classList.remove('is-hidden');
+    ov.setAttribute('aria-hidden', 'false');
+    if ($('btnSelectPTY')) $('btnSelectPTY').classList.add('is-active');
+    if ($('btnTouchSelectPTY')) $('btnTouchSelectPTY').classList.add('is-active');
+    updateTerminalSelectToolbar();
+
+    requestAnimationFrame(() => {
+      if (!isTermSelectOpen()) return;
+      if (scroll) {
+        if (snap.atBottom) {
+          scroll.scrollTop = scroll.scrollHeight;
+        } else if (snap.totalLines > 0) {
+          const ratio = Math.max(0, Math.min(1, snap.viewportStartLine / snap.totalLines));
+          scroll.scrollTop = Math.round(scroll.scrollHeight * ratio);
+        }
+      }
+      if (longPressPos && typeof longPressPos.clientX === 'number' && typeof longPressPos.clientY === 'number') {
+        selectWordAtPointInPre(pre, longPressPos.clientX, longPressPos.clientY);
+        updateTerminalSelectToolbar();
+      }
+    });
+    return true;
+  }
+
+  function closeTerminalSelectOverlay(opts) {
+    const ov = $('termSelectOverlay');
+    const pre = $('termSelectPre');
+    termSelectOpen = false;
+    if (pre && typeof window.getSelection === 'function') {
+      try {
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && ((sel.anchorNode && pre.contains(sel.anchorNode)) || (sel.focusNode && pre.contains(sel.focusNode)))) {
+          sel.removeAllRanges();
+        }
+      } catch (_) {}
+    }
+    if (ov) {
+      ov.classList.add('is-hidden');
+      ov.setAttribute('aria-hidden', 'true');
+    }
+    if ($('btnSelectPTY')) $('btnSelectPTY').classList.remove('is-active');
+    if ($('btnTouchSelectPTY')) $('btnTouchSelectPTY').classList.remove('is-active');
+    if (opts && opts.refocus && state.profile !== 'mobile' && termCtrl && typeof termCtrl.focus === 'function') {
+      termCtrl.focus();
+    }
+  }
+
+  function toggleTerminalSelectOverlay() {
+    if (isTermSelectOpen()) {
+      closeTerminalSelectOverlay({ refocus: true });
+    } else {
+      openTerminalSelectOverlay(null);
+    }
+  }
+
   function ensureTerminal() {
     if (termCtrl || !window.AetherTerminal) return;
     const host = $('xtermHost');
@@ -2200,6 +2683,14 @@
       theme: resolveEffectiveTheme(themeMode, state.profile),
       profile: state.profile,
       caps: state.caps,
+      onTouchLongPress: function (pos) {
+        if (currentTab === 'console' && !isTermSelectOpen()) {
+          openTerminalSelectOverlay(pos);
+        }
+      },
+      onCopy: function (txt) {
+        copyText(txt);
+      },
       onStatus: function (st) {
         const dot = $('ptyStatusDot');
         const txt = $('ptyStatusText');
@@ -2452,7 +2943,7 @@
         grid.appendChild(empty);
       } else {
         peers.forEach(p => {
-          grid.appendChild(createUUDeviceCard(p));
+          grid.appendChild(createUUDeviceCard(p, 'desktop'));
         });
       }
     }
@@ -2471,9 +2962,9 @@
     ensureDesktop();
     if (!desktopCtrl) return toast('远程桌面模块未就绪');
     const peer = (state.peers || []).find(p => p.node_id === tgt) || tgt;
-    const fps = opts.fps || (parseInt(($('desktopFPS') && $('desktopFPS').value) || '15', 10) || 15);
+    const fps = opts.fps || (parseInt(($('desktopFPS') && $('desktopFPS').value) || '60', 10) || 60);
     const quality = opts.quality || (parseInt(($('desktopQuality') && $('desktopQuality').value) || '72', 10) || 72);
-    const maxWidth = opts.maxWidth || (parseInt(($('desktopMaxWidth') && $('desktopMaxWidth').value) || '1280', 10) || 1280);
+    const maxWidth = opts.maxWidth || (parseInt(($('desktopMaxWidth') && $('desktopMaxWidth').value) || '1920', 10) || 1920);
     await desktopCtrl.open(peer, {
       viewOnly: Boolean(opts.viewOnly),
       fps,
@@ -3002,6 +3493,15 @@
     if (uninstBtn) {
       uninstBtn.classList.toggle('is-hidden', !(state.service && state.service.installed));
     }
+    const macPermBanner = $('macDesktopPermBanner');
+    if (macPermBanner) {
+      const dp = state.desktop_permissions;
+      const needPerm = Boolean(dp && dp.supported && (!dp.screen_recording || !dp.accessibility));
+      macPermBanner.classList.toggle('is-hidden', !needPerm);
+      if (needPerm && $('macDesktopPermHint')) {
+        $('macDesktopPermHint').textContent = dp.hint || '请在 Mac 系统设置中为 AetherMesh 开启录屏与辅助功能权限。';
+      }
+    }
 
     // Sidebar Peer List
     const list = $('peerList');
@@ -3055,31 +3555,17 @@
     updateTerminalEmptyState();
 
     const selRoute = $('selRoute');
-    const selProto = $('selProto');
     if (selRoute) {
       if (selPeer) {
-        selRoute.textContent = selPeer.direct
-          ? (selPeer.lan ? '局域网直连' : '直连 P2P')
-          : (selPeer.route && selPeer.route.length ? selPeer.route.join(' → ') : '多跳中继');
-        selRoute.className = 'pill ' + (selPeer.direct ? 'pill-green' : 'pill-amber');
+        const hopLabel = selPeer.direct
+          ? (selPeer.lan ? tr('hop_lan') : (uiLang === 'en' ? 'Direct P2P' : '直连 P2P'))
+          : (selPeer.route && selPeer.route.length ? selPeer.route.join(' → ') : tr('topo_legend_relay'));
+        selRoute.textContent = selPeer.virtual_ip ? (hopLabel + ' · ' + selPeer.virtual_ip) : hopLabel;
+        selRoute.className = 'pill pill-btn ' + (selPeer.direct ? 'pill-green' : 'pill-amber');
+        selRoute.classList.remove('is-hidden');
       } else {
         selRoute.textContent = '';
-        selRoute.className = 'pill pill-muted';
-      }
-    }
-    if (selProto) {
-      if (selPeer) {
-        const sp = formatPeerTransport(selPeer);
-        if (sp.label) {
-          selProto.textContent = sp.label;
-          selProto.className = 'pill ' + sp.cls;
-          selProto.title = selPeer.remote_addr ? ('对端地址: ' + selPeer.remote_addr) : '';
-          selProto.classList.remove('is-hidden');
-        } else {
-          selProto.classList.add('is-hidden');
-        }
-      } else {
-        selProto.classList.add('is-hidden');
+        selRoute.classList.add('is-hidden');
       }
     }
 
@@ -3090,81 +3576,60 @@
         : tr('status_offline');
     }
     if ($('kpiStatus')) {
-      $('kpiStatus').textContent = (state.statusText || '') + (state.virtualIp ? ((uiLang === 'en' ? ' · Local VIP ' : ' · 本机虚拟IP ') + state.virtualIp) : '');
+      $('kpiStatus').textContent = (state.statusText || '') + (state.virtualIp ? ((uiLang === 'en' ? ' · VIP ' : ' · 本机 ') + state.virtualIp) : '');
     }
     if ($('agentListenCode')) $('agentListenCode').textContent = state.agentListen || '127.0.0.1:10808';
     if ($('kpiTarget')) $('kpiTarget').textContent = selectedNode || '—';
     if ($('kpiTargetSub')) {
       $('kpiTargetSub').textContent = selPeer
-        ? ((selPeer.os || '') + '/' + (selPeer.arch || '') + (uiLang === 'en' ? ' · MagicDNS ' : ' · 魔法域名 ') + selPeer.node_id + '.mesh')
-        : (uiLang === 'en' ? 'Select any device from the list or topology' : '点击设备列表或拓扑即可切换目标');
+        ? ([selPeer.os && selPeer.arch ? (selPeer.os + '/' + selPeer.arch) : (selPeer.os || ''), selPeer.virtual_ip || '', selPeer.node_id + '.mesh'].filter(Boolean).join(' · '))
+        : (uiLang === 'en' ? 'Select any device from the sidebar or topology' : '点击左侧设备列表或拓扑即可切换目标');
     }
-    const protoEl = $('kpiTargetProto');
-    if (protoEl) {
-      clearNode(protoEl);
-      if (selPeer) {
-        const sp = formatPeerTransport(selPeer);
-        if (sp.label) {
-          protoEl.appendChild(document.createTextNode(tr('lbl_proto')));
-          protoEl.appendChild(makePill(sp.cls, sp.label));
-          if (selPeer.remote_addr) {
-            const ep = document.createElement('span');
-            ep.className = 'mono';
-            ep.textContent = selPeer.remote_addr;
-            protoEl.appendChild(ep);
-          }
-        }
-      }
+    if ($('btnCopyMeshHost')) {
+      $('btnCopyMeshHost').classList.toggle('is-hidden', !selPeer);
     }
-    const vipEl = $('kpiTargetVIP');
-    if (vipEl) {
-      clearNode(vipEl);
-      if (selPeer && selPeer.virtual_ip) {
-        vipEl.appendChild(document.createTextNode(tr('lbl_vip')));
-        const code = document.createElement('code');
-        code.className = 'mono text-blue';
-        code.textContent = selPeer.virtual_ip;
-        const cpBtn = document.createElement('button');
-        cpBtn.type = 'button';
-        cpBtn.className = 'btn btn-xs btn-ghost';
-        cpBtn.textContent = tr('btn_copy');
-        cpBtn.addEventListener('click', () => copyText(selPeer.virtual_ip));
-        vipEl.appendChild(code);
-        vipEl.appendChild(cpBtn);
-      }
+    if ($('kpiTargetActions')) {
+      $('kpiTargetActions').classList.toggle('is-hidden', !selPeer);
     }
 
-    // Desktop TUN & Agent controls (preserve desktop-only & cap-hidden classes!)
-    const tunBadge = $('tunBadge');
+    // Desktop Merged Stateful TUN & Agent Pill-Buttons
     const tunBtn = $('tunTopBtn');
-    if (tunBadge && tunBtn) {
-      tunBadge.classList.remove('pill-green', 'pill-muted');
-      if (state.tunActive) {
-        tunBadge.textContent = (state.tunIface || 'TUN') + ' ' + tr('tun_running');
-        tunBadge.classList.add('pill-green');
-        tunBtn.textContent = tr('btn_tun_off');
-      } else {
-        tunBadge.textContent = tr('tun_off');
-        tunBadge.classList.add('pill-muted');
-        tunBtn.textContent = tr('btn_tun_on');
+    const tunLbl = $('tunTopLabel');
+    const ovTunBtn = $('btnOverviewTun');
+    if (tunBtn) {
+      tunBtn.classList.toggle('is-active', Boolean(state.tunActive));
+      if (tunLbl) {
+        tunLbl.textContent = state.tunActive
+          ? ((uiLang === 'en' ? 'TUN · ' : '网卡 · ') + (state.tunIface || 'ON'))
+          : (uiLang === 'en' ? 'Virtual NIC' : '虚拟网卡');
       }
     }
-    const agentBadge = $('agentBadge');
+    if (ovTunBtn) {
+      ovTunBtn.textContent = state.tunActive ? tr('btn_tun_off') : tr('btn_tun_on');
+      ovTunBtn.className = 'btn btn-xs ' + (state.tunActive ? 'btn-soft-green' : 'btn-ghost');
+    }
+
     const agentBtn = $('agentTopBtn');
-    if (agentBadge && agentBtn) {
-      agentBadge.classList.remove('pill-green', 'pill-muted');
-      if (state.agentActive) {
+    const agentLbl = $('agentTopLabel');
+    const ovAgentBtn = $('btnOverviewAgent');
+    if (agentBtn) {
+      agentBtn.classList.toggle('is-active', Boolean(state.agentActive));
+      if (agentLbl) {
         const ex = state.agentExit || (uiLang === 'en' ? 'Direct' : '直连');
-        agentBadge.textContent = 'Agent: ' + ex;
-        agentBadge.classList.add('pill-green');
-        agentBtn.textContent = tr('btn_agent_off');
-        if ($('kpiAgent')) $('kpiAgent').textContent = (uiLang === 'en' ? 'Active → ' : '运行中 → ') + ex;
-      } else {
-        agentBadge.textContent = tr('agent_off');
-        agentBadge.classList.add('pill-muted');
-        agentBtn.textContent = tr('btn_agent_on');
-        if ($('kpiAgent')) $('kpiAgent').textContent = uiLang === 'en' ? 'Stopped' : '已停止';
+        agentLbl.textContent = state.agentActive
+          ? ((uiLang === 'en' ? 'Exit · ' : '出口 · ') + ex)
+          : (uiLang === 'en' ? 'Smart Exit' : '智能出口');
       }
+    }
+    if (ovAgentBtn) {
+      ovAgentBtn.textContent = state.agentActive ? (uiLang === 'en' ? 'Stop' : '停止') : (uiLang === 'en' ? 'Start' : '开启');
+      ovAgentBtn.className = 'btn btn-xs ' + (state.agentActive ? 'btn-soft-green' : 'btn-ghost');
+    }
+    if ($('kpiAgent')) {
+      const ex = state.agentExit || (uiLang === 'en' ? 'Direct' : '直连');
+      $('kpiAgent').textContent = state.agentActive
+        ? ((uiLang === 'en' ? 'Active → ' : '运行中 → ') + ex)
+        : (uiLang === 'en' ? 'Stopped' : '已停止');
     }
 
     const eg = $('exitGrid');
@@ -3191,6 +3656,9 @@
     if ($('topoRelayCount')) $('topoRelayCount').textContent = String(peers.filter(p => !p.direct).length);
     if ($('topoSelfVIP')) $('topoSelfVIP').textContent = state.virtualIp || (state.connected ? '未分配' : '未连接');
 
+    if (caps.bootstrap_seeds && $('bootstrapSeedsCard')) {
+      $('bootstrapSeedsCard').classList.toggle('is-hidden', peers.length > 0);
+    }
     if (caps.bootstrap_seeds && !bootstrapSynced && Array.isArray(state.bootstrapAddrs)) {
       const val = state.bootstrapAddrs.join(', ');
       if ($('bootstrapAddrInput') && !$('bootstrapAddrInput').value) $('bootstrapAddrInput').value = val;
@@ -3298,16 +3766,176 @@
     await refreshState();
   };
 
+  /* ==================== Android 14/15/16 Predictive Back Engine ==================== */
+  let lastAndroidBackIntercept = null;
+  let predBackActiveTarget = null;
+  let predBackSyncRaf = 0;
+
+  function resolveAndroidBackTarget() {
+    if (desktopCtrl && typeof desktopCtrl.getPredictiveBackTarget === 'function') {
+      const dt = desktopCtrl.getPredictiveBackTarget();
+      if (dt && dt.el) return dt;
+    }
+    if (isTermSelectOpen() && $('termSelectOverlay')) {
+      return { kind: 'panel', el: $('termSelectOverlay'), backdropEl: null };
+    }
+    const sheets = ['rootPromptSheet', 'termuxSetupSheet', 'addContactSheet', 'peerUpdateSheet', 'peerSpeedtestSheet', 'deviceToolSheet'];
+    for (let i = 0; i < sheets.length; i++) {
+      const bd = $(sheets[i]);
+      if (bd && bd.classList.contains('open')) {
+        return { kind: 'sheet', el: bd.querySelector('.sheet') || bd, backdropEl: bd };
+      }
+    }
+    const obLayer = $('onboardingLayer');
+    if (obLayer && !obLayer.classList.contains('is-hidden')) {
+      const onCreate = $('onboard-create') && $('onboard-create').classList.contains('active');
+      const onImport = $('onboard-import') && $('onboard-import').classList.contains('active');
+      if (onCreate) return { kind: 'page', el: $('onboard-create'), backdropEl: null };
+      if (onImport) return { kind: 'page', el: $('onboard-import'), backdropEl: null };
+      return null;
+    }
+    if (currentTab === 'chat' && inMobileChatRoom && $('chatRoomPane')) {
+      return { kind: 'page', el: $('chatRoomPane'), backdropEl: null };
+    }
+    if (currentTab !== 'overview' && $('view-' + currentTab)) {
+      return { kind: 'tab', el: $('view-' + currentTab), backdropEl: null };
+    }
+    return null;
+  }
+
+  function syncAndroidPredictiveBackState() {
+    predBackSyncRaf = 0;
+    const bridge = typeof window !== 'undefined' && window.AndroidBridge;
+    if (!bridge || typeof bridge.setBackInterceptEnabled !== 'function') return;
+    const shouldIntercept = Boolean(resolveAndroidBackTarget());
+    if (shouldIntercept === lastAndroidBackIntercept) return;
+    lastAndroidBackIntercept = shouldIntercept;
+    try {
+      bridge.setBackInterceptEnabled(shouldIntercept);
+    } catch (_) {}
+  }
+
+  function scheduleAndroidPredictiveBackSync() {
+    if (predBackActiveTarget || predBackSyncRaf) return;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      predBackSyncRaf = window.requestAnimationFrame(syncAndroidPredictiveBackState);
+    } else {
+      syncAndroidPredictiveBackState();
+    }
+  }
+
+  window.__aetherSyncPredictiveBack = function () {
+    lastAndroidBackIntercept = null;
+    syncAndroidPredictiveBackState();
+  };
+
+  function clearPredictiveBackInlineStyles(target, withRebound) {
+    if (!target || !target.el) return;
+    const el = target.el;
+    const bd = target.backdropEl;
+    el.classList.remove('pred-back-scrubbing');
+    if (bd) bd.classList.remove('pred-back-scrubbing');
+    if (withRebound) {
+      el.classList.add('pred-back-rebound');
+      if (bd) bd.classList.add('pred-back-rebound');
+      setTimeout(() => {
+        el.classList.remove('pred-back-rebound');
+        if (bd) bd.classList.remove('pred-back-rebound');
+      }, 220);
+    } else {
+      el.classList.remove('pred-back-rebound');
+      if (bd) bd.classList.remove('pred-back-rebound');
+    }
+    el.style.transform = '';
+    el.style.opacity = '';
+    el.style.borderRadius = '';
+    if (bd) bd.style.opacity = '';
+  }
+
+  window.__aetherOnPredictiveBack = function (phase, progress, edge) {
+    if (phase === 'cancel') {
+      if (predBackActiveTarget) {
+        clearPredictiveBackInlineStyles(predBackActiveTarget, true);
+        predBackActiveTarget = null;
+      }
+      scheduleAndroidPredictiveBackSync();
+      return;
+    }
+    if (phase === 'start' || !predBackActiveTarget) {
+      if (predBackActiveTarget) {
+        clearPredictiveBackInlineStyles(predBackActiveTarget, false);
+      }
+      predBackActiveTarget = resolveAndroidBackTarget();
+    }
+    if (!predBackActiveTarget || !predBackActiveTarget.el) return;
+
+    const p = Math.max(0, Math.min(1, Number(progress) || 0));
+    // Material 3 predictive gesture deceleration curve
+    const eased = 1 - Math.pow(1 - p, 2.2);
+    // EDGE_LEFT (0) nudges right (+1); EDGE_RIGHT (1) nudges left (-1)
+    const dir = Number(edge) === 1 ? -1 : 1;
+    const el = predBackActiveTarget.el;
+    const bd = predBackActiveTarget.backdropEl;
+
+    el.classList.remove('pred-back-rebound');
+    el.classList.add('pred-back-scrubbing');
+    if (bd) {
+      bd.classList.remove('pred-back-rebound');
+      bd.classList.add('pred-back-scrubbing');
+    }
+
+    if (predBackActiveTarget.kind === 'sheet') {
+      const dx = (dir * 16 * eased).toFixed(1);
+      const dy = (76 * eased).toFixed(1);
+      const sc = (1 - 0.05 * eased).toFixed(4);
+      el.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${sc})`;
+      if (bd) bd.style.opacity = (1 - 0.45 * eased).toFixed(3);
+    } else {
+      const dx = (dir * 22 * eased).toFixed(1);
+      const sc = (1 - 0.055 * eased).toFixed(4);
+      el.style.transform = `translate3d(${dx}px, 0, 0) scale(${sc})`;
+      el.style.opacity = (1 - 0.16 * eased).toFixed(3);
+      el.style.borderRadius = `${(18 * eased).toFixed(1)}px`;
+    }
+  };
+
+  window.__aetherCommitPredictiveBack = function () {
+    if (predBackActiveTarget) {
+      clearPredictiveBackInlineStyles(predBackActiveTarget, false);
+      predBackActiveTarget = null;
+    }
+    const handled = window.handleAndroidBack();
+    scheduleAndroidPredictiveBackSync();
+    return handled;
+  };
+
   window.handleAndroidBack = function () {
     if (desktopCtrl && desktopCtrl.handleBack()) {
       return true;
     }
-    const sheets = ['rootPromptSheet', 'termuxSetupSheet', 'addContactSheet', 'deviceToolSheet'];
+    if (isTermSelectOpen()) {
+      closeTerminalSelectOverlay();
+      return true;
+    }
+    const sheets = ['rootPromptSheet', 'termuxSetupSheet', 'addContactSheet', 'peerUpdateSheet', 'peerSpeedtestSheet', 'deviceToolSheet'];
     for (let i = 0; i < sheets.length; i++) {
       const el = $(sheets[i]);
       if (el && el.classList.contains('open')) {
-        if (sheets[i] === 'rootPromptSheet') dismissRootPrompt(false);
-        else closeModal(sheets[i]);
+        if (sheets[i] === 'rootPromptSheet') {
+          dismissRootPrompt(false);
+        } else {
+          if (sheets[i] === 'peerUpdateSheet') {
+            stopPeerUpdatePolling();
+          } else if (sheets[i] === 'peerSpeedtestSheet') {
+            stopPeerSpeedtestPolling();
+            if (peerSpdRunning && peerSpdJobId) {
+              API.cancelPeerSpeedtest(peerSpdJobId).catch(() => {});
+            }
+            peerSpdRunning = false;
+            peerSpdJobId = '';
+          }
+          closeModal(sheets[i]);
+        }
         return true;
       }
     }
@@ -3328,8 +3956,10 @@
     }
     if (currentTab !== 'overview') {
       switchTab('overview');
+      scheduleAndroidPredictiveBackSync();
       return true;
     }
+    scheduleAndroidPredictiveBackSync();
     return false;
   };
 
@@ -3374,7 +4004,23 @@
     if ($('connBtn')) $('connBtn').addEventListener('click', toggleConnect);
     if ($('connBtnTopNarrow')) $('connBtnTopNarrow').addEventListener('click', toggleConnect);
     if ($('tunTopBtn')) $('tunTopBtn').addEventListener('click', toggleTUNQuick);
+    if ($('btnOverviewTun')) $('btnOverviewTun').addEventListener('click', toggleTUNQuick);
     if ($('agentTopBtn')) $('agentTopBtn').addEventListener('click', toggleAgentQuick);
+    if ($('btnOverviewAgent')) $('btnOverviewAgent').addEventListener('click', toggleAgentQuick);
+    if ($('topbarVipPill')) {
+      $('topbarVipPill').addEventListener('click', () => {
+        if (state.virtualIp) copyText(state.virtualIp);
+      });
+    }
+    if ($('selRoute')) {
+      $('selRoute').addEventListener('click', () => {
+        const p = (state.peers || []).find(x => x.node_id === selectedNode);
+        if (p && p.virtual_ip) copyText(p.virtual_ip);
+      });
+    }
+    if ($('vpnTopPill')) $('vpnTopPill').addEventListener('click', () => switchTab('overview'));
+    if ($('btnQuickFiles')) $('btnQuickFiles').addEventListener('click', () => openFileTransfer(selectedNode));
+    if ($('btnToolClose')) $('btnToolClose').addEventListener('click', () => closeModal('deviceToolSheet'));
 
     // Desktop Banners & Overview Actions
     if ($('upgradeDaemonBannerBtn')) $('upgradeDaemonBannerBtn').addEventListener('click', upgradeDaemonService);
@@ -3443,12 +4089,65 @@
     if ($('btnEmptyOpenPTY')) $('btnEmptyOpenPTY').addEventListener('click', () => openInteractiveTerminal());
     if ($('xtermHost')) {
       $('xtermHost').addEventListener('click', () => {
+        if (isTermSelectOpen()) return;
         if (termCtrl && typeof termCtrl.focus === 'function') termCtrl.focus();
       });
     }
+    if ($('btnSelectPTY')) {
+      $('btnSelectPTY').addEventListener('click', () => toggleTerminalSelectOverlay());
+    }
+    if ($('btnTermCopySel')) {
+      $('btnTermCopySel').addEventListener('click', async () => {
+        const sel = getTermSelectOverlayText();
+        if (!sel) {
+          toast('请先拖动选择文字，或点击「复制当前屏」');
+          return;
+        }
+        await copyText(sel);
+        closeTerminalSelectOverlay();
+      });
+    }
+    if ($('btnTermCopyScreen')) {
+      $('btnTermCopyScreen').addEventListener('click', async () => {
+        const txt = (termSelectLastSnap && (termSelectLastSnap.viewportText || termSelectLastSnap.fullText)) || '';
+        if (!txt) {
+          toast('当前屏无可复制文字');
+          return;
+        }
+        await copyText(txt);
+        closeTerminalSelectOverlay();
+      });
+    }
+    if ($('btnTermSelectAll')) {
+      $('btnTermSelectAll').addEventListener('click', () => {
+        const pre = $('termSelectPre');
+        if (!pre || typeof window.getSelection !== 'function') return;
+        const range = document.createRange();
+        range.selectNodeContents(pre);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        updateTerminalSelectToolbar();
+      });
+    }
+    if ($('btnTermExitSelect')) {
+      $('btnTermExitSelect').addEventListener('click', () => closeTerminalSelectOverlay({ refocus: true }));
+    }
+    document.addEventListener('selectionchange', () => {
+      if (isTermSelectOpen()) updateTerminalSelectToolbar();
+    });
+    document.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape' && isTermSelectOpen()) {
+        ev.preventDefault();
+        closeTerminalSelectOverlay({ refocus: true });
+      }
+    });
     if ($('btnOpenTermuxWizardFromConsole')) $('btnOpenTermuxWizardFromConsole').addEventListener('click', openTermuxSetupSheet);
     if ($('btnReconnectPTY')) {
       $('btnReconnectPTY').addEventListener('click', () => {
+        closeTerminalSelectOverlay();
         const pid = (termCtrl && typeof termCtrl.activePtyId === 'function' && termCtrl.activePtyId()) || termActivePtyId;
         if (termCtrl && state.caps.terminal_ws && pid) {
           termCtrl.attach(($('ptyTargetSelect') && $('ptyTargetSelect').value) || selectedNode, pid)
@@ -3465,6 +4164,7 @@
     }
     if ($('btnClearPTY')) {
       $('btnClearPTY').addEventListener('click', () => {
+        closeTerminalSelectOverlay();
         if (termCtrl && typeof termCtrl.clear === 'function') termCtrl.clear();
         else if (termCtrl) termCtrl.sendCtrl('ctrl+l');
         if (termCtrl && typeof termCtrl.focus === 'function') termCtrl.focus();
@@ -3473,8 +4173,37 @@
 
     document.querySelectorAll('#termTouchKeys .term-key-btn').forEach(btn => {
       btn.addEventListener('mousedown', ev => ev.preventDefault());
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
+        const action = btn.getAttribute('data-action');
+        if (action === 'select') {
+          toggleTerminalSelectOverlay();
+          return;
+        }
+        if (action === 'copy') {
+          if (isTermSelectOpen()) {
+            const sel = getTermSelectOverlayText();
+            const txt = sel || (termSelectLastSnap && (termSelectLastSnap.viewportText || termSelectLastSnap.fullText)) || '';
+            if (txt) {
+              await copyText(txt);
+              closeTerminalSelectOverlay();
+            } else {
+              toast('无可复制内容');
+            }
+            return;
+          }
+          if (termCtrl && typeof termCtrl.hasSelection === 'function' && termCtrl.hasSelection()) {
+            const sel = termCtrl.getSelection();
+            if (sel) {
+              await copyText(sel);
+              termCtrl.clearSelection();
+              return;
+            }
+          }
+          openTerminalSelectOverlay(null);
+          return;
+        }
         if (!termCtrl || !termCtrl.isOpen()) return toast('终端尚未连接');
+        if (isTermSelectOpen()) closeTerminalSelectOverlay();
         const ctrl = btn.getAttribute('data-ctrl');
         const txt = btn.getAttribute('data-text');
         if (ctrl) termCtrl.sendCtrl(ctrl);
@@ -3529,6 +4258,24 @@
     if ($('desktopOpenFilesBtn')) $('desktopOpenFilesBtn').addEventListener('click', () => openFileTransfer());
     if ($('desktopFullscreenBtn')) {
       $('desktopFullscreenBtn').addEventListener('click', () => openRemoteDesktop(null, { viewOnly: false }));
+    }
+    if ($('btnGrantMacDesktopPerm')) {
+      $('btnGrantMacDesktopPerm').addEventListener('click', async () => {
+        try {
+          if (API && typeof API.requestDesktopPermissions === 'function') {
+            const res = await API.requestDesktopPermissions(true);
+            const dp = res && res.desktop_permissions;
+            if (dp && dp.screen_recording && dp.accessibility) {
+              toast('Mac 录屏与辅助功能权限均已就绪');
+            } else {
+              toast('已打开 macOS 系统隐私设置，请勾选 AetherMesh 后重启应用');
+            }
+            await refreshState();
+          }
+        } catch (err) {
+          toast('请求权限失败：' + errMsg(err));
+        }
+      });
     }
 
     // Chat & Contacts
@@ -3671,12 +4418,87 @@
         if (activeToolTarget) openFileTransfer(activeToolTarget);
       });
     }
+    if ($('btnToolSpeedtest')) {
+      $('btnToolSpeedtest').addEventListener('click', () => {
+        const peer = (state.peers || []).find(p => p.node_id === activeToolTarget) || { node_id: activeToolTarget };
+        openPeerSpeedtestSheet(peer);
+      });
+    }
     if ($('btnToolPeerUpdate')) {
       $('btnToolPeerUpdate').addEventListener('click', () => {
         const peer = (state.peers || []).find(p => p.node_id === activeToolTarget) || { node_id: activeToolTarget };
         openPeerUpdateSheet(peer);
       });
     }
+    if ($('btnPeerSpdClose')) {
+      $('btnPeerSpdClose').addEventListener('click', () => {
+        stopPeerSpeedtestPolling();
+        if (peerSpdRunning && peerSpdJobId) {
+          API.cancelPeerSpeedtest(peerSpdJobId).catch(() => {});
+          peerSpdRunning = false;
+          peerSpdJobId = '';
+        }
+        closeModal('peerSpeedtestSheet');
+      });
+    }
+    if ($('btnPeerSpdStart')) {
+      $('btnPeerSpdStart').addEventListener('click', startPeerSpeedtestRun);
+    }
+    if ($('winBtnMin')) {
+      $('winBtnMin').addEventListener('click', () => {
+        if (typeof window.__aetherWinMin === 'function') window.__aetherWinMin();
+      });
+    }
+    if ($('winBtnMax')) {
+      $('winBtnMax').addEventListener('click', () => {
+        if (typeof window.__aetherWinMax === 'function') window.__aetherWinMax();
+      });
+    }
+    if ($('winBtnClose')) {
+      $('winBtnClose').addEventListener('click', () => {
+        if (typeof window.__aetherWinClose === 'function') window.__aetherWinClose();
+      });
+    }
+    (function syncWinFramelessFlags() {
+      try {
+        const qp = new URLSearchParams(window.location.search || '');
+        if (window.__AETHER_WIN_FRAMELESS || qp.get('win_frameless') === '1') {
+          document.documentElement.dataset.winFrameless = '1';
+        }
+        if (window.__AETHER_WIN_ACRYLIC || qp.get('win_acrylic') === '1') {
+          document.documentElement.dataset.winMica = '1';
+        }
+      } catch (_) {}
+    })();
+    window.__aetherOnWinMaxChange = function(isMax) {
+      document.documentElement.dataset.winMaximized = isMax ? '1' : '0';
+      const glyph = $('winMaxGlyph');
+      const btn = $('winBtnMax');
+      if (glyph) glyph.textContent = isMax ? '\uE923' : '\uE922';
+      if (btn) btn.title = isMax ? '向下还原' : '最大化';
+    };
+    window.addEventListener('blur', () => {
+      if (document.documentElement.dataset.winFrameless === '1') {
+        document.documentElement.dataset.winBlur = '1';
+      }
+    });
+    window.addEventListener('focus', () => {
+      delete document.documentElement.dataset.winBlur;
+    });
+    document.querySelectorAll('#peerSpdDurationGroup [data-spd-dur]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (peerSpdRunning) return;
+        peerSpdDurationSec = Number(btn.getAttribute('data-spd-dur')) || 5;
+        updatePeerSpeedtestControlButtons();
+      });
+    });
+    document.querySelectorAll('#peerSpdStreamsGroup [data-spd-streams]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (peerSpdRunning) return;
+        peerSpdStreams = Number(btn.getAttribute('data-spd-streams')) || 4;
+        updatePeerSpeedtestControlButtons();
+      });
+    });
     if ($('btnPeerUpdClose')) {
       $('btnPeerUpdClose').addEventListener('click', () => {
         stopPeerUpdatePolling();
@@ -3715,10 +4537,20 @@
       });
     }
 
+    let liveResizeClearTimer = null;
     window.addEventListener('resize', () => {
-      if (currentTab === 'topology' && topoCtrl) topoCtrl.resize();
-      if (currentTab === 'console' && termCtrl) termCtrl.fit();
-    });
+      const root = document.documentElement;
+      if (root && root.dataset) {
+        root.dataset.resizing = '1';
+      }
+      if (liveResizeClearTimer) clearTimeout(liveResizeClearTimer);
+      liveResizeClearTimer = setTimeout(() => {
+        liveResizeClearTimer = null;
+        if (root && root.dataset) {
+          delete root.dataset.resizing;
+        }
+      }, 110);
+    }, { passive: true });
   }
 
   function init() {
@@ -3726,6 +4558,11 @@
     bindEvents();
     applyCapabilities();
     applyLanguage(uiLang, false);
+    if (typeof MutationObserver === 'function' && document.body) {
+      const backMo = new MutationObserver(scheduleAndroidPredictiveBackSync);
+      backMo.observe(document.body, { attributes: true, attributeFilter: ['class'], subtree: true });
+    }
+    scheduleAndroidPredictiveBackSync();
     refreshState();
     setInterval(refreshState, 1800);
     setInterval(() => {

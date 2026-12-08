@@ -1,14 +1,17 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"net"
+	"runtime"
 	"sync"
 	"time"
 )
 
 type tcpFrameConn struct {
 	conn    net.Conn
+	br      *bufio.Reader
 	writeMu sync.Mutex
 	readMu  sync.Mutex
 }
@@ -18,14 +21,28 @@ func wrapTCPConn(c net.Conn) *tcpFrameConn {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		if tcpSocketBufBytes > 0 {
+			_ = tc.SetReadBuffer(tcpSocketBufBytes)
+			writeBuf := tcpSocketBufBytes
+			// On non-Linux hosts (macOS/Windows without kernel BBR pacing), capping per-socket
+			// SO_SNDBUF to 512 KiB (4 MiB across an 8-socket pool = ~134 Mbps @ 250ms RTT)
+			// prevents Cubic bufferbloat and cross-socket reorder skew on asymmetric uplinks.
+			if runtime.GOOS != "linux" && writeBuf > 512<<10 {
+				writeBuf = 512 << 10
+			}
+			_ = tc.SetWriteBuffer(writeBuf)
+		}
 	}
-	return &tcpFrameConn{conn: c}
+	return &tcpFrameConn{
+		conn: c,
+		br:   bufio.NewReaderSize(c, tcpReaderBufBytes),
+	}
 }
 
 func (t *tcpFrameConn) ReadFrame() ([]byte, error) {
 	t.readMu.Lock()
 	defer t.readMu.Unlock()
-	return readLenFrame(t.conn)
+	return readLenFrame(t.br)
 }
 
 func (t *tcpFrameConn) WriteFrame(data []byte) error {

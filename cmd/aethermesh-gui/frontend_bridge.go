@@ -9,17 +9,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
 	"aethermesh/internal/webui"
+	"github.com/coder/websocket"
 )
 
 type frontendShell struct {
@@ -47,7 +47,7 @@ func newFrontendShell(backendAddr string) *frontendShell {
 		sessionToken: hex.EncodeToString(rb[:]),
 		execPath:     exe,
 		buildHash:    hash,
-		httpClient:   &http.Client{Timeout: 60 * time.Second},
+		httpClient:   &http.Client{Timeout: 6 * time.Minute},
 	}
 }
 
@@ -89,9 +89,19 @@ func (f *frontendShell) fetchBackendToken(ctx context.Context, forceRefresh bool
 }
 
 func (f *frontendShell) forwardAPI(w http.ResponseWriter, r *http.Request) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 32*1024*1024))
+	maxBody := int64(32 << 20)
+	if r.URL.Path == "/api/files/upload" {
+		maxBody = (256 << 20) + (4 << 20)
+	} else if r.URL.Path == "/api/peer/update/start" {
+		maxBody = (128 << 20) + (4 << 20)
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": "failed to read request body"})
+		return
+	}
+	if int64(len(bodyBytes)) > maxBody {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body exceeds size limit"})
 		return
 	}
 
@@ -267,32 +277,49 @@ func (f *frontendShell) routes() http.Handler {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			if origin := r.Header.Get("Origin"); origin != "" {
-				u, err := url.Parse(origin)
-				if err != nil || !isAllowedHost(u.Host, f.listenPort) {
-					http.Error(w, "forbidden origin", http.StatusForbidden)
-					return
-				}
-			}
-			if r.Method == http.MethodPost {
-				ct := strings.ToLower(r.Header.Get("Content-Type"))
-				if !strings.HasPrefix(ct, "application/json") {
-					http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
-					return
-				}
-			}
-			tok := r.Header.Get("X-Aether-Token")
-			if tok == "" {
-				if c, err := r.Cookie("aether_token"); err == nil {
-					tok = c.Value
-				}
-			}
-			if tok == "" && (r.URL.Path == "/api/pty/ws" || r.URL.Path == "/api/desktop/ws") {
-				tok = r.URL.Query().Get("token")
-			}
-			if subtle.ConstantTimeCompare([]byte(tok), []byte(f.sessionToken)) != 1 {
-				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			if r.Header.Get("Origin") != "" && !isSameOrigin(r, f.listenPort) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
 				return
+			}
+			if r.URL.Path == "/api/pty/ws" || r.URL.Path == "/api/desktop/ws" {
+				tok := r.Header.Get("X-Aether-Token")
+				if tok == "" {
+					tok = r.URL.Query().Get("token")
+				}
+				if tok == "" {
+					if c, err := r.Cookie("aether_token"); err == nil {
+						tok = c.Value
+					}
+				}
+				if subtle.ConstantTimeCompare([]byte(tok), []byte(f.sessionToken)) != 1 {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+			} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				tok := r.Header.Get("X-Aether-Token")
+				if tok == "" {
+					if c, err := r.Cookie("aether_token"); err == nil {
+						tok = c.Value
+					}
+				}
+				if subtle.ConstantTimeCompare([]byte(tok), []byte(f.sessionToken)) != 1 {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+					return
+				}
+			} else {
+				tok := r.Header.Get("X-Aether-Token")
+				if subtle.ConstantTimeCompare([]byte(tok), []byte(f.sessionToken)) != 1 {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+					return
+				}
+				if r.Method == http.MethodPost {
+					mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+					allowMultipart := (r.URL.Path == "/api/files/upload" || r.URL.Path == "/api/peer/update/start") && mediaType == "multipart/form-data"
+					if err != nil || (mediaType != "application/json" && !allowMultipart) {
+						writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "Content-Type must be application/json"})
+						return
+					}
+				}
 			}
 		}
 		mux.ServeHTTP(w, r)

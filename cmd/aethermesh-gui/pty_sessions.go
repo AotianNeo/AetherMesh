@@ -8,10 +8,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/google/uuid"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/protocol"
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
 )
 
 const maxScrollbackBytes = 256 * 1024
@@ -361,13 +361,18 @@ func (m *ptyManager) CloseTab(node *mesh.Node, id string) {
 	if !ok {
 		return
 	}
-	if s.unsub != nil {
-		s.unsub()
+	s.mu.Lock()
+	unsub := s.unsub
+	s.unsub = nil
+	info := s.info
+	s.mu.Unlock()
+	if unsub != nil {
+		unsub()
 	}
 	if node != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		var dummy map[string]any
-		_, _ = node.Call(ctx, s.info.Target, protocol.MethodPTYClose, protocol.PTYCloseRequest{PTYID: s.info.PTYID}, &dummy)
+		_, _ = node.Call(ctx, info.Target, protocol.MethodPTYClose, protocol.PTYCloseRequest{PTYID: info.PTYID}, &dummy)
 		cancel()
 	}
 	s.mu.Lock()

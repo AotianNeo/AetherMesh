@@ -21,8 +21,8 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/crypto/hkdf"
 	"aethermesh/internal/config"
+	"golang.org/x/crypto/hkdf"
 )
 
 const (

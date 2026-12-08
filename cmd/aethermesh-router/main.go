@@ -4,11 +4,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -18,49 +21,69 @@ import (
 	"aethermesh/internal/p2p"
 )
 
+const (
+	defaultRouterMemLimitBytes int64 = 16 << 20
+	defaultRouterGCPercent     int   = 20
+	defaultRouterMaxProcs      int   = 2
+)
+
 func init() {
-	// Hard-guard 256MB-class OpenWrt routers against Go GC heap spikes even if init scripts omit env vars.
+	applyRouterRuntimeGuards()
+}
+
+// applyRouterRuntimeGuards hard-guards 256MB-class OpenWrt routers against Go GC heap spikes
+// even if init scripts omit GOMEMLIMIT / GOGC / GOMAXPROCS environment variables.
+func applyRouterRuntimeGuards() {
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(16 << 20)
+		debug.SetMemoryLimit(defaultRouterMemLimitBytes)
 	}
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(20)
+		debug.SetGCPercent(defaultRouterGCPercent)
 	}
 	if os.Getenv("GOMAXPROCS") == "" {
-		runtime.GOMAXPROCS(2)
+		runtime.GOMAXPROCS(defaultRouterMaxProcs)
 	}
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+	os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		writeUsage(stdout)
+		return 1
 	}
-	sub := os.Args[1]
-	args := os.Args[2:]
+	sub := args[0]
+	rest := args[1:]
 
 	var err error
 	switch sub {
 	case "mesh":
-		err = cmdMesh(args)
+		err = cmdMesh(rest)
 	case "pty-daemon":
-		err = cmdPTYDaemon(args)
+		err = cmdPTYDaemon(rest)
 	case "-h", "--help", "help":
-		printUsage()
-		return
+		writeUsage(stdout)
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n\n", sub)
-		printUsage()
-		os.Exit(1)
+		_, _ = fmt.Fprintf(stderr, "unknown subcommand: %s\n\n", sub)
+		writeUsage(stderr)
+		return 1
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
 func printUsage() {
-	fmt.Print(`aethermesh-router - AetherMesh 路由器极简守护端
+	writeUsage(os.Stdout)
+}
+
+func writeUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `aethermesh-router - AetherMesh 路由器极简守护端
 
 用法:
   aethermesh-router mesh join [选项]   加入去中心化 Mesh 网络
@@ -70,6 +93,7 @@ func printUsage() {
 
 func cmdPTYDaemon(args []string) error {
 	fs := flag.NewFlagSet("pty-daemon", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	id := fs.String("id", "", "pty session id")
 	shell := fs.String("shell", "auto", "shell to launch")
 	cwd := fs.String("cwd", "", "working directory")
@@ -79,14 +103,65 @@ func cmdPTYDaemon(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *cols <= 0 || *rows <= 0 {
+		return fmt.Errorf("invalid terminal dimensions: cols=%d rows=%d", *cols, *rows)
+	}
 	return executor.RunPTYDaemon(*id, *shell, *cwd, *cols, *rows, *meta)
 }
 
-func cmdMesh(args []string) error {
+func validateRouterHostPortList(flagName string, addrs []string) error {
+	for _, raw := range addrs {
+		addr := strings.TrimSpace(raw)
+		host, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			return fmt.Errorf("invalid %s address %q: %w", flagName, addr, err)
+		}
+		if strings.TrimSpace(host) == "" {
+			return fmt.Errorf("invalid %s address %q: host cannot be empty", flagName, addr)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port <= 0 || port > 65535 {
+			return fmt.Errorf("invalid %s port in %q", flagName, addr)
+		}
+	}
+	return nil
+}
+
+func validateRouterDirectListen(addr string) error {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" || strings.EqualFold(trimmed, "off") || strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "disabled") {
+		return nil
+	}
+	_, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid --direct-listen address %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid --direct-listen port in %q", addr)
+	}
+	return nil
+}
+
+func validateRouterTransportMode(mode string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" {
+		m = "auto"
+	}
+	switch m {
+	case "auto", "visiontcp", "tcp", "webrtc":
+		return m, nil
+	default:
+		return "", fmt.Errorf("invalid --transport %q (expected auto|visiontcp|tcp|webrtc)", mode)
+	}
+}
+
+func buildRouterMeshConfig(args []string) (mesh.Config, p2p.ICEOptions, error) {
 	if len(args) == 0 || args[0] != "join" {
-		return fmt.Errorf("usage: aethermesh-router mesh join [flags]")
+		return mesh.Config{}, p2p.ICEOptions{}, fmt.Errorf("usage: aethermesh-router mesh join [flags]")
 	}
 	fs := flag.NewFlagSet("mesh join", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	name := fs.String("name", "", "Mesh NodeID (defaults to hostname)")
 	key := fs.String("key", os.Getenv("AETHER_KEY"), "UserKey for E2E isolation")
 	code := fs.String("code", "", "optional dedicated Mesh room code")
@@ -100,16 +175,43 @@ func cmdMesh(args []string) error {
 	transportFlag := fs.String("transport", envOrDefault("AETHER_TRANSPORT", "auto"), "direct transport mode: auto|visiontcp|tcp|webrtc")
 	directListen := fs.String("direct-listen", envOrDefault("AETHER_DIRECT_LISTEN", ":0"), "direct VisionTCP/TCP listen address")
 	directAddr := fs.String("direct-addr", os.Getenv("AETHER_DIRECT_ADDR"), "comma-separated public/LAN direct host:port addresses to advertise")
+	bootstrapFlag := fs.String("bootstrap", os.Getenv("AETHER_BOOTSTRAP"), "comma-separated direct host:port bootstrap seed addresses")
 	hideRelay := fs.Bool("hide-relay", false, "stealth relay mode: zero inbound ports, zero IP/fingerprint advertisement, invisible in peer lists")
 	guardPeers := fs.String("guard-peers", os.Getenv("AETHER_GUARD_PEERS"), "comma-separated guard RouteID list for multi-hop entry locking")
 	if err := fs.Parse(args[1:]); err != nil {
-		return err
+		return mesh.Config{}, p2p.ICEOptions{}, err
+	}
+	if fs.NArg() > 0 {
+		return mesh.Config{}, p2p.ICEOptions{}, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 	}
 
 	trimmedKey := strings.TrimSpace(*key)
 	trimmedCode := strings.TrimSpace(*code)
-	if trimmedCode == "" && len(trimmedKey) < 16 {
-		return fmt.Errorf("refusing to start unauthenticated router: provide --key (min 16 chars) or --code")
+	if trimmedCode == "" && len(trimmedKey) < config.MinNetworkKeyLength {
+		return mesh.Config{}, p2p.ICEOptions{}, fmt.Errorf("refusing to start unauthenticated router: provide --key (min %d chars) or --code", config.MinNetworkKeyLength)
+	}
+	if trimmedKey != "" && len(trimmedKey) < config.MinNetworkKeyLength {
+		return mesh.Config{}, p2p.ICEOptions{}, fmt.Errorf("--key must be at least %d characters", config.MinNetworkKeyLength)
+	}
+	if *relayMaxStreams < 0 || *relayMaxKBps < 0 || *relayTotalKBps < 0 {
+		return mesh.Config{}, p2p.ICEOptions{}, fmt.Errorf("relay quota flags cannot be negative")
+	}
+
+	transportMode, err := validateRouterTransportMode(*transportFlag)
+	if err != nil {
+		return mesh.Config{}, p2p.ICEOptions{}, err
+	}
+	if err := validateRouterDirectListen(*directListen); err != nil {
+		return mesh.Config{}, p2p.ICEOptions{}, err
+	}
+
+	directAddrs := config.ParseSignalList(*directAddr)
+	if err := validateRouterHostPortList("--direct-addr", directAddrs); err != nil {
+		return mesh.Config{}, p2p.ICEOptions{}, err
+	}
+	bootstrapAddrs := config.ParseSignalList(*bootstrapFlag)
+	if err := validateRouterHostPortList("--bootstrap", bootstrapAddrs); err != nil {
+		return mesh.Config{}, p2p.ICEOptions{}, err
 	}
 
 	urls := config.ParseSignalList(*signalRaw)
@@ -120,38 +222,48 @@ func cmdMesh(args []string) error {
 
 	room := config.DefaultGlobalMeshRoom
 	token := config.DefaultGlobalMeshToken
-	if strings.TrimSpace(*code) != "" {
-		pc, err := config.ParsePairCode(*code)
+	if trimmedCode != "" {
+		pc, err := config.ParsePairCode(trimmedCode)
 		if err != nil {
-			return err
+			return mesh.Config{}, p2p.ICEOptions{}, err
 		}
 		room = pc.Room
 		token = pc.Token
 	}
 
-	ice := p2p.ICEOptions{}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	node := mesh.NewNode(mesh.Config{
+	ice := p2p.ICEOptions{DisableSTUN: os.Getenv("AETHER_DISABLE_STUN") == "1"}
+	cfg := mesh.Config{
 		NodeID:           strings.TrimSpace(*name),
-		UserKey:          strings.TrimSpace(*key),
+		UserKey:          trimmedKey,
 		PrivateOnly:      !*sharedBackbone,
 		Room:             room,
 		Token:            token,
 		SignalURLs:       urls,
+		CanRelay:         true,
 		RelayOnly:        *relayOnly,
 		HideRelay:        *hideRelay,
 		GuardPeers:       config.ParseSignalList(*guardPeers),
 		RelayMaxStreams:  *relayMaxStreams,
 		RelayMaxKBps:     *relayMaxKBps,
 		RelayTotalKBps:   *relayTotalKBps,
-		TransportMode:    strings.TrimSpace(*transportFlag),
+		TransportMode:    transportMode,
 		DirectListenAddr: strings.TrimSpace(*directListen),
-		DirectAddrs:      config.ParseSignalList(*directAddr),
-	}, ice)
+		DirectAddrs:      directAddrs,
+		BootstrapAddrs:   bootstrapAddrs,
+	}
+	return cfg, ice, nil
+}
 
+func cmdMesh(args []string) error {
+	cfg, ice, err := buildRouterMeshConfig(args)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	node := mesh.NewNode(cfg, ice)
 	if err := node.Start(ctx); err != nil {
 		return err
 	}

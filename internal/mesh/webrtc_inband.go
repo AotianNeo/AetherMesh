@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/executor"
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/signal"
 	"aethermesh/internal/transport"
+	"github.com/google/uuid"
 )
 
 const (
@@ -97,8 +97,9 @@ func (n *Node) buildAnnounceSignalMessage() signal.Message {
 	}
 	if n.hasE2E() {
 		meta := leaseSetMeta{
-			RealNodeID: n.realNodeID,
-			Hidden:     n.cfg.HideRelay,
+			RealNodeID:   n.realNodeID,
+			Hidden:       n.cfg.HideRelay,
+			BinaryDataV1: !n.disableBinaryData.Load(),
 		}
 		if !n.cfg.HideRelay {
 			meta.OS = runtime.GOOS

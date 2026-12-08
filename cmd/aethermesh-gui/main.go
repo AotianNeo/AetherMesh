@@ -22,10 +22,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/google/uuid"
 	"aethermesh/internal/agent"
 	"aethermesh/internal/config"
+	"aethermesh/internal/desktop"
 	"aethermesh/internal/executor"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/p2p"
@@ -33,6 +32,8 @@ import (
 	"aethermesh/internal/transport"
 	"aethermesh/internal/tun"
 	"aethermesh/internal/webui"
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
 )
 
 const guiContentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
@@ -62,11 +63,11 @@ func desktopUICapabilities() map[string]bool {
 }
 
 type guiConfig struct {
-	UserKey     string   `json:"user_key"`
-	NodeName    string   `json:"node_name"`
-	TrustRaw    string   `json:"trust_raw"`
-	SignalURLs  string   `json:"signal_urls"`
-	AgentListen string   `json:"agent_listen"`
+	UserKey        string   `json:"user_key"`
+	NodeName       string   `json:"node_name"`
+	TrustRaw       string   `json:"trust_raw"`
+	SignalURLs     string   `json:"signal_urls"`
+	AgentListen    string   `json:"agent_listen"`
 	AgentExit      string   `json:"agent_exit"`
 	DisableLAN     bool     `json:"disable_lan,omitempty"`
 	HideRelay      bool     `json:"hide_relay"`
@@ -161,13 +162,13 @@ func saveGUIConfig(cfg guiConfig) {
 const secretMask = "***"
 
 type redactedGUIConfig struct {
-	UserKey     string   `json:"user_key"`
-	HasUserKey  bool     `json:"has_user_key"`
-	NodeName    string   `json:"node_name"`
-	TrustRaw    string   `json:"trust_raw"`
-	HasTrustRaw bool     `json:"has_trust_raw"`
-	SignalURLs  string   `json:"signal_urls"`
-	AgentListen string   `json:"agent_listen"`
+	UserKey        string   `json:"user_key"`
+	HasUserKey     bool     `json:"has_user_key"`
+	NodeName       string   `json:"node_name"`
+	TrustRaw       string   `json:"trust_raw"`
+	HasTrustRaw    bool     `json:"has_trust_raw"`
+	SignalURLs     string   `json:"signal_urls"`
+	AgentListen    string   `json:"agent_listen"`
 	AgentExit      string   `json:"agent_exit"`
 	DisableLAN     bool     `json:"disable_lan,omitempty"`
 	HideRelay      bool     `json:"hide_relay"`
@@ -177,13 +178,14 @@ type redactedGUIConfig struct {
 
 func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
 	out := redactedGUIConfig{
-		NodeName:    cfg.NodeName,
-		SignalURLs:  cfg.SignalURLs,
-		AgentListen: cfg.AgentListen,
-		AgentExit:   cfg.AgentExit,
-		DisableLAN:  cfg.DisableLAN,
-		HideRelay:   cfg.HideRelay,
-		GuardPeers:  append([]string(nil), cfg.GuardPeers...),
+		NodeName:       cfg.NodeName,
+		SignalURLs:     cfg.SignalURLs,
+		AgentListen:    cfg.AgentListen,
+		AgentExit:      cfg.AgentExit,
+		DisableLAN:     cfg.DisableLAN,
+		HideRelay:      cfg.HideRelay,
+		GuardPeers:     append([]string(nil), cfg.GuardPeers...),
+		BootstrapAddrs: append([]string(nil), cfg.BootstrapAddrs...),
 	}
 	if cfg.UserKey != "" {
 		out.UserKey = secretMask
@@ -197,32 +199,33 @@ func redactGUIConfig(cfg guiConfig) redactedGUIConfig {
 }
 
 type appState struct {
-	mu           sync.Mutex
-	cfg          guiConfig
-	sessionToken string
-	listenPort   string
-	uiListenAddr string
-	headless     bool
-	execPath     string
-	buildHash    string
-	httpSrv      *http.Server
-	node         *mesh.Node
-	nodeCancel   context.CancelFunc
-	agentCancel  context.CancelFunc
-	agentActive  bool
-	agentListen  string
-	agentExit    string
-	meshTUN      *tun.MeshTUN
-	tunIface     string
+	mu                    sync.Mutex
+	cfg                   guiConfig
+	sessionToken          string
+	listenPort            string
+	uiListenAddr          string
+	headless              bool
+	execPath              string
+	buildHash             string
+	httpSrv               *http.Server
+	node                  *mesh.Node
+	nodeCancel            context.CancelFunc
+	agentCancel           context.CancelFunc
+	agentActive           bool
+	agentListen           string
+	agentExit             string
+	meshTUN               *tun.MeshTUN
+	tunIface              string
 	ptyMgr                *ptyManager
 	desktopView           *desktopViewer
 	desktopBridge         *guiDesktopBridge
 	peerUpdater           *peerUpdateManager
+	peerSpeedtest         *peerSpeedtestManager
 	desktopClientOverride guiDesktopMeshClient
 	statusText            string
-	nodeID       string
-	routeID      string
-	virtualIP    string
+	nodeID                string
+	routeID               string
+	virtualIP             string
 }
 
 func generateSessionToken() string {
@@ -235,14 +238,15 @@ func generateSessionToken() string {
 
 func newAppState(cfg guiConfig) *appState {
 	return &appState{
-		cfg:          cfg,
-		sessionToken: generateSessionToken(),
-		agentListen:  cfg.AgentListen,
-		agentExit:    cfg.AgentExit,
+		cfg:           cfg,
+		sessionToken:  generateSessionToken(),
+		agentListen:   cfg.AgentListen,
+		agentExit:     cfg.AgentExit,
 		ptyMgr:        newPTYManager(),
 		desktopView:   newDesktopViewer(),
 		desktopBridge: newGUIDesktopBridge(),
 		peerUpdater:   newPeerUpdateManager(),
+		peerSpeedtest: newPeerSpeedtestManager(),
 		statusText:    "未连接 — 请在设置中填写 UserKey 后连接",
 	}
 }
@@ -694,12 +698,18 @@ func (s *appState) routes() http.Handler {
 	})
 	mux.HandleFunc("/api/desktop/clipboard", s.handleDesktopClipboard)
 	mux.HandleFunc("/api/desktop/action", s.handleDesktopAction)
+	mux.HandleFunc("/api/desktop/permissions/request", s.handleDesktopPermissionsRequest)
 	mux.HandleFunc("/api/files/list", s.handleFilesList)
 	mux.HandleFunc("/api/files/read", s.handleFilesRead)
 	mux.HandleFunc("/api/files/write", s.handleFilesWrite)
+	mux.HandleFunc("/api/files/upload", s.handleFilesUploadStream)
+	mux.HandleFunc("/api/files/download", s.handleFilesDownloadStream)
 	mux.HandleFunc("/api/peer/update/local-package", s.handlePeerUpdateLocalPackage)
 	mux.HandleFunc("/api/peer/update/start", s.handlePeerUpdateStart)
 	mux.HandleFunc("/api/peer/update/status", s.handlePeerUpdateStatus)
+	mux.HandleFunc("/api/peer/speedtest/start", s.handlePeerSpeedtestStart)
+	mux.HandleFunc("/api/peer/speedtest/status", s.handlePeerSpeedtestStatus)
+	mux.HandleFunc("/api/peer/speedtest/cancel", s.handlePeerSpeedtestCancel)
 
 	mux.HandleFunc("/api/pty/ws", func(w http.ResponseWriter, r *http.Request) {
 		tabID := r.URL.Query().Get("id")
@@ -767,6 +777,7 @@ func (s *appState) routes() http.Handler {
 			"visiontcp_supported":    transport.VisionTCPSupported(),
 			"visiontcp_hint":         transport.VisionTCPPrivilegeHint(),
 			"service":                getServiceStatus(),
+			"desktop_permissions":    desktop.PlatformPermissions(),
 			"backend_build_hash":     s.buildHash,
 			"daemon_feature_version": currentDaemonFeatureVersion,
 			"config":                 redactGUIConfig(s.cfg),
@@ -917,6 +928,12 @@ func (s *appState) routes() http.Handler {
 		}
 		if cfg.TrustRaw == secretMask {
 			cfg.TrustRaw = prevCfg.TrustRaw
+		}
+		if cfg.GuardPeers == nil && len(prevCfg.GuardPeers) > 0 {
+			cfg.GuardPeers = append([]string(nil), prevCfg.GuardPeers...)
+		}
+		if cfg.BootstrapAddrs == nil && len(prevCfg.BootstrapAddrs) > 0 {
+			cfg.BootstrapAddrs = append([]string(nil), prevCfg.BootstrapAddrs...)
 		}
 		if err := s.connectMesh(cfg); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
@@ -1249,7 +1266,8 @@ func (s *appState) routes() http.Handler {
 						return
 					}
 					mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-					if err != nil || mediaType != "application/json" {
+					allowMultipart := (r.URL.Path == "/api/files/upload" || r.URL.Path == "/api/peer/update/start") && mediaType == "multipart/form-data"
+					if err != nil || (mediaType != "application/json" && !allowMultipart) {
 						writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "Content-Type must be application/json"})
 						return
 					}
@@ -1427,27 +1445,33 @@ type guiDesktopMeshClient interface {
 }
 
 type guiDesktopStartHTTPRequest struct {
-	Target     string `json:"target"`
-	FPS        int    `json:"fps,omitempty"`
-	Quality    int    `json:"quality,omitempty"`
-	MaxWidth   int    `json:"max_width,omitempty"`
-	ViewOnly   bool   `json:"view_only,omitempty"`
-	ShowCursor *bool  `json:"show_cursor,omitempty"`
+	Target      string `json:"target"`
+	FPS         int    `json:"fps,omitempty"`
+	Quality     int    `json:"quality,omitempty"`
+	MaxWidth    int    `json:"max_width,omitempty"`
+	ViewOnly    bool   `json:"view_only,omitempty"`
+	ShowCursor  *bool  `json:"show_cursor,omitempty"`
+	Codec       string `json:"codec,omitempty"`
+	BitrateKbps int    `json:"bitrate_kbps,omitempty"`
 }
 
 type guiWireDesktopStartRequest struct {
-	FPS        int   `json:"fps,omitempty"`
-	Quality    int   `json:"quality,omitempty"`
-	MaxWidth   int   `json:"max_width,omitempty"`
-	ViewOnly   bool  `json:"view_only,omitempty"`
-	ShowCursor *bool `json:"show_cursor,omitempty"`
+	FPS         int    `json:"fps,omitempty"`
+	Quality     int    `json:"quality,omitempty"`
+	MaxWidth    int    `json:"max_width,omitempty"`
+	ViewOnly    bool   `json:"view_only,omitempty"`
+	ShowCursor  *bool  `json:"show_cursor,omitempty"`
+	Codec       string `json:"codec,omitempty"`
+	BitrateKbps int    `json:"bitrate_kbps,omitempty"`
 }
 
 type guiWireDesktopStartResponse struct {
-	SessionID string `json:"session_id"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	ViewOnly  *bool  `json:"view_only,omitempty"`
+	SessionID  string `json:"session_id"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	ViewOnly   *bool  `json:"view_only,omitempty"`
+	Codec      string `json:"codec,omitempty"`
+	StreamAddr string `json:"stream_addr,omitempty"`
 }
 
 type guiWireDesktopStopRequest struct {
@@ -1766,11 +1790,13 @@ func (s *appState) handleDesktopStart(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var out guiWireDesktopStartResponse
 	via, err := client.Call(ctx, target, protocol.MethodDesktopStart, guiWireDesktopStartRequest{
-		FPS:        req.FPS,
-		Quality:    req.Quality,
-		MaxWidth:   req.MaxWidth,
-		ViewOnly:   req.ViewOnly,
-		ShowCursor: req.ShowCursor,
+		FPS:         req.FPS,
+		Quality:     req.Quality,
+		MaxWidth:    req.MaxWidth,
+		ViewOnly:    req.ViewOnly,
+		ShowCursor:  req.ShowCursor,
+		Codec:       req.Codec,
+		BitrateKbps: req.BitrateKbps,
 	}, &out)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -1782,19 +1808,23 @@ func (s *appState) handleDesktopStart(w http.ResponseWriter, r *http.Request) {
 	}
 	s.desktopBridge.recordSession(target, out.SessionID)
 	sessPayload := map[string]any{
-		"session_id": out.SessionID,
-		"width":      out.Width,
-		"height":     out.Height,
-		"view_only":  viewOnly,
+		"session_id":  out.SessionID,
+		"width":       out.Width,
+		"height":      out.Height,
+		"view_only":   viewOnly,
+		"codec":       out.Codec,
+		"stream_addr": out.StreamAddr,
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"session_id": out.SessionID,
-		"width":      out.Width,
-		"height":     out.Height,
-		"view_only":  viewOnly,
-		"via":        via,
-		"session":    sessPayload,
+		"ok":          true,
+		"session_id":  out.SessionID,
+		"width":       out.Width,
+		"height":      out.Height,
+		"view_only":   viewOnly,
+		"codec":       out.Codec,
+		"stream_addr": out.StreamAddr,
+		"via":         via,
+		"session":     sessPayload,
 	})
 }
 
@@ -1893,58 +1923,144 @@ func (s *appState) handleDesktopWS(w http.ResponseWriter, r *http.Request, accep
 	var srcMu sync.Mutex
 	var lastFrameSrc string
 
-	queue := newGUIWSFrameQueue(guiDesktopWSFrameQueueMax)
-	unsub := client.SubscribeEvents("desktop-ws:"+wsID, func(pkt mesh.Packet) {
-		if pkt.Envelope.Method != protocol.EventDesktopFrame {
-			return
+	type tcpStreamDialer interface {
+		DialTCP(ctx context.Context, dstNodeID, addr string) (io.ReadWriteCloser, error)
+	}
+
+	var binStream *mesh.DesktopBinaryStreamClient
+	if target != "" && sessionID != "" {
+		if dialer, ok := client.(tcpStreamDialer); ok {
+			if bs, berr := mesh.OpenDesktopBinaryStream(ctx, dialer.DialTCP, target, sessionID); berr == nil {
+				binStream = bs
+			}
 		}
-		var ev guiWireDesktopFrameEvent
-		if json.Unmarshal(pkt.Envelope.Params, &ev) != nil {
-			return
-		}
-		if sessionID != "" && ev.SessionID != sessionID {
-			return
-		}
-		if ev.DataBase64 == "" {
-			return
-		}
-		if ev.Format == "" {
-			ev.Format = "jpeg"
-		}
-		if pkt.Src != "" {
-			srcMu.Lock()
-			lastFrameSrc = pkt.Src
-			srcMu.Unlock()
-		}
-		rawJSON, merr := json.Marshal(ev)
-		if merr != nil {
-			return
-		}
-		queue.push(rawJSON)
-	})
+	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			frame, ok := queue.pop(ctx)
-			if !ok {
+	var queue *guiWSFrameQueue
+	var unsub func()
+
+	if binStream != nil {
+		binCh := make(chan []byte, 4)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer close(binCh)
+			waitingKey := false
+			for {
+				raw, isKey, rerr := binStream.ReadFrame()
+				if rerr != nil {
+					cancel()
+					return
+				}
+				if waitingKey && !isKey {
+					continue
+				}
+				select {
+				case binCh <- raw:
+					if isKey {
+						waitingKey = false
+					}
+				default:
+					for {
+						select {
+						case <-binCh:
+						default:
+							goto drainedGUI
+						}
+					}
+				drainedGUI:
+					if isKey {
+						select {
+						case binCh <- raw:
+							waitingKey = false
+						default:
+						}
+					} else {
+						waitingKey = true
+						binStream.RequestKeyframe()
+					}
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case frame, ok := <-binCh:
+					if !ok {
+						return
+					}
+					wCtx, wCancel := context.WithTimeout(ctx, guiDesktopWSWriteTimeout)
+					wErr := conn.Write(wCtx, websocket.MessageBinary, frame)
+					wCancel()
+					if wErr != nil {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	} else {
+		queue = newGUIWSFrameQueue(guiDesktopWSFrameQueueMax)
+		unsub = client.SubscribeEvents("desktop-ws:"+wsID, func(pkt mesh.Packet) {
+			if pkt.Envelope.Method != protocol.EventDesktopFrame {
 				return
 			}
-			wCtx, wCancel := context.WithTimeout(ctx, guiDesktopWSWriteTimeout)
-			wErr := conn.Write(wCtx, websocket.MessageText, frame)
-			wCancel()
-			if wErr != nil {
-				cancel()
+			var ev guiWireDesktopFrameEvent
+			if json.Unmarshal(pkt.Envelope.Params, &ev) != nil {
 				return
 			}
-		}
-	}()
+			if sessionID != "" && ev.SessionID != sessionID {
+				return
+			}
+			if ev.DataBase64 == "" {
+				return
+			}
+			if ev.Format == "" {
+				ev.Format = "jpeg"
+			}
+			if pkt.Src != "" {
+				srcMu.Lock()
+				lastFrameSrc = pkt.Src
+				srcMu.Unlock()
+			}
+			rawJSON, merr := json.Marshal(ev)
+			if merr != nil {
+				return
+			}
+			queue.push(rawJSON)
+		})
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				frame, ok := queue.pop(ctx)
+				if !ok {
+					return
+				}
+				wCtx, wCancel := context.WithTimeout(ctx, guiDesktopWSWriteTimeout)
+				wErr := conn.Write(wCtx, websocket.MessageText, frame)
+				wCancel()
+				if wErr != nil {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
 
 	defer func() {
 		cancel()
-		queue.close()
+		if binStream != nil {
+			_ = binStream.Close()
+		}
+		if queue != nil {
+			queue.close()
+		}
 		if unsub != nil {
 			unsub()
 		}
@@ -1962,7 +2078,14 @@ func (s *appState) handleDesktopWS(w http.ResponseWriter, r *http.Request, accep
 		if json.Unmarshal(msg, &ev) != nil {
 			continue
 		}
-		if strings.TrimSpace(ev.Kind) == "" || len(ev.Text) > guiDesktopClipboardMaxBytes {
+		kind := strings.TrimSpace(ev.Kind)
+		if kind == "" || len(ev.Text) > guiDesktopClipboardMaxBytes {
+			continue
+		}
+		if kind == "request_keyframe" {
+			if binStream != nil {
+				binStream.RequestKeyframe()
+			}
 			continue
 		}
 		evTarget := strings.TrimSpace(ev.Target)
@@ -2100,6 +2223,24 @@ func (s *appState) handleDesktopAction(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *appState) handleDesktopPermissionsRequest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		OpenSettings bool `json:"open_settings"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, true) {
+		return
+	}
+	st := desktop.RequestPlatformPermissions(req.OpenSettings)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"desktop_permissions": st,
+	})
+}
+
 func (s *appState) handleFilesList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
@@ -2172,8 +2313,36 @@ func (s *appState) handleFilesRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
+
+	// Prefer high-speed Binary Data V1 stream (__aether_fileread__), auto-fallback to RPC for older peers.
+	s.mu.Lock()
+	node := s.node
+	hasOverride := s.desktopClientOverride != nil
+	s.mu.Unlock()
+	if node != nil && !hasOverride {
+		maxB := int64(req.MaxBytes)
+		if maxB <= 0 {
+			maxB = 16 << 20
+		}
+		raw, fileSize, truncated, serr := node.StreamReadFile(ctx, target, req.Path, maxB)
+		if serr == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"path":           req.Path,
+				"size":           fileSize,
+				"truncated":      truncated,
+				"content_base64": base64.StdEncoding.EncodeToString(raw),
+				"via":            []string{"stream-v1"},
+			})
+			return
+		}
+		if !mesh.IsStreamFileUnsupportedErr(serr) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": serr.Error()})
+			return
+		}
+	}
+
 	var out protocol.FileReadResponse
 	via, err := client.Call(ctx, target, protocol.MethodFileRead, protocol.FileReadRequest{
 		Path:     req.Path,
@@ -2241,8 +2410,30 @@ func (s *appState) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
+
+	// Prefer high-speed Binary Data V1 stream (__aether_filewrite__) for full-file writes.
+	s.mu.Lock()
+	node := s.node
+	hasOverride := s.desktopClientOverride != nil
+	s.mu.Unlock()
+	if node != nil && !hasOverride && !req.Append && len(raw) > 0 {
+		if serr := node.StreamWriteFile(ctx, target, req.Path, raw, nil); serr == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"path":          req.Path,
+				"written":       len(raw),
+				"bytes_written": len(raw),
+				"via":           []string{"stream-v1"},
+			})
+			return
+		} else if !mesh.IsStreamFileUnsupportedErr(serr) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": serr.Error()})
+			return
+		}
+	}
+
 	var out protocol.FileWriteResponse
 	via, err := client.Call(ctx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
 		Path:          req.Path,
@@ -2261,4 +2452,171 @@ func (s *appState) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
 		"bytes_written": out.BytesWritten,
 		"via":           via,
 	})
+}
+
+func (s *appState) handleFilesUploadStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	const maxUpload = 256 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+2*1024*1024)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "parse upload failed: " + err.Error()})
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	target := strings.TrimSpace(r.FormValue("target"))
+	remotePath := strings.TrimSpace(r.FormValue("path"))
+	if target == "" || remotePath == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target and path are required"})
+		return
+	}
+	f, _, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file field required: " + err.Error()})
+		return
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxUpload+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read upload failed: " + err.Error()})
+		return
+	}
+	if int64(len(raw)) > maxUpload {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 256 MiB limit"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+	s.mu.Lock()
+	node := s.node
+	hasOverride := s.desktopClientOverride != nil
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	if node != nil && !hasOverride && len(raw) > 0 {
+		if serr := node.StreamWriteFile(ctx, target, remotePath, raw, nil); serr == nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"path":          remotePath,
+				"written":       len(raw),
+				"bytes_written": len(raw),
+				"via":           []string{"stream-v1"},
+			})
+			return
+		} else if !mesh.IsStreamFileUnsupportedErr(serr) {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": serr.Error()})
+			return
+		}
+	}
+	const chunkSz = 256 * 1024
+	for off := 0; off < len(raw) || (off == 0 && len(raw) == 0); off += chunkSz {
+		end := off + chunkSz
+		if end > len(raw) {
+			end = len(raw)
+		}
+		var out protocol.FileWriteResponse
+		if _, err := client.Call(ctx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
+			Path:          remotePath,
+			ContentBase64: base64.StdEncoding.EncodeToString(raw[off:end]),
+			CreateDirs:    off == 0,
+			Append:        off > 0,
+		}, &out); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if len(raw) == 0 {
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"path":          remotePath,
+		"written":       len(raw),
+		"bytes_written": len(raw),
+		"via":           []string{"rpc-fallback"},
+	})
+}
+
+func (s *appState) handleFilesDownloadStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+		Path   string `json:"path"`
+	}
+	if !decodeGUIJSONBody(w, r, guiDesktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	remotePath := strings.TrimSpace(req.Path)
+	if target == "" || remotePath == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "target and path are required"})
+		return
+	}
+	client := s.activeDesktopClient()
+	if client == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 未连接"})
+		return
+	}
+	s.mu.Lock()
+	node := s.node
+	hasOverride := s.desktopClientOverride != nil
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	var serr error
+	headerWritten := false
+	if node != nil && !hasOverride {
+		_, _, serr = node.StreamReadFileToWriter(ctx, target, remotePath, 256<<20, w, func(sendBytes, fileSize int64, truncated bool) {
+			headerWritten = true
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Aether-File-Size", fmt.Sprintf("%d", fileSize))
+			if truncated {
+				w.Header().Set("X-Aether-Truncated", "1")
+			}
+			if sendBytes >= 0 {
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", sendBytes))
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		if serr == nil || headerWritten {
+			return
+		}
+	}
+	if node == nil || hasOverride || mesh.IsStreamFileUnsupportedErr(serr) {
+		var out protocol.FileReadResponse
+		if _, err := client.Call(ctx, target, protocol.MethodFileRead, protocol.FileReadRequest{
+			Path:     remotePath,
+			MaxBytes: 16 << 20,
+		}, &out); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(out.ContentBase64)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Aether-File-Size", fmt.Sprintf("%d", out.Size))
+		if out.Truncated {
+			w.Header().Set("X-Aether-Truncated", "1")
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": serr.Error()})
 }

@@ -15,10 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/protocol"
 	"aethermesh/internal/signal"
 	"aethermesh/internal/transport"
+	"github.com/google/uuid"
 )
 
 const (
@@ -154,25 +154,35 @@ func NewCustomTunnel(rpc *protocol.RPCChannel, closeFn func() error, info protoc
 
 // Done returns a channel that is closed when the P2P tunnel terminates.
 func (t *Tunnel) Done() <-chan struct{} {
+	if t == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
 	return t.doneCh
 }
 
 // Close tears down the RPC channel and underlying transport.
 func (t *Tunnel) Close() error {
+	if t == nil {
+		return nil
+	}
 	t.closeMu.Lock()
 	if t.closed {
 		t.closeMu.Unlock()
 		return nil
 	}
 	t.closed = true
+	rpc := t.RPC
+	closeFn := t.customClose
 	t.closeMu.Unlock()
 
-	if t.RPC != nil {
-		t.RPC.Close()
+	if rpc != nil {
+		rpc.Close()
 	}
 	var err error
-	if t.customClose != nil {
-		err = t.customClose()
+	if closeFn != nil {
+		err = closeFn()
 	}
 	close(t.doneCh)
 	return err
@@ -180,6 +190,11 @@ func (t *Tunnel) Close() error {
 
 // ConnInfo inspects the live transport and reports connection diagnostics.
 func (t *Tunnel) ConnInfo() protocol.ConnInfo {
+	if t == nil {
+		return protocol.ConnInfo{ICEState: "disconnected"}
+	}
+	t.closeMu.Lock()
+	defer t.closeMu.Unlock()
 	if t.customInfo != nil {
 		return *t.customInfo
 	}
@@ -448,6 +463,9 @@ func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID 
 	}
 	defer udpP.Close()
 
+	stunCtx, stunCancel := context.WithCancel(dialCtx)
+	defer stunCancel()
+
 	var tcpP *transport.TCPPuncher
 	var tcpCands []string
 	if tcpPunchEnabled() {
@@ -457,7 +475,7 @@ func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID 
 			tcpCands = tp.LocalCandidates()
 			if !ice.DisableSTUN {
 				go func() {
-					pctx, pcancel := context.WithTimeout(dialCtx, 3*time.Second)
+					pctx, pcancel := context.WithTimeout(stunCtx, 3*time.Second)
 					defer pcancel()
 					if pubAddr, perr := transport.ProbePublicTCPAddr(pctx, tp.LocalPort(), nil); perr == nil && pubAddr != "" {
 						recordLocalCand("tcp", pubAddr)
@@ -467,7 +485,7 @@ func dialWithSignaling(dialCtx context.Context, sigCh signal.Channel, sessionID 
 		}
 	}
 
-	udpP.StartSTUNDiscovery(dialCtx, ice)
+	udpP.StartSTUNDiscovery(stunCtx, ice)
 
 	offerDesc := p2pSessionDesc{
 		Version: udpPunchProtoVer,
@@ -675,6 +693,8 @@ func AcceptOffer(
 		udpP.AddRemoteCandidate(u)
 	}
 
+	stunCtx, stunCancel := context.WithCancel(ctx)
+
 	var tcpP *transport.TCPPuncher
 	var tcpCands []string
 	if tcpPunchEnabled() && len(offerDesc.TCP) > 0 {
@@ -686,7 +706,7 @@ func AcceptOffer(
 			}
 			if !iceOpts.DisableSTUN {
 				go func() {
-					pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+					pctx, pcancel := context.WithTimeout(stunCtx, 3*time.Second)
 					defer pcancel()
 					if pubAddr, perr := transport.ProbePublicTCPAddr(pctx, tp.LocalPort(), nil); perr == nil && pubAddr != "" {
 						batcher.Add(encodeTypedCandidate("tcp", pubAddr))
@@ -696,7 +716,7 @@ func AcceptOffer(
 		}
 	}
 
-	udpP.StartSTUNDiscovery(ctx, iceOpts)
+	udpP.StartSTUNDiscovery(stunCtx, iceOpts)
 
 	answerDesc := p2pSessionDesc{
 		Version: udpPunchProtoVer,
@@ -712,6 +732,7 @@ func AcceptOffer(
 		SDP:       encodeSessionDesc(answerDesc),
 	}
 	if err := sigCh.Send(ctx, answerMsg); err != nil {
+		stunCancel()
 		batcher.Stop()
 		_ = udpP.Close()
 		if tcpP != nil {
@@ -736,6 +757,7 @@ func AcceptOffer(
 		punchCtx, cancel := context.WithTimeout(ctx, connectDefaultWait)
 		defer cancel()
 		fc, perr := raceDualStackPunch(punchCtx, false, sessKey, udpP, tcpP, len(offerDesc.TCP) > 0)
+		stunCancel()
 		batcher.Stop()
 		if perr != nil {
 			_ = udpP.Close()

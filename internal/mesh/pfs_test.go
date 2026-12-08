@@ -177,7 +177,7 @@ func TestConfigParseNetworkKeyAndArgon2id(t *testing.T) {
 }
 
 func TestPFSSessionDerivationAndAntiReplay(t *testing.T) {
-	if pfsRekeyMaxBytes != 256*1024*1024 || pfsRekeyMaxAge != 15*time.Minute {
+	if pfsRekeyMaxBytes != 1024*1024*1024 || pfsRekeyMaxAge != 15*time.Minute {
 		t.Fatalf("PFS rekey thresholds changed unexpectedly: bytes=%d age=%v", pfsRekeyMaxBytes, pfsRekeyMaxAge)
 	}
 
@@ -505,38 +505,38 @@ func TestPFSAntiReplayWindow2048(t *testing.T) {
 	if !tryAccept(500) {
 		t.Fatal("seq 500 should be accepted within 2048-packet window")
 	}
-	// Advance to 2048 (word 32); seq 0 is outside window, seq 1 was already seen
-	// (must NOT be clobbered by ring wrap!), and seq 2 is unseen inside [1..2048].
-	if !tryAccept(2048) {
-		t.Fatal("seq 2048 should be accepted")
+	// Advance to pfsReplayWindowSize (4096, word 64); seq 0 is outside window, seq 1 was already seen
+	// (must NOT be clobbered by ring wrap!), and seq 2 is unseen inside [1..4096].
+	if !tryAccept(pfsReplayWindowSize) {
+		t.Fatalf("seq %d should be accepted", pfsReplayWindowSize)
 	}
 	if tryAccept(0) {
-		t.Fatal("seq 0 must be rejected once head reaches 2048")
+		t.Fatalf("seq 0 must be rejected once head reaches %d", pfsReplayWindowSize)
 	}
 	if tryAccept(1) {
-		t.Fatal("duplicate seq 1 must remain rejected after head advances to 2048")
+		t.Fatalf("duplicate seq 1 must remain rejected after head advances to %d", pfsReplayWindowSize)
 	}
 	if !tryAccept(2) {
-		t.Fatal("seq 2 should still be accepted when head=2048")
+		t.Fatalf("seq 2 should still be accepted when head=%d", pfsReplayWindowSize)
 	}
 	if tryAccept(2) {
 		t.Fatal("duplicate seq 2 must be rejected")
 	}
-	// Multi-step advance wrapping across 64 words (4096) must clear stale bits.
-	if !tryAccept(3800) || !tryAccept(4096) {
-		t.Fatal("seq 3800 and 4096 should be accepted")
+	// Multi-step advance wrapping across 128 words (8192) must clear stale bits.
+	if !tryAccept(7800) || !tryAccept(8192) {
+		t.Fatal("seq 7800 and 8192 should be accepted")
 	}
-	if !tryAccept(4097) {
-		t.Fatal("seq 4097 should be accepted cleanly after ring wrap")
+	if !tryAccept(8193) {
+		t.Fatal("seq 8193 should be accepted cleanly after ring wrap")
 	}
 	// Large jump (> window size) clears stale bits cleanly.
-	if !tryAccept(10000) {
-		t.Fatal("seq 10000 should be accepted")
+	if !tryAccept(20000) {
+		t.Fatal("seq 20000 should be accepted")
 	}
-	if tryAccept(7952) {
-		t.Fatal("seq 7952 (delta=2048) must be rejected")
+	if tryAccept(20000 - pfsReplayWindowSize) {
+		t.Fatalf("seq %d (delta=%d) must be rejected", 20000-pfsReplayWindowSize, pfsReplayWindowSize)
 	}
-	if !tryAccept(7953) {
-		t.Fatal("seq 7953 (delta=2047) should be accepted")
+	if !tryAccept(20000 - pfsReplayWindowSize + 1) {
+		t.Fatalf("seq %d (delta=%d) should be accepted", 20000-pfsReplayWindowSize+1, pfsReplayWindowSize-1)
 	}
 }

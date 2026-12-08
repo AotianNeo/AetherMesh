@@ -11,7 +11,7 @@ gui: gui-mac gui-windows
 gui-mac:
 	@mkdir -p $(DIST)/darwin-arm64/AetherMesh.app/Contents/MacOS
 	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(DIST)/darwin-arm64/AetherMesh.app/Contents/MacOS/aethermesh-gui ./cmd/aethermesh-gui
-	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>aethermesh-gui</string><key>CFBundleIdentifier</key><string>com.aethermesh.gui</string><key>CFBundleName</key><string>AetherMesh</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>\n' > $(DIST)/darwin-arm64/AetherMesh.app/Contents/Info.plist
+	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>aethermesh-gui</string><key>CFBundleIdentifier</key><string>com.aethermesh.gui</string><key>CFBundleName</key><string>AetherMesh</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>1.0.0</string><key>CFBundleVersion</key><string>1</string><key>NSHighResolutionCapable</key><true/><key>NSScreenCaptureUsageDescription</key><string>AetherMesh 需要屏幕录制权限以提供端到端加密远程桌面画面共享。</string><key>NSAppleEventsUsageDescription</key><string>AetherMesh 需要自动化权限以支持远程桌面系统操作。</string></dict></plist>\n' > $(DIST)/darwin-arm64/AetherMesh.app/Contents/Info.plist
 
 gui-windows:
 	@mkdir -p $(DIST)/windows-amd64

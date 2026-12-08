@@ -16,8 +16,8 @@ import (
 	"io"
 	"strings"
 
-	"golang.org/x/crypto/argon2"
 	"aethermesh/internal/config"
+	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -237,8 +237,9 @@ func openE2E(key []byte, aad, encoded string) ([]byte, error) {
 }
 
 func (n *Node) sealLeaseSet(meta leaseSetMeta) string {
+	trusted := n.trustedEntries()
 	var hasPubFriends bool
-	for _, tk := range n.trustedE2E {
+	for _, tk := range trusted {
 		if tk.isPublicKey && len(tk.peerE2E) > 0 {
 			hasPubFriends = true
 			break
@@ -281,7 +282,7 @@ func (n *Node) sealLeaseSet(meta leaseSetMeta) string {
 			env.Group = s
 		}
 	}
-	for _, tk := range n.trustedE2E {
+	for _, tk := range trusted {
 		if !tk.isPublicKey || len(tk.peerE2E) == 0 {
 			continue
 		}
@@ -301,6 +302,7 @@ func (n *Node) tryOpenLeaseSet(routeID, encMeta string) (leaseSetMeta, []byte, b
 	if encMeta == "" {
 		return meta, nil, false, "", false
 	}
+	trusted := n.trustedEntries()
 	aad := "aethermesh-leaseset:" + routeID
 
 	if strings.HasPrefix(encMeta, "{") {
@@ -315,7 +317,7 @@ func (n *Node) tryOpenLeaseSet(routeID, encMeta string) (leaseSetMeta, []byte, b
 				}
 			}
 		}
-		for _, tk := range n.trustedE2E {
+		for _, tk := range trusted {
 			if !tk.isPublicKey || len(tk.peerE2E) == 0 {
 				continue
 			}
@@ -340,7 +342,7 @@ func (n *Node) tryOpenLeaseSet(routeID, encMeta string) (leaseSetMeta, []byte, b
 			}
 		}
 	}
-	for _, tk := range n.trustedE2E {
+	for _, tk := range trusted {
 		if tk.isPublicKey || len(tk.peerE2E) == 0 {
 			continue
 		}

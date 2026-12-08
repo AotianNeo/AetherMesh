@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,10 +14,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/google/uuid"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/protocol"
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
 )
 
 const (
@@ -38,27 +39,33 @@ type desktopMeshClient interface {
 }
 
 type desktopStartHTTPRequest struct {
-	Target     string `json:"target"`
-	FPS        int    `json:"fps,omitempty"`
-	Quality    int    `json:"quality,omitempty"`
-	MaxWidth   int    `json:"max_width,omitempty"`
-	ViewOnly   bool   `json:"view_only,omitempty"`
-	ShowCursor *bool  `json:"show_cursor,omitempty"`
+	Target      string `json:"target"`
+	FPS         int    `json:"fps,omitempty"`
+	Quality     int    `json:"quality,omitempty"`
+	MaxWidth    int    `json:"max_width,omitempty"`
+	ViewOnly    bool   `json:"view_only,omitempty"`
+	ShowCursor  *bool  `json:"show_cursor,omitempty"`
+	Codec       string `json:"codec,omitempty"`
+	BitrateKbps int    `json:"bitrate_kbps,omitempty"`
 }
 
 type wireDesktopStartRequest struct {
-	FPS        int   `json:"fps,omitempty"`
-	Quality    int   `json:"quality,omitempty"`
-	MaxWidth   int   `json:"max_width,omitempty"`
-	ViewOnly   bool  `json:"view_only,omitempty"`
-	ShowCursor *bool `json:"show_cursor,omitempty"`
+	FPS         int    `json:"fps,omitempty"`
+	Quality     int    `json:"quality,omitempty"`
+	MaxWidth    int    `json:"max_width,omitempty"`
+	ViewOnly    bool   `json:"view_only,omitempty"`
+	ShowCursor  *bool  `json:"show_cursor,omitempty"`
+	Codec       string `json:"codec,omitempty"`
+	BitrateKbps int    `json:"bitrate_kbps,omitempty"`
 }
 
 type wireDesktopStartResponse struct {
-	SessionID string `json:"session_id"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	ViewOnly  *bool  `json:"view_only,omitempty"`
+	SessionID  string `json:"session_id"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	ViewOnly   *bool  `json:"view_only,omitempty"`
+	Codec      string `json:"codec,omitempty"`
+	StreamAddr string `json:"stream_addr,omitempty"`
 }
 
 type wireDesktopStopRequest struct {
@@ -406,11 +413,13 @@ func (e *Engine) handleDesktopStart(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var out wireDesktopStartResponse
 	via, err := client.Call(ctx, target, protocol.MethodDesktopStart, wireDesktopStartRequest{
-		FPS:        req.FPS,
-		Quality:    req.Quality,
-		MaxWidth:   req.MaxWidth,
-		ViewOnly:   req.ViewOnly,
-		ShowCursor: req.ShowCursor,
+		FPS:         req.FPS,
+		Quality:     req.Quality,
+		MaxWidth:    req.MaxWidth,
+		ViewOnly:    req.ViewOnly,
+		ShowCursor:  req.ShowCursor,
+		Codec:       req.Codec,
+		BitrateKbps: req.BitrateKbps,
 	}, &out)
 	if err != nil {
 		writeMobileJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -422,19 +431,23 @@ func (e *Engine) handleDesktopStart(w http.ResponseWriter, r *http.Request) {
 	}
 	e.desktopBridge.recordSession(target, out.SessionID)
 	sessPayload := map[string]any{
-		"session_id": out.SessionID,
-		"width":      out.Width,
-		"height":     out.Height,
-		"view_only":  viewOnly,
+		"session_id":  out.SessionID,
+		"width":       out.Width,
+		"height":      out.Height,
+		"view_only":   viewOnly,
+		"codec":       out.Codec,
+		"stream_addr": out.StreamAddr,
 	}
 	writeMobileJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"session_id": out.SessionID,
-		"width":      out.Width,
-		"height":     out.Height,
-		"view_only":  viewOnly,
-		"via":        via,
-		"session":    sessPayload,
+		"ok":          true,
+		"session_id":  out.SessionID,
+		"width":       out.Width,
+		"height":      out.Height,
+		"view_only":   viewOnly,
+		"codec":       out.Codec,
+		"stream_addr": out.StreamAddr,
+		"via":         via,
+		"session":     sessPayload,
 	})
 }
 
@@ -536,58 +549,144 @@ func (e *Engine) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 	var srcMu sync.Mutex
 	var lastFrameSrc string
 
-	queue := newWSFrameQueue(desktopWSFrameQueueMax)
-	unsub := client.SubscribeEvents("mobile-desktop-ws:"+wsID, func(pkt mesh.Packet) {
-		if pkt.Envelope.Method != protocol.EventDesktopFrame {
-			return
+	type tcpStreamDialer interface {
+		DialTCP(ctx context.Context, dstNodeID, addr string) (io.ReadWriteCloser, error)
+	}
+
+	var binStream *mesh.DesktopBinaryStreamClient
+	if target != "" && sessionID != "" {
+		if dialer, ok := client.(tcpStreamDialer); ok {
+			if bs, berr := mesh.OpenDesktopBinaryStream(ctx, dialer.DialTCP, target, sessionID); berr == nil {
+				binStream = bs
+			}
 		}
-		var ev wireDesktopFrameEvent
-		if json.Unmarshal(pkt.Envelope.Params, &ev) != nil {
-			return
-		}
-		if sessionID != "" && ev.SessionID != sessionID {
-			return
-		}
-		if ev.DataBase64 == "" {
-			return
-		}
-		if ev.Format == "" {
-			ev.Format = "jpeg"
-		}
-		if pkt.Src != "" {
-			srcMu.Lock()
-			lastFrameSrc = pkt.Src
-			srcMu.Unlock()
-		}
-		rawJSON, merr := json.Marshal(ev)
-		if merr != nil {
-			return
-		}
-		queue.push(rawJSON)
-	})
+	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			frame, ok := queue.pop(ctx)
-			if !ok {
+	var queue *wsFrameQueue
+	var unsub func()
+
+	if binStream != nil {
+		binCh := make(chan []byte, 4)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer close(binCh)
+			waitingKey := false
+			for {
+				raw, isKey, rerr := binStream.ReadFrame()
+				if rerr != nil {
+					cancel()
+					return
+				}
+				if waitingKey && !isKey {
+					continue
+				}
+				select {
+				case binCh <- raw:
+					if isKey {
+						waitingKey = false
+					}
+				default:
+					for {
+						select {
+						case <-binCh:
+						default:
+							goto drainedMobile
+						}
+					}
+				drainedMobile:
+					if isKey {
+						select {
+						case binCh <- raw:
+							waitingKey = false
+						default:
+						}
+					} else {
+						waitingKey = true
+						binStream.RequestKeyframe()
+					}
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case frame, ok := <-binCh:
+					if !ok {
+						return
+					}
+					wCtx, wCancel := context.WithTimeout(ctx, desktopWSWriteTimeout)
+					wErr := conn.Write(wCtx, websocket.MessageBinary, frame)
+					wCancel()
+					if wErr != nil {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	} else {
+		queue = newWSFrameQueue(desktopWSFrameQueueMax)
+		unsub = client.SubscribeEvents("mobile-desktop-ws:"+wsID, func(pkt mesh.Packet) {
+			if pkt.Envelope.Method != protocol.EventDesktopFrame {
 				return
 			}
-			wCtx, wCancel := context.WithTimeout(ctx, desktopWSWriteTimeout)
-			wErr := conn.Write(wCtx, websocket.MessageText, frame)
-			wCancel()
-			if wErr != nil {
-				cancel()
+			var ev wireDesktopFrameEvent
+			if json.Unmarshal(pkt.Envelope.Params, &ev) != nil {
 				return
 			}
-		}
-	}()
+			if sessionID != "" && ev.SessionID != sessionID {
+				return
+			}
+			if ev.DataBase64 == "" {
+				return
+			}
+			if ev.Format == "" {
+				ev.Format = "jpeg"
+			}
+			if pkt.Src != "" {
+				srcMu.Lock()
+				lastFrameSrc = pkt.Src
+				srcMu.Unlock()
+			}
+			rawJSON, merr := json.Marshal(ev)
+			if merr != nil {
+				return
+			}
+			queue.push(rawJSON)
+		})
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				frame, ok := queue.pop(ctx)
+				if !ok {
+					return
+				}
+				wCtx, wCancel := context.WithTimeout(ctx, desktopWSWriteTimeout)
+				wErr := conn.Write(wCtx, websocket.MessageText, frame)
+				wCancel()
+				if wErr != nil {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
 
 	defer func() {
 		cancel()
-		queue.close()
+		if binStream != nil {
+			_ = binStream.Close()
+		}
+		if queue != nil {
+			queue.close()
+		}
 		if unsub != nil {
 			unsub()
 		}
@@ -605,7 +704,14 @@ func (e *Engine) handleDesktopWS(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(msg, &ev) != nil {
 			continue
 		}
-		if strings.TrimSpace(ev.Kind) == "" || len(ev.Text) > desktopClipboardMaxBytes {
+		kind := strings.TrimSpace(ev.Kind)
+		if kind == "" || len(ev.Text) > desktopClipboardMaxBytes {
+			continue
+		}
+		if kind == "request_keyframe" {
+			if binStream != nil {
+				binStream.RequestKeyframe()
+			}
 			continue
 		}
 		evTarget := strings.TrimSpace(ev.Target)
@@ -886,6 +992,27 @@ func (e *Engine) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+
+	e.mu.Lock()
+	node := e.node
+	hasOverride := e.desktopClientOverride != nil
+	e.mu.Unlock()
+	if node != nil && !hasOverride && !req.Append && len(raw) > 0 {
+		if serr := node.StreamWriteFile(ctx, target, req.Path, raw, nil); serr == nil {
+			writeMobileJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"path":          req.Path,
+				"written":       len(raw),
+				"bytes_written": len(raw),
+				"via":           []string{"stream-v1"},
+			})
+			return
+		} else if !mesh.IsStreamFileUnsupportedErr(serr) {
+			writeMobileJSON(w, http.StatusInternalServerError, map[string]any{"error": serr.Error()})
+			return
+		}
+	}
+
 	var out protocol.FileWriteResponse
 	via, err := client.Call(ctx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
 		Path:          req.Path,
@@ -904,4 +1031,173 @@ func (e *Engine) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
 		"bytes_written": out.BytesWritten,
 		"via":           via,
 	})
+}
+
+func (e *Engine) handleFilesUploadStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMobileJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	const maxUpload = 256 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+2*1024*1024)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		writeMobileJSON(w, http.StatusBadRequest, map[string]any{"error": "parse upload failed: " + err.Error()})
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	target := strings.TrimSpace(r.FormValue("target"))
+	remotePath := strings.TrimSpace(r.FormValue("path"))
+	if target == "" || remotePath == "" {
+		writeMobileJSON(w, http.StatusBadRequest, map[string]any{"error": "target and path are required"})
+		return
+	}
+	f, _, err := r.FormFile("file")
+	if err != nil {
+		writeMobileJSON(w, http.StatusBadRequest, map[string]any{"error": "file field required: " + err.Error()})
+		return
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxUpload+1))
+	if err != nil {
+		writeMobileJSON(w, http.StatusBadRequest, map[string]any{"error": "read upload failed: " + err.Error()})
+		return
+	}
+	if int64(len(raw)) > maxUpload {
+		writeMobileJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 256 MiB limit"})
+		return
+	}
+
+	client := e.activeDesktopClient()
+	if client == nil {
+		writeMobileJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 尚未连接"})
+		return
+	}
+	e.mu.Lock()
+	node := e.node
+	hasOverride := e.desktopClientOverride != nil
+	e.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	if node != nil && !hasOverride && len(raw) > 0 {
+		if serr := node.StreamWriteFile(ctx, target, remotePath, raw, nil); serr == nil {
+			writeMobileJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"path":          remotePath,
+				"written":       len(raw),
+				"bytes_written": len(raw),
+				"via":           []string{"stream-v1"},
+			})
+			return
+		} else if !mesh.IsStreamFileUnsupportedErr(serr) {
+			writeMobileJSON(w, http.StatusInternalServerError, map[string]any{"error": serr.Error()})
+			return
+		}
+	}
+
+	const chunkSz = 256 * 1024
+	for off := 0; off < len(raw) || (off == 0 && len(raw) == 0); off += chunkSz {
+		end := off + chunkSz
+		if end > len(raw) {
+			end = len(raw)
+		}
+		var out protocol.FileWriteResponse
+		if _, err := client.Call(ctx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
+			Path:          remotePath,
+			ContentBase64: base64.StdEncoding.EncodeToString(raw[off:end]),
+			CreateDirs:    off == 0,
+			Append:        off > 0,
+		}, &out); err != nil {
+			writeMobileJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if len(raw) == 0 {
+			break
+		}
+	}
+	writeMobileJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"path":          remotePath,
+		"written":       len(raw),
+		"bytes_written": len(raw),
+		"via":           []string{"rpc-fallback"},
+	})
+}
+
+func (e *Engine) handleFilesDownloadStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMobileJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+		Path   string `json:"path"`
+	}
+	if !decodeMobileJSONBody(w, r, desktopSmallBodyMaxBytes, &req, false) {
+		return
+	}
+	target := strings.TrimSpace(req.Target)
+	remotePath := strings.TrimSpace(req.Path)
+	if target == "" || remotePath == "" {
+		writeMobileJSON(w, http.StatusBadRequest, map[string]any{"error": "target and path are required"})
+		return
+	}
+	client := e.activeDesktopClient()
+	if client == nil {
+		writeMobileJSON(w, http.StatusBadRequest, map[string]any{"error": "Mesh 尚未连接"})
+		return
+	}
+	e.mu.Lock()
+	node := e.node
+	hasOverride := e.desktopClientOverride != nil
+	e.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	var serr error
+	headerWritten := false
+	if node != nil && !hasOverride {
+		_, _, serr = node.StreamReadFileToWriter(ctx, target, remotePath, 256<<20, w, func(sendBytes, fileSize int64, truncated bool) {
+			headerWritten = true
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Aether-File-Size", fmt.Sprintf("%d", fileSize))
+			if truncated {
+				w.Header().Set("X-Aether-Truncated", "1")
+			}
+			if sendBytes >= 0 {
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", sendBytes))
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		if serr == nil || headerWritten {
+			return
+		}
+	}
+	if node == nil || hasOverride || mesh.IsStreamFileUnsupportedErr(serr) {
+		var out protocol.FileReadResponse
+		if _, err := client.Call(ctx, target, protocol.MethodFileRead, protocol.FileReadRequest{
+			Path:     remotePath,
+			MaxBytes: 16 << 20,
+		}, &out); err != nil {
+			writeMobileJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(out.ContentBase64)
+		if err != nil {
+			writeMobileJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Aether-File-Size", fmt.Sprintf("%d", out.Size))
+		if out.Truncated {
+			w.Header().Set("X-Aether-Truncated", "1")
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+		return
+	}
+	writeMobileJSON(w, http.StatusInternalServerError, map[string]any{"error": serr.Error()})
 }

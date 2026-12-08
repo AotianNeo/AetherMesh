@@ -3,28 +3,21 @@
 package winplatform
 
 import (
-	"bytes"
-	"encoding/xml"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf16"
 	"unsafe"
 
-	"golang.org/x/sys/windows"
 	"aethermesh/internal/config"
 	"aethermesh/internal/executor"
+	"golang.org/x/sys/windows"
 )
 
 const (
-	TaskName       = "AetherMeshTray"
-	legacyTaskName = "AetherMeshTray"
-
 	mbOK              = 0x00000000
 	mbYesNoCancel     = 0x00000003
 	mbYesNo           = 0x00000004
@@ -47,20 +40,9 @@ func MessageBox(title, text string, flags uintptr) int {
 	return int(ret)
 }
 
-// InstallOptions controls Windows installation and startup task creation.
-type InstallOptions struct {
-	SignalURL  string
-	PairCode   string
-	ConfigPath string
-}
-
 // InstallDir returns %ProgramFiles%\AetherMesh.
 func InstallDir() string {
-	pf := os.Getenv("ProgramFiles")
-	if pf == "" {
-		pf = `C:\Program Files`
-	}
-	return filepath.Join(pf, "AetherMesh")
+	return installDirFromEnv(os.Getenv("ProgramFiles"))
 }
 
 // InstalledExePath returns C:\Program Files\AetherMesh\aethermesh.exe.
@@ -74,7 +56,7 @@ func IsInstalled() bool {
 		return false
 	}
 	cmd := exec.Command("schtasks.exe", "/Query", "/TN", TaskName)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	return cmd.Run() == nil
 }
 
@@ -257,7 +239,7 @@ func Install(opts InstallOptions) (config.HostConfig, error) {
 		}
 	}
 
-	if err := os.MkdirAll(config.DefaultLogDir(), 0o755); err != nil {
+	if err := os.MkdirAll(config.DefaultLogDir(), 0o700); err != nil {
 		return config.HostConfig{}, fmt.Errorf("create log dir: %w", err)
 	}
 
@@ -266,14 +248,18 @@ func Install(opts InstallOptions) (config.HostConfig, error) {
 	}
 
 	_ = ensureFirewallRule("AetherMesh", targetExe)
-	_ = deleteFirewallRule("AetherMesh")
+	if legacyFirewallRule != "" && legacyFirewallRule != "AetherMesh" {
+		_ = deleteFirewallRule(legacyFirewallRule)
+	}
 
-	legacyDel := exec.Command("schtasks.exe", "/Delete", "/TN", legacyTaskName, "/F")
-	legacyDel.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = legacyDel.Run()
+	if legacyTaskName != "" && legacyTaskName != TaskName {
+		legacyDel := exec.Command("schtasks.exe", "/Delete", "/TN", legacyTaskName, "/F")
+		legacyDel.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		_ = legacyDel.Run()
+	}
 
 	runCmd := exec.Command("schtasks.exe", "/Run", "/TN", TaskName)
-	runCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	runCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	if out, err := runCmd.CombinedOutput(); err != nil {
 		return cfg, fmt.Errorf("计划任务已创建，但立即启动失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -296,17 +282,21 @@ func Uninstall(purgeConfig bool) error {
 	time.Sleep(300 * time.Millisecond)
 
 	delCmd := exec.Command("schtasks.exe", "/Delete", "/TN", TaskName, "/F")
-	delCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	delCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	_ = delCmd.Run()
 
 	_ = deleteFirewallRule("AetherMesh")
-	_ = deleteFirewallRule("AetherMesh")
 	_ = deleteFirewallRule("AetherMesh Tray")
 	_ = deleteFirewallRule("AetherMesh CLI")
+	if legacyFirewallRule != "" {
+		_ = deleteFirewallRule(legacyFirewallRule)
+	}
 
-	legacyDel := exec.Command("schtasks.exe", "/Delete", "/TN", legacyTaskName, "/F")
-	legacyDel.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = legacyDel.Run()
+	if legacyTaskName != "" && legacyTaskName != TaskName {
+		legacyDel := exec.Command("schtasks.exe", "/Delete", "/TN", legacyTaskName, "/F")
+		legacyDel.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		_ = legacyDel.Run()
+	}
 
 	installDir := InstallDir()
 	_ = os.Remove(InstalledExePath())
@@ -336,7 +326,7 @@ func terminateOtherInstances() {
 	}
 	for {
 		name := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
-		if pe.ProcessID != selfPID && (name == "aethermesh.exe" || name == "aethermesh-tray.exe") {
+		if pe.ProcessID != selfPID && (name == "aethermesh.exe" || name == "aethermesh-tray.exe" || name == "winassist.exe" || name == "winassist-tray.exe") {
 			if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pe.ProcessID); err == nil {
 				_ = windows.TerminateProcess(h, 0)
 				_ = windows.CloseHandle(h)
@@ -352,46 +342,18 @@ func ensureFirewallRule(name, exePath string) error {
 	_ = deleteFirewallRule(name)
 	cmd := exec.Command("netsh.exe", "advfirewall", "firewall", "add", "rule",
 		"name="+name, "dir=in", "action=allow", "program="+exePath, "enable=yes", "profile=any")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	return cmd.Run()
 }
 
 func deleteFirewallRule(name string) error {
 	cmd := exec.Command("netsh.exe", "advfirewall", "firewall", "delete", "rule", "name="+name)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	return cmd.Run()
 }
 
 func registerElevatedLogonTask(exePath, args, workDir string) error {
-	var xmlBuf bytes.Buffer
-	xmlBuf.WriteString(`<?xml version="1.0" encoding="UTF-16"?>` + "\r\n")
-	xmlBuf.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\r\n")
-	xmlBuf.WriteString(`  <RegistrationInfo><Description>AetherMesh AI Agent Remote CLI (Elevated Tray)</Description></RegistrationInfo>` + "\r\n")
-	xmlBuf.WriteString(`  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>` + "\r\n")
-	xmlBuf.WriteString(`  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>` + "\r\n")
-	xmlBuf.WriteString(`  <Settings>` + "\r\n")
-	xmlBuf.WriteString(`    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>` + "\r\n")
-	xmlBuf.WriteString(`    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>` + "\r\n")
-	xmlBuf.WriteString(`    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>` + "\r\n")
-	xmlBuf.WriteString(`    <AllowHardTerminate>false</AllowHardTerminate>` + "\r\n")
-	xmlBuf.WriteString(`    <StartWhenAvailable>true</StartWhenAvailable>` + "\r\n")
-	xmlBuf.WriteString(`    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>` + "\r\n")
-	xmlBuf.WriteString(`    <AllowStartOnDemand>true</AllowStartOnDemand>` + "\r\n")
-	xmlBuf.WriteString(`    <Enabled>true</Enabled>` + "\r\n")
-	xmlBuf.WriteString(`    <Hidden>false</Hidden>` + "\r\n")
-	xmlBuf.WriteString(`    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>` + "\r\n")
-	xmlBuf.WriteString(`    <Priority>7</Priority>` + "\r\n")
-	xmlBuf.WriteString(`    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>` + "\r\n")
-	xmlBuf.WriteString(`  </Settings>` + "\r\n")
-	xmlBuf.WriteString(`  <Actions Context="Author"><Exec>` + "\r\n")
-	xmlBuf.WriteString(`    <Command>` + escapeXML(exePath) + `</Command>` + "\r\n")
-	if args != "" {
-		xmlBuf.WriteString(`    <Arguments>` + escapeXML(args) + `</Arguments>` + "\r\n")
-	}
-	xmlBuf.WriteString(`    <WorkingDirectory>` + escapeXML(workDir) + `</WorkingDirectory>` + "\r\n")
-	xmlBuf.WriteString(`  </Exec></Actions>` + "\r\n")
-	xmlBuf.WriteString(`</Task>` + "\r\n")
-
+	_, raw := buildElevatedLogonTaskXML(exePath, args, workDir)
 	tmpFile, err := os.CreateTemp("", "aethermesh-task-*.xml")
 	if err != nil {
 		return fmt.Errorf("create temp task xml: %w", err)
@@ -399,52 +361,18 @@ func registerElevatedLogonTask(exePath, args, workDir string) error {
 	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
 
-	u16 := utf16.Encode([]rune(xmlBuf.String()))
-	raw := make([]byte, 2+len(u16)*2)
-	raw[0] = 0xFF
-	raw[1] = 0xFE
-	for i, v := range u16 {
-		raw[2+i*2] = byte(v)
-		raw[2+i*2+1] = byte(v >> 8)
-	}
 	if _, err := tmpFile.Write(raw); err != nil {
 		_ = tmpFile.Close()
 		return err
 	}
-	_ = tmpFile.Close()
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
 
 	cmd := exec.Command("schtasks.exe", "/Create", "/TN", TaskName, "/XML", tmpPath, "/F")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("schtasks /Create failed: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-func escapeXML(s string) string {
-	var b bytes.Buffer
-	_ = xml.EscapeText(&b, []byte(s))
-	return b.String()
-}
-
-func copyFile(src, dst string) error {
-	if strings.EqualFold(filepath.Clean(src), filepath.Clean(dst)) {
-		return nil
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Sync()
 }

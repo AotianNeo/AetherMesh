@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/crypto/hkdf"
 	"aethermesh/internal/transport"
+	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -201,18 +201,45 @@ func (p *udpPuncher) SetPeerAuth(punchKey []byte, peerTokenHex string) error {
 	return nil
 }
 
+func isDisallowedPunchIPv4(v4 net.IP) bool {
+	if v4 == nil || v4.IsUnspecified() || v4.IsMulticast() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() {
+		return true
+	}
+	if v4[0] == 0 || v4[0] >= 240 {
+		return true
+	}
+	// Reject Mesh VIP overlay (10.24.0.0/16) and VPN Fake-IP (198.18.0.0/15).
+	if (v4[0] == 10 && v4[1] == 24) || (v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) {
+		return true
+	}
+	return false
+}
+
 func (p *udpPuncher) AddRemoteCandidate(addrStr string) {
 	addrStr = strings.TrimSpace(addrStr)
 	if addrStr == "" {
 		return
 	}
-	ua, err := net.ResolveUDPAddr("udp4", addrStr)
-	if err != nil || ua == nil || ua.IP == nil || ua.Port <= 0 {
+	host, portStr, err := net.SplitHostPort(addrStr)
+	if err != nil {
 		return
 	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return
+	}
+	v4 := ip.To4()
+	if isDisallowedPunchIPv4(v4) {
+		return
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return
+	}
+	ua := &net.UDPAddr{IP: append(net.IP(nil), v4...), Port: port}
 	key := ua.String()
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || len(p.remoteCands) >= 128 {
 		p.mu.Unlock()
 		return
 	}
@@ -247,12 +274,22 @@ func (p *udpPuncher) StartSTUNDiscovery(ctx context.Context, ice ICEOptions) {
 			if err != nil || len(ips) == 0 {
 				continue
 			}
+			var targetIP net.IP
+			for _, cand := range ips {
+				if v4 := cand.To4(); !isDisallowedPunchIPv4(v4) {
+					targetIP = v4
+					break
+				}
+			}
+			if targetIP == nil {
+				continue
+			}
 			_, portStr, _ := net.SplitHostPort(host)
 			port, _ := strconv.Atoi(portStr)
 			if port <= 0 {
 				port = 3478
 			}
-			dst := &net.UDPAddr{IP: ips[0].To4(), Port: port}
+			dst := &net.UDPAddr{IP: targetIP, Port: port}
 			req, txID := buildSTUNBindingRequest()
 			p.mu.Lock()
 			if p.closed {

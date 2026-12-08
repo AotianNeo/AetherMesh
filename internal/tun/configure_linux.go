@@ -9,7 +9,8 @@ import (
 	wgtun "golang.zx2c4.com/wireguard/tun"
 )
 
-const tunOffset = 0
+// wireguard-go/tun on Linux sets IFF_VNET_HDR unconditionally and requires offset >= virtioNetHdrLen (10).
+const tunOffset = 16
 
 func createPlatformTUN(mtu int) (wgtun.Device, string, error) {
 	dev, err := wgtun.CreateTUN("aether0", mtu)
@@ -25,6 +26,9 @@ func createPlatformTUN(mtu int) (wgtun.Device, string, error) {
 }
 
 func configureInterface(ifaceName, localIP string, mtu int) error {
+	if err := validateInterfaceParams(ifaceName, localIP, mtu); err != nil {
+		return err
+	}
 	_ = exec.Command("ip", "addr", "flush", "dev", ifaceName).Run()
 	if out, err := exec.Command("ip", "addr", "add", localIP+"/16", "dev", ifaceName).CombinedOutput(); err != nil {
 		return fmt.Errorf("ip addr add: %v (%s)", err, string(out))

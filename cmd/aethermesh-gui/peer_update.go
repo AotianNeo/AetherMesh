@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"aethermesh/internal/mesh"
 	"aethermesh/internal/protocol"
 )
 
@@ -28,6 +29,8 @@ const (
 
 type localPackageInfo struct {
 	Found    bool   `json:"found"`
+	Platform string `json:"platform,omitempty"`
+	Kind     string `json:"kind,omitempty"`
 	Path     string `json:"path,omitempty"`
 	Filename string `json:"filename,omitempty"`
 	Size     int64  `json:"size,omitempty"`
@@ -40,14 +43,15 @@ type localPackageInfo struct {
 type peerUpdateJob struct {
 	ID          string `json:"job_id"`
 	Target      string `json:"target"`
+	TargetOS    string `json:"target_os,omitempty"`
 	Filename    string `json:"filename"`
 	PackagePath string `json:"package_path,omitempty"`
 	SHA256      string `json:"sha256"`
-	State       string `json:"state"`   // queued | probing | uploading | verifying | installing | done | error
-	Step        int    `json:"step"`    // 1..4
+	State       string `json:"state"` // queued | probing | uploading | verifying | installing | done | error
+	Step        int    `json:"step"`  // 1..4
 	Message     string `json:"message"`
 	Detail      string `json:"detail,omitempty"`
-	InstallMode string `json:"install_mode,omitempty"` // root_silent | su_silent | manual_prompt
+	InstallMode string `json:"install_mode,omitempty"` // root_silent | su_silent | manual_prompt | win_setup_silent | win_setup_uac | win_exe_replace | linux_systemd | linux_exec
 	RemotePath  string `json:"remote_path,omitempty"`
 	Via         string `json:"via,omitempty"`
 	SentBytes   int64  `json:"sent_bytes"`
@@ -125,12 +129,61 @@ func (m *peerUpdateManager) get(id string) (peerUpdateJob, bool) {
 	return *j, true
 }
 
+func normalizePeerUpdateOS(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(s, "win"):
+		return "windows"
+	case strings.Contains(s, "android"):
+		return "android"
+	case strings.Contains(s, "linux"):
+		return "linux"
+	case strings.Contains(s, "darwin"), strings.Contains(s, "mac"):
+		return "darwin"
+	default:
+		return ""
+	}
+}
+
+func normalizePeerUpdateArch(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "amd64", "x86_64", "x64":
+		return "amd64"
+	case "arm64", "aarch64":
+		return "arm64"
+	case "386", "x86":
+		return "386"
+	case "arm", "armv7":
+		return "arm"
+	default:
+		return s
+	}
+}
+
 func peerUpdateCachePath() string {
+	return peerUpdateCachePathFor("android", "arm64")
+}
+
+func peerUpdateCachePathFor(targetOS, targetArch string) string {
+	name := "AetherMesh-arm64.apk"
+	switch normalizePeerUpdateOS(targetOS) {
+	case "windows":
+		name = "AetherMesh-Setup.exe"
+	case "linux":
+		arch := normalizePeerUpdateArch(targetArch)
+		if arch == "" {
+			arch = "amd64"
+		}
+		name = "aethermesh-linux-" + arch
+	case "darwin":
+		name = "AetherMesh-macOS.pkg"
+	}
 	home, _ := os.UserHomeDir()
 	if home == "" {
-		return filepath.Join(os.TempDir(), "aethermesh-cache", "AetherMesh-arm64.apk")
+		return filepath.Join(os.TempDir(), "aethermesh-cache", name)
 	}
-	return filepath.Join(home, ".aethermesh", "cache", "AetherMesh-arm64.apk")
+	return filepath.Join(home, ".aethermesh", "cache", name)
 }
 
 func peerUpdateFileSHA256(path string) (string, int64, error) {
@@ -151,12 +204,44 @@ func isValidAPKBytes(data []byte) bool {
 	return len(data) >= 64 && bytes.HasPrefix(data, []byte{'P', 'K', 0x03, 0x04})
 }
 
-func discoverLocalAndroidAPK(execPath string) localPackageInfo {
-	var candidates []struct {
-		path   string
-		source string
+func isValidPEBytes(data []byte) bool {
+	return len(data) >= 64 && bytes.HasPrefix(data, []byte{'M', 'Z'})
+}
+
+func isValidELFBytes(data []byte) bool {
+	return len(data) >= 64 && bytes.HasPrefix(data, []byte{0x7f, 'E', 'L', 'F'})
+}
+
+func validatePackageBytesForOS(targetOS string, data []byte) error {
+	switch normalizePeerUpdateOS(targetOS) {
+	case "windows":
+		if !isValidPEBytes(data) {
+			return fmt.Errorf("目标设备是 Windows，所选文件不是有效的 Windows EXE/PE 安装包（请勿推送 APK）")
+		}
+		return nil
+	case "linux":
+		if !isValidELFBytes(data) {
+			return fmt.Errorf("目标设备是 Linux，所选文件不是有效的 Linux ELF 可执行文件（请勿推送 APK/EXE）")
+		}
+		return nil
+	case "darwin":
+		return fmt.Errorf("暂不支持通过远程一键推送覆盖 macOS 应用包，请直接在 Mac 本机更新")
+	default:
+		if !isValidAPKBytes(data) {
+			return fmt.Errorf("所选文件不是有效的 APK（ZIP 文件头校验失败）")
+		}
+		return nil
 	}
-	addCand := func(p, src string) {
+}
+
+func discoverLocalAndroidAPK(execPath string) localPackageInfo {
+	type cand struct {
+		path     string
+		source   string
+		priority int
+	}
+	var candidates []cand
+	addCand := func(p, src string, prio int) {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			return
@@ -170,24 +255,21 @@ func discoverLocalAndroidAPK(execPath string) localPackageInfo {
 				return
 			}
 		}
-		candidates = append(candidates, struct {
-			path   string
-			source string
-		}{path: p, source: src})
+		candidates = append(candidates, cand{path: p, source: src, priority: prio})
 	}
 
 	if envPath := strings.TrimSpace(os.Getenv("AETHERMESH_APK_PATH")); envPath != "" {
-		addCand(envPath, "环境变量 AETHERMESH_APK_PATH")
+		addCand(envPath, "环境变量 AETHERMESH_APK_PATH", 3)
 	}
 	if cwd, err := os.Getwd(); err == nil && cwd != "" {
-		addCand(filepath.Join(cwd, "dist", "android", "AetherMesh-arm64.apk"), "当前项目 dist/android")
-		addCand(filepath.Join(cwd, "AetherMesh-arm64.apk"), "当前目录")
+		addCand(filepath.Join(cwd, "dist", "android", "AetherMesh-arm64.apk"), "当前项目 dist/android", 2)
+		addCand(filepath.Join(cwd, "AetherMesh-arm64.apk"), "当前目录", 2)
 	}
 	if execPath != "" {
 		dir := filepath.Dir(execPath)
 		for i := 0; i < 5; i++ {
-			addCand(filepath.Join(dir, "dist", "android", "AetherMesh-arm64.apk"), "工程构建目录")
-			addCand(filepath.Join(dir, "AetherMesh-arm64.apk"), "程序同级目录")
+			addCand(filepath.Join(dir, "dist", "android", "AetherMesh-arm64.apk"), "工程构建目录", 2)
+			addCand(filepath.Join(dir, "AetherMesh-arm64.apk"), "程序同级目录", 2)
 			parent := filepath.Dir(dir)
 			if parent == dir {
 				break
@@ -196,13 +278,15 @@ func discoverLocalAndroidAPK(execPath string) localPackageInfo {
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		addCand(filepath.Join(home, "Desktop", "AetherMesh-arm64.apk"), "桌面安装包")
-		addCand(filepath.Join(home, "Downloads", "AetherMesh-arm64.apk"), "下载目录")
+		addCand(filepath.Join(home, "Desktop", "AetherMesh-arm64.apk"), "桌面安装包", 2)
+		addCand(filepath.Join(home, "Downloads", "AetherMesh-arm64.apk"), "下载目录", 2)
+		addCand(filepath.Join(home, ".gemini", "antigravity", "scratch", "winassist", "dist", "android", "AetherMesh-arm64.apk"), "工程构建目录", 2)
 	}
-	addCand(peerUpdateCachePath(), "上次推送缓存")
+	addCand(peerUpdateCachePath(), "上次推送缓存", 2)
 
 	var best localPackageInfo
 	var bestMod time.Time
+	bestPrio := -1
 	for _, c := range candidates {
 		st, err := os.Stat(c.path)
 		if err != nil || st.IsDir() || st.Size() < 1024 {
@@ -219,14 +303,17 @@ func discoverLocalAndroidAPK(execPath string) localPackageInfo {
 		if rerr != nil || !bytes.Equal(hdr[:], []byte{'P', 'K', 0x03, 0x04}) {
 			continue
 		}
-		if !best.Found || st.ModTime().After(bestMod) {
+		if !best.Found || c.priority > bestPrio || (c.priority == bestPrio && st.ModTime().After(bestMod)) {
 			sum, sz, herr := peerUpdateFileSHA256(c.path)
 			if herr != nil {
 				continue
 			}
+			bestPrio = c.priority
 			bestMod = st.ModTime()
 			best = localPackageInfo{
 				Found:    true,
+				Platform: "android",
+				Kind:     "apk",
 				Path:     c.path,
 				Filename: filepath.Base(c.path),
 				Size:     sz,
@@ -236,7 +323,248 @@ func discoverLocalAndroidAPK(execPath string) localPackageInfo {
 			}
 		}
 	}
+	if !best.Found {
+		best.Platform = "android"
+		best.Kind = "apk"
+	}
 	return best
+}
+
+func discoverLocalWindowsPackage(execPath, targetArch string) localPackageInfo {
+	arch := normalizePeerUpdateArch(targetArch)
+	if arch == "" {
+		arch = "amd64"
+	}
+	type cand struct {
+		path     string
+		source   string
+		priority int // higher is preferred when choosing between setup installer vs raw gui exe
+	}
+	var candidates []cand
+	addCand := func(p, src string, prio int) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		for _, c := range candidates {
+			if c.path == p {
+				return
+			}
+		}
+		candidates = append(candidates, cand{path: p, source: src, priority: prio})
+	}
+
+	if envPath := strings.TrimSpace(os.Getenv("AETHERMESH_WIN_SETUP_PATH")); envPath != "" {
+		addCand(envPath, "环境变量 AETHERMESH_WIN_SETUP_PATH", 3)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		addCand(filepath.Join(home, "Desktop", "AetherMesh-Setup.exe"), "桌面安装包", 2)
+		addCand(filepath.Join(home, "Downloads", "AetherMesh-Setup.exe"), "下载目录", 2)
+	}
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		addCand(filepath.Join(cwd, "dist", "windows-"+arch, "AetherMesh-Setup.exe"), "项目 dist/windows-"+arch, 2)
+		addCand(filepath.Join(cwd, "dist", "AetherMesh-Setup.exe"), "项目 dist 目录", 2)
+		addCand(filepath.Join(cwd, "AetherMesh-Setup.exe"), "当前目录", 2)
+		addCand(filepath.Join(cwd, "dist", "windows-"+arch, "aethermesh-gui.exe"), "项目 GUI 产物", 1)
+	}
+	if execPath != "" {
+		dir := filepath.Dir(execPath)
+		for i := 0; i < 6; i++ {
+			addCand(filepath.Join(dir, "dist", "windows-"+arch, "AetherMesh-Setup.exe"), "工程构建目录", 2)
+			addCand(filepath.Join(dir, "AetherMesh-Setup.exe"), "程序同级目录", 2)
+			addCand(filepath.Join(dir, "dist", "windows-"+arch, "aethermesh-gui.exe"), "工程 GUI 产物", 1)
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	addCand(peerUpdateCachePathFor("windows", arch), "上次推送缓存", 2)
+
+	var best localPackageInfo
+	var bestMod time.Time
+	bestPrio := -1
+	for _, c := range candidates {
+		st, err := os.Stat(c.path)
+		if err != nil || st.IsDir() || st.Size() < 1024 {
+			continue
+		}
+		f, err := os.Open(c.path)
+		if err != nil {
+			continue
+		}
+		var hdr [2]byte
+		_, rerr := io.ReadFull(f, hdr[:])
+		_ = f.Close()
+		if rerr != nil || hdr[0] != 'M' || hdr[1] != 'Z' {
+			continue
+		}
+		// Prefer Setup installers over raw GUI exe; among equal priority pick newest.
+		if !best.Found || c.priority > bestPrio || (c.priority == bestPrio && st.ModTime().After(bestMod)) {
+			sum, sz, herr := peerUpdateFileSHA256(c.path)
+			if herr != nil {
+				continue
+			}
+			bestPrio = c.priority
+			bestMod = st.ModTime()
+			best = localPackageInfo{
+				Found:    true,
+				Platform: "windows",
+				Kind:     "exe",
+				Path:     c.path,
+				Filename: filepath.Base(c.path),
+				Size:     sz,
+				SHA256:   sum,
+				ModTime:  st.ModTime().Format("2006-01-02 15:04:05"),
+				Source:   c.source,
+			}
+		}
+	}
+	if !best.Found {
+		best.Platform = "windows"
+		best.Kind = "exe"
+	}
+	return best
+}
+
+func discoverLocalLinuxPackage(execPath, targetArch string) localPackageInfo {
+	arch := normalizePeerUpdateArch(targetArch)
+	if arch == "" {
+		arch = "amd64"
+	}
+	var candidates []struct {
+		path   string
+		source string
+	}
+	addCand := func(p, src string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		for _, c := range candidates {
+			if c.path == p {
+				return
+			}
+		}
+		candidates = append(candidates, struct {
+			path   string
+			source string
+		}{path: p, source: src})
+	}
+	if envPath := strings.TrimSpace(os.Getenv("AETHERMESH_LINUX_BIN_PATH")); envPath != "" {
+		addCand(envPath, "环境变量 AETHERMESH_LINUX_BIN_PATH")
+	}
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		addCand(filepath.Join(cwd, "dist", "linux-"+arch, "aethermesh"), "项目 dist/linux-"+arch)
+		addCand(filepath.Join(cwd, "dist", "linux-"+arch, "aethermesh-linux-"+arch), "项目 dist/linux-"+arch)
+	}
+	if execPath != "" {
+		dir := filepath.Dir(execPath)
+		for i := 0; i < 6; i++ {
+			addCand(filepath.Join(dir, "dist", "linux-"+arch, "aethermesh"), "工程构建目录")
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	addCand(peerUpdateCachePathFor("linux", arch), "上次推送缓存")
+
+	var best localPackageInfo
+	var bestMod time.Time
+	for _, c := range candidates {
+		st, err := os.Stat(c.path)
+		if err != nil || st.IsDir() || st.Size() < 1024 {
+			continue
+		}
+		f, err := os.Open(c.path)
+		if err != nil {
+			continue
+		}
+		var hdr [4]byte
+		_, rerr := io.ReadFull(f, hdr[:])
+		_ = f.Close()
+		if rerr != nil || !bytes.Equal(hdr[:], []byte{0x7f, 'E', 'L', 'F'}) {
+			continue
+		}
+		if !best.Found || st.ModTime().After(bestMod) {
+			sum, sz, herr := peerUpdateFileSHA256(c.path)
+			if herr != nil {
+				continue
+			}
+			bestMod = st.ModTime()
+			best = localPackageInfo{
+				Found:    true,
+				Platform: "linux",
+				Kind:     "elf",
+				Path:     c.path,
+				Filename: filepath.Base(c.path),
+				Size:     sz,
+				SHA256:   sum,
+				ModTime:  st.ModTime().Format("2006-01-02 15:04:05"),
+				Source:   c.source,
+			}
+		}
+	}
+	if !best.Found {
+		best.Platform = "linux"
+		best.Kind = "elf"
+	}
+	return best
+}
+
+func discoverLocalPackageForOS(execPath, targetOS, targetArch string) localPackageInfo {
+	switch normalizePeerUpdateOS(targetOS) {
+	case "windows":
+		return discoverLocalWindowsPackage(execPath, targetArch)
+	case "linux":
+		return discoverLocalLinuxPackage(execPath, targetArch)
+	case "darwin":
+		return localPackageInfo{
+			Found:    false,
+			Platform: "darwin",
+			Kind:     "app",
+			Error:    "macOS 节点请在本地更新，不支持远程覆盖 .app",
+		}
+	default:
+		return discoverLocalAndroidAPK(execPath)
+	}
+}
+
+func (s *appState) resolvePeerOSArch(target, hintOS, hintArch string) (string, string) {
+	osName := normalizePeerUpdateOS(hintOS)
+	arch := normalizePeerUpdateArch(hintArch)
+	if osName != "" && arch != "" {
+		return osName, arch
+	}
+	s.mu.Lock()
+	node := s.node
+	s.mu.Unlock()
+	if node != nil && target != "" {
+		for _, p := range node.Peers() {
+			if p.NodeID == target {
+				if osName == "" {
+					osName = normalizePeerUpdateOS(p.OS)
+				}
+				if arch == "" {
+					arch = normalizePeerUpdateArch(p.Arch)
+				}
+				break
+			}
+		}
+	}
+	if osName == "" {
+		osName = "android"
+	}
+	return osName, arch
 }
 
 func (s *appState) handlePeerUpdateLocalPackage(w http.ResponseWriter, r *http.Request) {
@@ -247,7 +575,9 @@ func (s *appState) handlePeerUpdateLocalPackage(w http.ResponseWriter, r *http.R
 	s.mu.Lock()
 	execPath := s.execPath
 	s.mu.Unlock()
-	info := discoverLocalAndroidAPK(execPath)
+	targetOS := strings.TrimSpace(r.URL.Query().Get("os"))
+	targetArch := strings.TrimSpace(r.URL.Query().Get("arch"))
+	info := discoverLocalPackageForOS(execPath, targetOS, targetArch)
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -283,92 +613,137 @@ func (s *appState) handlePeerUpdateStart(w http.ResponseWriter, r *http.Request)
 
 	var (
 		target      string
+		targetOS    string
+		targetArch  string
 		filename    string
 		packagePath string
-		rawAPK      []byte
+		rawPkg      []byte
 	)
 
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		r.Body = http.MaxBytesReader(w, r.Body, peerUpdateMaxUploadSize+2*1024*1024)
 		if err := r.ParseMultipartForm(16 << 20); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "解析上传 APK 失败: " + err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "解析上传安装包失败: " + err.Error()})
 			return
 		}
 		if r.MultipartForm != nil {
 			defer r.MultipartForm.RemoveAll()
 		}
 		target = strings.TrimSpace(r.FormValue("target"))
+		targetOS, targetArch = s.resolvePeerOSArch(target, r.FormValue("target_os"), r.FormValue("target_arch"))
 		file, hdr, err := r.FormFile("file")
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 APK 文件字段 file: " + err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少安装包文件字段 file: " + err.Error()})
 			return
 		}
 		defer file.Close()
 		filename = filepath.Base(strings.TrimSpace(hdr.Filename))
 		if filename == "" || filename == "." {
-			filename = "AetherMesh-arm64.apk"
+			switch targetOS {
+			case "windows":
+				filename = "AetherMesh-Setup.exe"
+			case "linux":
+				filename = "aethermesh"
+			default:
+				filename = "AetherMesh-arm64.apk"
+			}
 		}
 		data, err := io.ReadAll(io.LimitReader(file, peerUpdateMaxUploadSize+1))
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取上传 APK 失败: " + err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取上传安装包失败: " + err.Error()})
 			return
 		}
 		if int64(len(data)) > peerUpdateMaxUploadSize {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "APK 文件超过 128 MiB 上限"})
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "安装包文件超过 128 MiB 上限"})
 			return
 		}
-		if !isValidAPKBytes(data) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "所选文件不是有效的 APK（ZIP 文件头校验失败）"})
+		if err := validatePackageBytesForOS(targetOS, data); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		rawAPK = data
+		rawPkg = data
 		// Persist a copy in local cache so future one-click pushes find it immediately.
-		cachePath := peerUpdateCachePath()
+		cachePath := peerUpdateCachePathFor(targetOS, targetArch)
 		if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err == nil {
-			_ = os.WriteFile(cachePath, rawAPK, 0o644)
+			_ = os.WriteFile(cachePath, rawPkg, 0o644)
 			packagePath = cachePath
 		}
 	} else {
 		var req struct {
 			Target      string `json:"target"`
+			TargetOS    string `json:"target_os"`
+			TargetArch  string `json:"target_arch"`
 			PackagePath string `json:"package_path"`
 		}
 		if !decodeGUIJSONBody(w, r, 64*1024, &req, false) {
 			return
 		}
 		target = strings.TrimSpace(req.Target)
+		targetOS, targetArch = s.resolvePeerOSArch(target, req.TargetOS, req.TargetArch)
 		packagePath = strings.TrimSpace(req.PackagePath)
+		s.mu.Lock()
+		execPath := s.execPath
+		headless := s.headless
+		s.mu.Unlock()
 		if packagePath == "" {
-			s.mu.Lock()
-			execPath := s.execPath
-			s.mu.Unlock()
-			info := discoverLocalAndroidAPK(execPath)
+			info := discoverLocalPackageForOS(execPath, targetOS, targetArch)
 			if !info.Found {
-				writeJSON(w, http.StatusNotFound, map[string]any{"error": "未在本机自动找到 AetherMesh-arm64.apk，请点击「选择本地 APK」手动指定安装包"})
+				msg := "未在本机自动找到对应平台的安装包，请手动选择本地安装包"
+				switch targetOS {
+				case "windows":
+					msg = "未在本机自动找到 AetherMesh-Setup.exe 或 aethermesh-gui.exe，请点击「选择本地 EXE」手动指定安装包"
+				case "android":
+					msg = "未在本机自动找到 AetherMesh-arm64.apk，请点击「选择本地 APK」手动指定安装包"
+				case "linux":
+					msg = "未在本机自动找到 Linux 架构二进制，请点击「选择本地二进制」手动指定"
+				case "darwin":
+					msg = info.Error
+				}
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": msg})
 				return
 			}
 			packagePath = info.Path
+		} else {
+			cleanPkg := filepath.Clean(packagePath)
+			if !filepath.IsAbs(cleanPkg) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "package_path 必须为绝对路径"})
+				return
+			}
+			packagePath = cleanPkg
+			if headless {
+				discovered := discoverLocalPackageForOS(execPath, targetOS, targetArch)
+				cachePath := filepath.Clean(peerUpdateCachePathFor(targetOS, targetArch))
+				allowedDiscovered := discovered.Found && filepath.Clean(discovered.Path) == packagePath
+				if !allowedDiscovered && packagePath != cachePath {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "后台服务模式禁止通过 package_path 读取任意本地路径，请使用文件上传方式提交安装包"})
+					return
+				}
+			}
 		}
-		st, err := os.Stat(packagePath)
-		if err != nil || st.IsDir() {
+		lst, err := os.Lstat(packagePath)
+		if err != nil || lst.IsDir() {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "本地安装包不存在: " + packagePath})
 			return
 		}
-		if st.Size() > peerUpdateMaxUploadSize {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "APK 文件超过 128 MiB 上限"})
+		if !lst.Mode().IsRegular() {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "拒绝读取符号链接或特殊文件: " + packagePath})
+			return
+		}
+		if lst.Size() > peerUpdateMaxUploadSize {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "安装包文件超过 128 MiB 上限"})
 			return
 		}
 		data, err := os.ReadFile(packagePath)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "读取本地 APK 失败: " + err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "读取本地安装包失败: " + err.Error()})
 			return
 		}
-		if !isValidAPKBytes(data) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "本地文件不是有效的 APK 安装包"})
+		if err := validatePackageBytesForOS(targetOS, data); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		rawAPK = data
+		rawPkg = data
 		filename = filepath.Base(packagePath)
 	}
 
@@ -377,26 +752,34 @@ func (s *appState) handlePeerUpdateStart(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	sum := sha256.Sum256(rawAPK)
+	sum := sha256.Sum256(rawPkg)
 	sumHex := hex.EncodeToString(sum[:])
 	nowMs := time.Now().UnixMilli()
 	job := &peerUpdateJob{
 		ID:          newPeerUpdateJobID(),
 		Target:      target,
+		TargetOS:    targetOS,
 		Filename:    filename,
 		PackagePath: packagePath,
 		SHA256:      sumHex,
 		State:       "probing",
 		Step:        1,
 		Message:     "正在探测目标设备环境与安装权限...",
-		TotalBytes:  int64(len(rawAPK)),
+		TotalBytes:  int64(len(rawPkg)),
 		StartedAt:   nowMs,
 		UpdatedAt:   nowMs,
 	}
 	s.peerUpdater.put(job)
 	jobSnap := *job
 
-	go s.runAndroidAPKUpdateJob(job.ID, client, target, rawAPK, sumHex)
+	switch targetOS {
+	case "windows":
+		go s.runWindowsUpdateJob(job.ID, client, target, filename, rawPkg, sumHex)
+	case "linux":
+		go s.runLinuxBinaryUpdateJob(job.ID, client, target, filename, rawPkg, sumHex)
+	default:
+		go s.runAndroidAPKUpdateJob(job.ID, client, target, rawPkg, sumHex)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":  true,
@@ -544,79 +927,90 @@ func (s *appState) runAndroidAPKUpdateJob(jobID string, client guiDesktopMeshCli
 		}
 	})
 
-	// Step 2: Stream APK in 256 KiB chunks over encrypted Mesh RPC (FileWrite with Append).
+	// Step 2: Stream APK over high-speed Binary Data V1 stream (auto-fallback to RPC for older builds).
 	total := int64(len(rawAPK))
-	uploadStart := time.Now()
-	var sent int64
-	for offset := 0; offset < len(rawAPK); offset += peerUpdateChunkSize {
-		end := offset + peerUpdateChunkSize
-		if end > len(rawAPK) {
-			end = len(rawAPK)
-		}
-		chunk := rawAPK[offset:end]
-		writeCtx, writeCancel := context.WithTimeout(context.Background(), 35*time.Second)
-		var writeResp protocol.FileWriteResponse
-		chunkVia, werr := client.Call(writeCtx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
-			Path:          remotePath,
-			ContentBase64: base64.StdEncoding.EncodeToString(chunk),
-			CreateDirs:    offset == 0,
-			Append:        offset > 0,
-		}, &writeResp)
-		writeCancel()
-		if werr != nil {
-			fail(fmt.Sprintf("传输 APK 在 %d%% 处中断", int(sent*100/max(total, 1))), werr.Error())
+	apkStreamVerified := false
+	if usedStream, serr := s.tryStreamUploadPackage(jobID, target, remotePath, "AetherMesh-arm64.apk", rawAPK); usedStream {
+		if serr != nil {
+			fail("高速流式推送 APK 失败", serr.Error())
 			return
 		}
-		sent += int64(len(chunk))
-		elapsed := time.Since(uploadStart).Seconds()
-		var kbps int64
-		if elapsed > 0.05 {
-			kbps = int64(float64(sent) / 1024.0 / elapsed)
-		}
-		pct := 5 + int(sent*77/max(total, 1))
-		if pct > 82 {
-			pct = 82
-		}
-		s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
-			j.SentBytes = sent
-			j.Percent = pct
-			j.SpeedKBps = kbps
-			if len(chunkVia) > 0 {
-				j.Via = formatViaRoute(chunkVia)
+		apkStreamVerified = true
+	} else {
+		uploadStart := time.Now()
+		var sent int64
+		for offset := 0; offset < len(rawAPK); offset += peerUpdateChunkSize {
+			end := offset + peerUpdateChunkSize
+			if end > len(rawAPK) {
+				end = len(rawAPK)
 			}
-			j.Message = fmt.Sprintf("正在推送安装包 (%d%% · %.2f / %.2f MB)...", pct, float64(sent)/(1024*1024), float64(total)/(1024*1024))
-		})
+			chunk := rawAPK[offset:end]
+			writeCtx, writeCancel := context.WithTimeout(context.Background(), 35*time.Second)
+			var writeResp protocol.FileWriteResponse
+			chunkVia, werr := client.Call(writeCtx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
+				Path:          remotePath,
+				ContentBase64: base64.StdEncoding.EncodeToString(chunk),
+				CreateDirs:    offset == 0,
+				Append:        offset > 0,
+			}, &writeResp)
+			writeCancel()
+			if werr != nil {
+				fail(fmt.Sprintf("传输 APK 在 %d%% 处中断", int(sent*100/max(total, 1))), werr.Error())
+				return
+			}
+			sent += int64(len(chunk))
+			elapsed := time.Since(uploadStart).Seconds()
+			var kbps int64
+			if elapsed > 0.05 {
+				kbps = int64(float64(sent) / 1024.0 / elapsed)
+			}
+			pct := 5 + int(sent*77/max(total, 1))
+			if pct > 82 {
+				pct = 82
+			}
+			s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+				j.SentBytes = sent
+				j.Percent = pct
+				j.SpeedKBps = kbps
+				if len(chunkVia) > 0 {
+					j.Via = formatViaRoute(chunkVia)
+				}
+				j.Message = fmt.Sprintf("正在推送安装包 (%d%% · %.2f / %.2f MB)...", pct, float64(sent)/(1024*1024), float64(total)/(1024*1024))
+			})
+		}
 	}
 
-	// Step 3: Verify SHA-256 on target device before installing.
-	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
-		j.State = "verifying"
-		j.Step = 3
-		j.Percent = 85
-		j.Message = "传输完成，正在远端校验 SHA-256 完整性..."
-	})
-
-	verifyCtx, verifyCancel := context.WithTimeout(context.Background(), 20*time.Second)
-	var verifyResp protocol.ExecResponse
+	// Step 3: Verify SHA-256 on target device before installing (already verified inline when streamed).
 	qPath := peerUpdateShellQuote(remotePath)
-	verifyCmd := fmt.Sprintf(`(sha256sum %s 2>/dev/null || toybox sha256sum %s 2>/dev/null) | awk '{print $1}'`, qPath, qPath)
-	_, err = client.Call(verifyCtx, target, protocol.MethodExec, protocol.ExecRequest{
-		Command:    verifyCmd,
-		Shell:      "sh",
-		TimeoutSec: 15,
-	}, &verifyResp)
-	verifyCancel()
-	if err != nil {
-		fail("远端 SHA-256 校验调用失败", err.Error())
-		return
-	}
-	remoteHash := strings.ToLower(strings.TrimSpace(verifyResp.Stdout))
-	if fields := strings.Fields(remoteHash); len(fields) > 0 {
-		remoteHash = fields[0]
-	}
-	if remoteHash != "" && remoteHash != strings.ToLower(expectedSHA) {
-		fail("远端安装包 SHA-256 校验不一致，已中止安装", fmt.Sprintf("expected=%s got=%s", expectedSHA, remoteHash))
-		return
+	if !apkStreamVerified {
+		s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+			j.State = "verifying"
+			j.Step = 3
+			j.Percent = 85
+			j.Message = "传输完成，正在远端校验 SHA-256 完整性..."
+		})
+
+		verifyCtx, verifyCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		var verifyResp protocol.ExecResponse
+		verifyCmd := fmt.Sprintf(`(sha256sum %s 2>/dev/null || toybox sha256sum %s 2>/dev/null) | awk '{print $1}'`, qPath, qPath)
+		_, err = client.Call(verifyCtx, target, protocol.MethodExec, protocol.ExecRequest{
+			Command:    verifyCmd,
+			Shell:      "sh",
+			TimeoutSec: 15,
+		}, &verifyResp)
+		verifyCancel()
+		if err != nil {
+			fail("远端 SHA-256 校验调用失败", err.Error())
+			return
+		}
+		remoteHash := strings.ToLower(strings.TrimSpace(verifyResp.Stdout))
+		if fields := strings.Fields(remoteHash); len(fields) > 0 {
+			remoteHash = fields[0]
+		}
+		if remoteHash != "" && remoteHash != strings.ToLower(expectedSHA) {
+			fail("远端安装包 SHA-256 校验不一致，已中止安装", fmt.Sprintf("expected=%s got=%s", expectedSHA, remoteHash))
+			return
+		}
 	}
 
 	// Step 4: Trigger detached install + auto-relaunch on Android.
@@ -751,6 +1145,10 @@ func (s *appState) runAndroidAPKUpdateJob(jobID string, client guiDesktopMeshCli
 }
 
 func (s *appState) awaitPeerReconnect(jobID string, client guiDesktopMeshClient, target, modeCode, modeLabel, expectedSHA string, oldPID int, oldStartedAt int64) {
+	s.awaitPeerReconnectWithLabels(jobID, client, target, "手机端", "APK", modeCode, modeLabel, expectedSHA, oldPID, oldStartedAt)
+}
+
+func (s *appState) awaitPeerReconnectWithLabels(jobID string, client guiDesktopMeshClient, target, deviceLabel, pkgLabel, modeCode, modeLabel, expectedSHA string, oldPID int, oldStartedAt int64) {
 	s.peerUpdater.mu.RLock()
 	settle := s.peerUpdater.settleDelay
 	timeout := s.peerUpdater.reconnectTimeout
@@ -762,7 +1160,7 @@ func (s *appState) awaitPeerReconnect(jobID string, client guiDesktopMeshClient,
 		j.Step = 4
 		j.Percent = 92
 		j.InstallMode = modeCode
-		j.Message = "覆盖安装指令已执行，正在等待手机新版引擎重启并重连上线..."
+		j.Message = fmt.Sprintf("覆盖安装指令已执行，正在等待%s新版引擎重启并重连上线...", deviceLabel)
 	})
 
 	if settle > 0 {
@@ -798,9 +1196,9 @@ func (s *appState) awaitPeerReconnect(jobID string, client guiDesktopMeshClient,
 					if len(reVia) > 0 {
 						j.Via = formatViaRoute(reVia)
 					}
-					j.Message = fmt.Sprintf("更新成功！手机端已覆盖安装最新版本并重新上线 (%s/%s)", newSys.OS, newSys.Arch)
-					j.Detail = fmt.Sprintf("模式: %s\n进程切换: PID %d → PID %d (引擎指纹 %s)\nAPK SHA-256: %s",
-						modeLabel, oldPID, newSys.PID, hashInfo, expectedSHA[:16])
+					j.Message = fmt.Sprintf("更新成功！%s已覆盖安装最新版本并重新上线 (%s/%s)", deviceLabel, newSys.OS, newSys.Arch)
+					j.Detail = fmt.Sprintf("模式: %s\n进程切换: PID %d → PID %d (引擎指纹 %s)\n%s SHA-256: %s",
+						modeLabel, oldPID, newSys.PID, hashInfo, pkgLabel, expectedSHA[:16])
 				})
 				return
 			}
@@ -814,8 +1212,532 @@ func (s *appState) awaitPeerReconnect(jobID string, client guiDesktopMeshClient,
 	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
 		j.State = "error"
 		j.Step = 4
-		j.Message = "安装已触发，但等待手机端重新连接超时"
-		j.Detail = fmt.Sprintf("旧进程 PID %d 已退出，请确认手机网络在线（APK SHA-256: %s）", oldPID, expectedSHA[:16])
+		j.Message = fmt.Sprintf("安装已触发，但等待%s重新连接超时", deviceLabel)
+		j.Detail = fmt.Sprintf("旧进程 PID %d 已退出，请确认设备网络在线（%s SHA-256: %s）", oldPID, pkgLabel, expectedSHA[:16])
 		j.Error = j.Message
 	})
+}
+
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// tryStreamUploadPackage pushes rawData directly over AetherMesh's high-speed Binary Data V1
+// stream (__aether_filewrite__) with inline SHA-256 verification. Returns (usedStream, err):
+// if the remote peer is an older build that doesn't recognize __aether_filewrite__, returns (false, nil)
+// so callers fall back seamlessly to chunked FileWrite RPC.
+func (s *appState) tryStreamUploadPackage(jobID, target, remotePath, filename string, rawData []byte) (bool, error) {
+	s.mu.Lock()
+	node := s.node
+	hasOverride := s.desktopClientOverride != nil
+	s.mu.Unlock()
+	if node == nil || hasOverride {
+		return false, nil
+	}
+
+	uploadStart := time.Now()
+	total := int64(len(rawData))
+	lastTick := time.Time{}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	err := node.StreamWriteFile(ctx, target, remotePath, rawData, func(sent, tot int64) {
+		now := time.Now()
+		if sent < tot && !lastTick.IsZero() && now.Sub(lastTick) < 120*time.Millisecond {
+			return
+		}
+		lastTick = now
+		elapsed := now.Sub(uploadStart).Seconds()
+		var kbps int64
+		if elapsed > 0.02 {
+			kbps = int64(float64(sent) / 1024.0 / elapsed)
+		}
+		pct := 5 + int(sent*77/max(tot, 1))
+		if pct > 82 {
+			pct = 82
+		}
+		s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+			j.SentBytes = sent
+			j.Percent = pct
+			j.SpeedKBps = kbps
+			j.Message = fmt.Sprintf("高速流式推送 %s (%s / %s)...", filename, formatPeerBytes(sent), formatPeerBytes(tot))
+		})
+	})
+	if err != nil {
+		if mesh.IsStreamFileUnsupportedErr(err) {
+			return false, nil
+		}
+		return true, err
+	}
+	elapsed := time.Since(uploadStart).Seconds()
+	var kbps int64
+	if elapsed > 0.01 {
+		kbps = int64(float64(total) / 1024.0 / elapsed)
+	}
+	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+		j.SentBytes = total
+		j.Percent = 85
+		j.SpeedKBps = kbps
+	})
+	return true, nil
+}
+
+func (s *appState) runWindowsUpdateJob(jobID string, client guiDesktopMeshClient, target, filename string, rawExe []byte, expectedSHA string) {
+	appendPeerUpdateLog(fmt.Sprintf("[%s] start windows target=%s file=%s bytes=%d sha=%s", jobID, target, filename, len(rawExe), expectedSHA[:12]))
+	fail := func(msg, detail string) {
+		appendPeerUpdateLog(fmt.Sprintf("[%s] ERROR msg=%q detail=%q", jobID, msg, detail))
+		s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+			j.State = "error"
+			j.Message = msg
+			j.Detail = detail
+			j.Error = msg
+		})
+	}
+
+	// Step 1: Probe Windows environment via SysInfo + PowerShell (temp dir, desktop dir, current exe path).
+	var (
+		sysResp protocol.SysInfoResponse
+		via     []string
+		err     error
+	)
+	for attempt := 1; attempt <= 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		via, err = client.Call(ctx, target, protocol.MethodSysInfo, map[string]any{}, &sysResp)
+		cancel()
+		if err == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if err != nil {
+		fail("无法连接到 Windows 目标设备（SysInfo 探测失败）", err.Error())
+		return
+	}
+	if sysResp.OS != "" && !strings.EqualFold(sysResp.OS, "windows") {
+		fail(fmt.Sprintf("目标设备系统为 %s，不是 Windows，已中止推送 EXE", sysResp.OS), "")
+		return
+	}
+	oldPID := sysResp.PID
+	oldStartedAt := sysResp.StartedAt
+
+	probeCmd := fmt.Sprintf(`$p = Get-Process -Id %d -ErrorAction SilentlyContinue; $exe = if ($p) { $p.Path } else { '' }; $desk = [Environment]::GetFolderPath('Desktop'); Write-Output ("TEMP=" + $env:TEMP); Write-Output ("DESK=" + $desk); Write-Output ("EXE=" + $exe)`, oldPID)
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	var probeResp protocol.ExecResponse
+	_, perr := client.Call(probeCtx, target, protocol.MethodExec, protocol.ExecRequest{
+		Command:    probeCmd,
+		Shell:      "powershell",
+		TimeoutSec: 12,
+	}, &probeResp)
+	probeCancel()
+
+	tempDir := `C:\Windows\Temp`
+	deskDir := ""
+	currentExe := `C:\Program Files\AetherMesh\AetherMesh.exe`
+	if perr == nil {
+		for _, line := range strings.Split(probeResp.Stdout, "\n") {
+			line = strings.TrimSpace(line)
+			switch {
+			case strings.HasPrefix(line, "TEMP="):
+				if v := strings.TrimSpace(strings.TrimPrefix(line, "TEMP=")); v != "" {
+					tempDir = v
+				}
+			case strings.HasPrefix(line, "DESK="):
+				if v := strings.TrimSpace(strings.TrimPrefix(line, "DESK=")); v != "" {
+					deskDir = v
+				}
+			case strings.HasPrefix(line, "EXE="):
+				if v := strings.TrimSpace(strings.TrimPrefix(line, "EXE=")); v != "" {
+					currentExe = v
+				}
+			}
+		}
+	}
+
+	// Stage to a .bin file first so Windows Defender real-time scanner does not lock partial .exe writes.
+	stagedBin := tempDir + `\` + jobID + `.bin`
+	stagedExe := tempDir + `\` + jobID + `.exe`
+	isSetup := strings.Contains(strings.ToLower(filename), "setup")
+
+	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+		j.State = "uploading"
+		j.Step = 2
+		j.Via = formatViaRoute(via)
+		j.RemotePath = stagedBin
+		j.Percent = 5
+		if sysResp.IsAdmin {
+			j.Message = "已确认 Windows 管理员权限，正在加密分块推送安装包..."
+		} else {
+			j.Message = "已连通 Windows 设备，正在加密分块推送安装包..."
+		}
+	})
+
+	// Step 2: Stream file over high-speed Binary Data V1 stream (with automatic RPC fallback for older peers).
+	total := int64(len(rawExe))
+	streamVerified := false
+	if usedStream, serr := s.tryStreamUploadPackage(jobID, target, stagedBin, filename, rawExe); usedStream {
+		if serr != nil {
+			fail("高速流式推送 Windows 安装包失败", serr.Error())
+			return
+		}
+		streamVerified = true
+	} else {
+		uploadStart := time.Now()
+		const winChunkSize = 256 * 1024
+		for offset := 0; offset < len(rawExe); offset += winChunkSize {
+			end := offset + winChunkSize
+			if end > len(rawExe) {
+				end = len(rawExe)
+			}
+			chunk := rawExe[offset:end]
+			b64 := base64.StdEncoding.EncodeToString(chunk)
+			var werr error
+			maxAttempts := 1
+			if offset == 0 {
+				maxAttempts = 3
+			}
+			for attempt := 1; attempt <= maxAttempts; attempt++ {
+				wctx, wcancel := context.WithTimeout(context.Background(), 45*time.Second)
+				var wr protocol.FileWriteResponse
+				_, werr = client.Call(wctx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
+					Path:          stagedBin,
+					ContentBase64: b64,
+					CreateDirs:    offset == 0,
+					Append:        offset > 0,
+				}, &wr)
+				wcancel()
+				if werr == nil {
+					break
+				}
+				time.Sleep(time.Duration(attempt) * 300 * time.Millisecond)
+			}
+			if werr != nil {
+				fail(fmt.Sprintf("传输 Windows 安装包在 %d%% 处中断", int(int64(offset)*100/max(total, 1))), werr.Error())
+				return
+			}
+			sent := int64(end)
+			elapsed := time.Since(uploadStart).Seconds()
+			var kbps int64
+			if elapsed > 0.05 {
+				kbps = int64(float64(sent) / 1024.0 / elapsed)
+			}
+			pct := 5 + int(sent*75/max(total, 1))
+			s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+				j.SentBytes = sent
+				j.Percent = pct
+				j.SpeedKBps = kbps
+				j.Message = fmt.Sprintf("正在推送 %s (%s / %s)...", filename, formatPeerBytes(sent), formatPeerBytes(total))
+			})
+		}
+	}
+
+	// Step 3: Verify SHA-256 on Windows before renaming to .exe (already verified inline when streamed).
+	if !streamVerified {
+		s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+			j.State = "verifying"
+			j.Step = 3
+			j.Percent = 84
+			j.Message = "传输完成，正在 Windows 端校验 SHA-256 指纹..."
+		})
+
+		verifyScript := fmt.Sprintf(`$h = (Get-FileHash -Algorithm SHA256 -Path %s).Hash.ToLower(); Write-Output $h`, psSingleQuote(stagedBin))
+		vctx, vcancel := context.WithTimeout(context.Background(), 20*time.Second)
+		var vResp protocol.ExecResponse
+		_, verr := client.Call(vctx, target, protocol.MethodExec, protocol.ExecRequest{
+			Command:    verifyScript,
+			Shell:      "powershell",
+			TimeoutSec: 15,
+		}, &vResp)
+		vcancel()
+		if verr != nil || vResp.ExitCode != 0 {
+			fail("Windows 端 SHA-256 校验执行失败", fmt.Sprintf("err=%v exit=%d stderr=%s", verr, vResp.ExitCode, strings.TrimSpace(vResp.Stderr)))
+			return
+		}
+		remoteHash := strings.ToLower(strings.TrimSpace(vResp.Stdout))
+		if remoteHash != strings.ToLower(expectedSHA) {
+			fail("Windows 端安装包 SHA-256 校验不匹配，已终止安装", fmt.Sprintf("本地: %s\n远端: %s", expectedSHA, remoteHash))
+			return
+		}
+	}
+
+	// Step 4: Rename .bin -> .exe and execute detached silent update.
+	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+		j.State = "installing"
+		j.Step = 4
+		j.Percent = 88
+		j.Message = "SHA-256 校验一致，正在 Windows 端触发覆盖安装与重启..."
+	})
+
+	if isSetup {
+		if sysResp.IsAdmin {
+			// Elevated peer: detached silent setup overwrites Program Files, preserves user_key, and relaunches tray app.
+			installScript := fmt.Sprintf(`Move-Item -Force %s %s; Start-Process -FilePath %s -ArgumentList '--silent' -WindowStyle Hidden; Write-Output 'WIN_SETUP_LAUNCHED'`,
+				psSingleQuote(stagedBin), psSingleQuote(stagedExe), psSingleQuote(stagedExe))
+			ictx, icancel := context.WithTimeout(context.Background(), 15*time.Second)
+			var iResp protocol.ExecResponse
+			_, ierr := client.Call(ictx, target, protocol.MethodExec, protocol.ExecRequest{
+				Command:    installScript,
+				Shell:      "powershell",
+				TimeoutSec: 12,
+			}, &iResp)
+			icancel()
+			if ierr != nil && !strings.Contains(strings.ToLower(ierr.Error()), "closed") {
+				fail("触发 Windows 静默安装失败", ierr.Error())
+				return
+			}
+			s.awaitPeerReconnectWithLabels(jobID, client, target, "Windows 设备", "EXE", "win_setup_silent", "Windows 管理员静默覆盖安装 (--silent)", expectedSHA, oldPID, oldStartedAt)
+			return
+		}
+
+		// Non-admin peer: copy to Desktop as AetherMesh-Setup.exe and launch interactive UAC prompt.
+		desktopTarget := stagedExe
+		if deskDir != "" {
+			desktopTarget = deskDir + `\AetherMesh-Setup.exe`
+		}
+		installScript := fmt.Sprintf(`Move-Item -Force %s %s; try { Start-Process -FilePath %s -Verb RunAs } catch {}; Write-Output 'WIN_SETUP_STAGED'`,
+			psSingleQuote(stagedBin), psSingleQuote(desktopTarget), psSingleQuote(desktopTarget))
+		ictx, icancel := context.WithTimeout(context.Background(), 15*time.Second)
+		var iResp protocol.ExecResponse
+		_, ierr := client.Call(ictx, target, protocol.MethodExec, protocol.ExecRequest{
+			Command:    installScript,
+			Shell:      "powershell",
+			TimeoutSec: 12,
+		}, &iResp)
+		icancel()
+		if ierr != nil {
+			fail("在 Windows 端准备安装程序失败", ierr.Error())
+			return
+		}
+		s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+			j.State = "done"
+			j.Step = 4
+			j.Percent = 100
+			j.InstallMode = "win_setup_uac"
+			j.RemotePath = desktopTarget
+			j.Message = "安装包已校验并保存至 Windows 桌面，已拉起 UAC 安装窗口（请在目标电脑点「是」确认升级）。"
+			j.Detail = fmt.Sprintf("目标进程当前为普通权限，无法静默写入 Program Files。\n已保存路径: %s\nEXE SHA-256: %s\n升级完成后该设备将以管理员权限运行，后续更新将完全免确认静默完成。", desktopTarget, expectedSHA[:16])
+		})
+		return
+	}
+
+	// Standalone GUI executable replacement via detached updater script.
+	updaterPS := tempDir + `\` + jobID + `-apply.ps1`
+	applyScript := fmt.Sprintf(`Move-Item -Force %s %s
+$ps = @"
+Start-Sleep -Milliseconds 1200
+Stop-Process -Id %d -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 800
+Copy-Item -Force %s %s
+Start-Process -FilePath %s -ArgumentList '--minimized'
+Remove-Item -Force %s -ErrorAction SilentlyContinue
+Remove-Item -Force %s -ErrorAction SilentlyContinue
+"@
+Set-Content -Path %s -Value $ps -Encoding UTF8
+Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',%s -WindowStyle Hidden
+Write-Output 'WIN_REPLACE_LAUNCHED'`,
+		psSingleQuote(stagedBin), psSingleQuote(stagedExe),
+		oldPID,
+		psSingleQuote(stagedExe), psSingleQuote(currentExe),
+		psSingleQuote(currentExe),
+		psSingleQuote(stagedExe),
+		psSingleQuote(updaterPS),
+		psSingleQuote(updaterPS),
+		psSingleQuote(updaterPS),
+	)
+	ictx, icancel := context.WithTimeout(context.Background(), 15*time.Second)
+	var iResp protocol.ExecResponse
+	_, ierr := client.Call(ictx, target, protocol.MethodExec, protocol.ExecRequest{
+		Command:    applyScript,
+		Shell:      "powershell",
+		TimeoutSec: 12,
+	}, &iResp)
+	icancel()
+	if ierr != nil && !strings.Contains(strings.ToLower(ierr.Error()), "closed") {
+		fail("触发 Windows 可执行文件替换失败", ierr.Error())
+		return
+	}
+	s.awaitPeerReconnectWithLabels(jobID, client, target, "Windows 设备", "EXE", "win_exe_replace", "Windows 脱钩覆盖替换并重启", expectedSHA, oldPID, oldStartedAt)
+}
+
+func (s *appState) runLinuxBinaryUpdateJob(jobID string, client guiDesktopMeshClient, target, filename string, rawBin []byte, expectedSHA string) {
+	appendPeerUpdateLog(fmt.Sprintf("[%s] start linux target=%s file=%s bytes=%d sha=%s", jobID, target, filename, len(rawBin), expectedSHA[:12]))
+	fail := func(msg, detail string) {
+		appendPeerUpdateLog(fmt.Sprintf("[%s] ERROR msg=%q detail=%q", jobID, msg, detail))
+		s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+			j.State = "error"
+			j.Message = msg
+			j.Detail = detail
+			j.Error = msg
+		})
+	}
+
+	// Step 1: Probe Linux SysInfo, current binary path and systemd unit.
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	var sysResp protocol.SysInfoResponse
+	via, err := client.Call(ctx, target, protocol.MethodSysInfo, map[string]any{}, &sysResp)
+	cancel()
+	if err != nil {
+		fail("无法连接到 Linux 目标设备（SysInfo 探测失败）", err.Error())
+		return
+	}
+	if sysResp.OS != "" && !strings.EqualFold(sysResp.OS, "linux") {
+		fail(fmt.Sprintf("目标设备系统为 %s，不是 Linux，已中止推送 ELF", sysResp.OS), "")
+		return
+	}
+	oldPID := sysResp.PID
+	oldStartedAt := sysResp.StartedAt
+
+	probeCmd := fmt.Sprintf(`EXE=$(readlink -f /proc/%d/exe 2>/dev/null || command -v aethermesh || echo /usr/local/bin/aethermesh); UNIT=$(systemctl list-units --type=service --all --no-legend '*aether*' 2>/dev/null | awk '{print $1}' | head -n 1); echo "EXE=$EXE"; echo "UNIT=$UNIT"`, oldPID)
+	pctx, pcancel := context.WithTimeout(context.Background(), 12*time.Second)
+	var pResp protocol.ExecResponse
+	_, _ = client.Call(pctx, target, protocol.MethodExec, protocol.ExecRequest{
+		Command:    probeCmd,
+		Shell:      "sh",
+		TimeoutSec: 10,
+	}, &pResp)
+	pcancel()
+
+	targetBin := "/usr/local/bin/aethermesh"
+	systemdUnit := ""
+	for _, line := range strings.Split(pResp.Stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "EXE=") {
+			if v := strings.TrimSpace(strings.TrimPrefix(line, "EXE=")); v != "" {
+				targetBin = strings.TrimSuffix(v, " (deleted)")
+			}
+		} else if strings.HasPrefix(line, "UNIT=") {
+			systemdUnit = strings.TrimSpace(strings.TrimPrefix(line, "UNIT="))
+		}
+	}
+
+	stagedPath := "/tmp/" + jobID + ".bin"
+	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+		j.State = "uploading"
+		j.Step = 2
+		j.Via = formatViaRoute(via)
+		j.RemotePath = stagedPath
+		j.Percent = 5
+		j.Message = fmt.Sprintf("已探测目标路径 %s，正在加密分块推送...", targetBin)
+	})
+
+	// Step 2: Upload ELF over high-speed Binary Data V1 stream (auto-fallback to RPC for older builds).
+	total := int64(len(rawBin))
+	if usedStream, serr := s.tryStreamUploadPackage(jobID, target, stagedPath, filename, rawBin); usedStream {
+		if serr != nil {
+			fail("高速流式推送 Linux 二进制失败", serr.Error())
+			return
+		}
+	} else {
+		uploadStart := time.Now()
+		const linuxChunkSize = 256 * 1024
+		for offset := 0; offset < len(rawBin); offset += linuxChunkSize {
+			end := offset + linuxChunkSize
+			if end > len(rawBin) {
+				end = len(rawBin)
+			}
+			b64 := base64.StdEncoding.EncodeToString(rawBin[offset:end])
+			var werr error
+			maxAttempts := 1
+			if offset == 0 {
+				maxAttempts = 3
+			}
+			for attempt := 1; attempt <= maxAttempts; attempt++ {
+				wctx, wcancel := context.WithTimeout(context.Background(), 45*time.Second)
+				var wr protocol.FileWriteResponse
+				_, werr = client.Call(wctx, target, protocol.MethodFileWrite, protocol.FileWriteRequest{
+					Path:          stagedPath,
+					ContentBase64: b64,
+					CreateDirs:    offset == 0,
+					Append:        offset > 0,
+				}, &wr)
+				wcancel()
+				if werr == nil {
+					break
+				}
+				time.Sleep(time.Duration(attempt) * 300 * time.Millisecond)
+			}
+			if werr != nil {
+				fail(fmt.Sprintf("传输 Linux 二进制在 %d%% 处中断", int(int64(offset)*100/max(total, 1))), werr.Error())
+				return
+			}
+			sent := int64(end)
+			elapsed := time.Since(uploadStart).Seconds()
+			var kbps int64
+			if elapsed > 0.05 {
+				kbps = int64(float64(sent) / 1024.0 / elapsed)
+			}
+			s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+				j.SentBytes = sent
+				j.Percent = 5 + int(sent*75/max(total, 1))
+				j.SpeedKBps = kbps
+				j.Message = fmt.Sprintf("正在推送 %s (%s / %s)...", filename, formatPeerBytes(sent), formatPeerBytes(total))
+			})
+		}
+	}
+
+	// Step 3: Verify SHA-256 and executable smoke check.
+	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+		j.State = "verifying"
+		j.Step = 3
+		j.Percent = 84
+		j.Message = "传输完成，正在远端校验 SHA-256 与可执行性..."
+	})
+	verifyCmd := fmt.Sprintf(`chmod 755 %s && (sha256sum %s 2>/dev/null || busybox sha256sum %s) | awk '{print $1}' && %s --help >/dev/null 2>&1`,
+		peerUpdateShellQuote(stagedPath), peerUpdateShellQuote(stagedPath), peerUpdateShellQuote(stagedPath), peerUpdateShellQuote(stagedPath))
+	vctx, vcancel := context.WithTimeout(context.Background(), 20*time.Second)
+	var vResp protocol.ExecResponse
+	_, verr := client.Call(vctx, target, protocol.MethodExec, protocol.ExecRequest{
+		Command:    verifyCmd,
+		Shell:      "sh",
+		TimeoutSec: 15,
+	}, &vResp)
+	vcancel()
+	if verr != nil || vResp.ExitCode != 0 {
+		fail("Linux 远端二进制校验或烟测失败（可能架构不匹配）", fmt.Sprintf("err=%v exit=%d stderr=%s", verr, vResp.ExitCode, strings.TrimSpace(vResp.Stderr)))
+		return
+	}
+	remoteHash := strings.ToLower(strings.TrimSpace(vResp.Stdout))
+	if !strings.HasPrefix(remoteHash, strings.ToLower(expectedSHA)) {
+		fail("Linux 远端二进制 SHA-256 校验不匹配", fmt.Sprintf("本地: %s\n远端: %s", expectedSHA, remoteHash))
+		return
+	}
+
+	// Step 4: Atomic replace & detached restart.
+	s.peerUpdater.update(jobID, func(j *peerUpdateJob) {
+		j.State = "installing"
+		j.Step = 4
+		j.Percent = 88
+		j.Message = "校验通过，正在原子替换二进制并平滑重启..."
+	})
+	var replaceCmd string
+	modeCode := "linux_exec"
+	modeLabel := "Linux 原子替换并重启"
+	if systemdUnit != "" {
+		modeCode = "linux_systemd"
+		modeLabel = fmt.Sprintf("Linux 原子替换 + systemd 重启 (%s)", systemdUnit)
+		replaceCmd = fmt.Sprintf(`mv -f %s %s && nohup sh -c 'sleep 1; systemctl restart %s' >/dev/null 2>&1 &`,
+			peerUpdateShellQuote(stagedPath), peerUpdateShellQuote(targetBin), peerUpdateShellQuote(systemdUnit))
+	} else {
+		replaceCmd = fmt.Sprintf(`CMDLINE=$(tr '\0' ' ' </proc/%d/cmdline 2>/dev/null); [ -n "$CMDLINE" ] || CMDLINE=%s; mv -f %s %s && nohup sh -c "sleep 1; kill %d 2>/dev/null; sleep 1; exec $CMDLINE" >/dev/null 2>&1 &`,
+			oldPID, peerUpdateShellQuote(targetBin), peerUpdateShellQuote(stagedPath), peerUpdateShellQuote(targetBin), oldPID)
+	}
+	rctx, rcancel := context.WithTimeout(context.Background(), 12*time.Second)
+	var rResp protocol.ExecResponse
+	_, rerr := client.Call(rctx, target, protocol.MethodExec, protocol.ExecRequest{
+		Command:    replaceCmd,
+		Shell:      "sh",
+		TimeoutSec: 10,
+	}, &rResp)
+	rcancel()
+	if rerr != nil && !strings.Contains(strings.ToLower(rerr.Error()), "closed") {
+		fail("替换 Linux 二进制或触发重启失败", rerr.Error())
+		return
+	}
+	s.awaitPeerReconnectWithLabels(jobID, client, target, "Linux 设备", "ELF", modeCode, modeLabel, expectedSHA, oldPID, oldStartedAt)
+}
+
+func formatPeerBytes(n int64) string {
+	if n < 1024*1024 {
+		return fmt.Sprintf("%.1f KB", float64(n)/1024.0)
+	}
+	return fmt.Sprintf("%.2f MB", float64(n)/(1024.0*1024.0))
 }

@@ -599,6 +599,10 @@ func (c *visionARQConn) ReadFrame() ([]byte, error) {
 						}
 						return ch.data, nil
 					}
+				} else if ch.flags&arqFlagFrameStart != 0 {
+					c.mu.Unlock()
+					_ = c.Close()
+					return nil, errors.New("visiontcp arq unexpected frame start flag in continuation chunk")
 				}
 
 				if len(accum)+len(ch.data) > MaxFrameBytes {
@@ -640,7 +644,10 @@ func (c *visionARQConn) ReadFrame() ([]byte, error) {
 				continue
 			}
 			if err != nil {
-				return nil, io.EOF
+				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+					return nil, io.EOF
+				}
+				return nil, err
 			}
 			return nil, net.ErrClosed
 		}

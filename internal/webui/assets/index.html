@@ -104,6 +104,12 @@
 
 <!-- Unified Responsive App Shell -->
 <div id="appShell" class="app">
+  <!-- Windows Frameless Native-Style Fluent Window Controls (top-right 46x32, VS Code / Win11 spec) -->
+  <div class="win-caption-controls" aria-label="窗口控制">
+    <button id="winBtnMin" type="button" class="win-cap-btn" title="最小化" aria-label="最小化"><span class="win-cap-glyph">&#xE921;</span></button>
+    <button id="winBtnMax" type="button" class="win-cap-btn" title="最大化" aria-label="最大化"><span id="winMaxGlyph" class="win-cap-glyph">&#xE922;</span></button>
+    <button id="winBtnClose" type="button" class="win-cap-btn win-cap-close" title="关闭" aria-label="关闭"><span class="win-cap-glyph">&#xE8BB;</span></button>
+  </div>
   <!-- Desktop Left Sidebar (dark tech textured) -->
   <aside id="sidebar" class="sidebar">
     <div class="brand">
@@ -190,23 +196,21 @@
         <div class="desktop-only topbar-target-group">
           <span class="topbar-label" data-i18n="lbl_target">目标</span>
           <strong id="selTarget" class="topbar-target">未选择设备</strong>
-          <span id="selRoute" class="pill pill-muted"></span>
-          <span id="selProto" class="pill pill-muted is-hidden"></span>
+          <button id="selRoute" type="button" class="pill pill-muted pill-btn is-hidden" title="点击复制目标虚拟 IP"></button>
         </div>
       </div>
       <div class="topbar-right">
-        <span id="topbarVipPill" class="pill pill-blue mono is-hidden" title="本机虚拟 IP"></span>
-        <button id="topbarAccountPill" type="button" class="pill pill-muted mono pill-btn is-hidden" title="点击复制账号 ID"></button>
-        <span id="transportBadge" class="pill pill-muted">Real TCP</span>
-        <span id="vpnTopPill" class="pill pill-muted" data-cap="mobile_vpn">VPN 未开启</span>
+        <button id="topbarVipPill" type="button" class="pill pill-blue mono pill-btn is-hidden" title="点击复制本机虚拟 IP"></button>
+        <button id="vpnTopPill" type="button" class="pill pill-muted pill-btn" data-cap="mobile_vpn">VPN 未开启</button>
         <span id="peerCountTopPill" class="pill pill-green narrow-only">0 台在线</span>
-        <span id="tunBadge" class="pill pill-muted desktop-only" data-cap="tun_desktop">TUN 未开</span>
-        <button id="tunTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="tun_desktop">虚拟网卡</button>
-        <span id="agentBadge" class="pill pill-muted desktop-only" data-cap="tun_desktop">Agent未开</span>
-        <button id="agentTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="tun_desktop">Agent</button>
-        <button id="dockReplayTopBtn" type="button" class="btn btn-sm desktop-only" data-cap="dock_replay" data-i18n="btn_replay_fx" title="重播 Dock 破狱动画">重播动效</button>
-        <button id="topbarThemeBtn" type="button" class="btn btn-sm btn-ghost topbar-icon-btn" title="切换外观主题">◐</button>
-        <button id="topbarLangBtn" type="button" class="btn btn-sm btn-ghost topbar-icon-btn" title="切换语言 / Language">中</button>
+        <button id="tunTopBtn" type="button" class="state-pill-btn desktop-only" data-cap="tun_desktop" title="点击开关 L3 虚拟网卡">
+          <span id="tunTopDot" class="state-pill-dot"></span>
+          <span id="tunTopLabel">虚拟网卡</span>
+        </button>
+        <button id="agentTopBtn" type="button" class="state-pill-btn desktop-only" data-cap="tun_desktop" title="点击开关本地智能出口 (SOCKS5/HTTP)">
+          <span id="agentTopDot" class="state-pill-dot"></span>
+          <span id="agentTopLabel">智能出口</span>
+        </button>
         <button id="connBtnTopNarrow" type="button" class="btn btn-sm btn-primary narrow-only desktop-profile-only">连接</button>
       </div>
     </header>
@@ -290,61 +294,47 @@
         <div id="desktopOverviewSection" class="stack-gap" data-cap="tun_desktop">
           <div class="grid-3">
             <div class="card kpi-card">
-              <div class="card-title" data-i18n="kpi_mesh_status">Mesh 网络状态</div>
+              <div class="card-head-row">
+                <div class="card-title no-margin" data-i18n="kpi_mesh_status">Mesh 网络与虚拟网卡</div>
+                <button id="btnOverviewTun" type="button" class="btn btn-xs btn-ghost">开启网卡</button>
+              </div>
               <div id="kpiConn" class="card-big">离线</div>
               <div id="kpiStatus" class="card-sub">等待连接去中心化盲中继网络</div>
             </div>
             <div class="card kpi-card">
-              <div class="card-title" data-i18n="kpi_local_agent">本地双协议 Agent (SOCKS5 / HTTP)</div>
-              <div id="kpiAgent" class="card-big">未启动</div>
+              <div class="card-head-row">
+                <div class="card-title no-margin" data-i18n="kpi_local_agent">本地智能出口 (SOCKS5 / HTTP)</div>
+                <button id="btnOverviewAgent" type="button" class="btn btn-xs btn-ghost">开启</button>
+              </div>
+              <div id="kpiAgent" class="card-big">已停止</div>
               <div class="card-sub kpi-inline-row">
-                <span><span data-i18n="lbl_address">地址</span>：<code id="agentListenCode" class="mono text-blue">127.0.0.1:10808</code></span>
+                <span><span data-i18n="lbl_address">监听</span>：<code id="agentListenCode" class="mono text-blue">127.0.0.1:10808</code></span>
                 <button id="btnCopyAgentAddr" type="button" class="btn btn-xs btn-ghost" data-i18n="btn_copy">复制</button>
               </div>
             </div>
             <div class="card kpi-card">
-              <div class="card-title" data-i18n="kpi_selected_device">当前选中设备</div>
+              <div class="card-head-row">
+                <div class="card-title no-margin" data-i18n="kpi_selected_device">当前目标设备</div>
+                <button id="btnCopyMeshHost" type="button" class="btn btn-xs btn-ghost is-hidden" data-i18n="qa_copy_mesh">复制域名</button>
+              </div>
               <div id="kpiTarget" class="card-big">—</div>
-              <div id="kpiTargetSub" class="card-sub">点击设备列表或拓扑即可切换目标</div>
-              <div id="kpiTargetProto" class="card-sub kpi-meta-row"></div>
-              <div id="kpiTargetVIP" class="card-sub kpi-meta-row"></div>
+              <div id="kpiTargetSub" class="card-sub">点击左侧设备列表或拓扑即可切换目标</div>
+              <div id="kpiTargetActions" class="kpi-quick-row is-hidden">
+                <button id="btnQuickDesktop" type="button" class="btn btn-xs btn-primary" data-cap="remote_desktop" data-i18n="act_desktop">远程桌面</button>
+                <button id="btnQuickConsole" type="button" class="btn btn-xs btn-ghost" data-i18n="act_term">终端</button>
+                <button id="btnQuickFiles" type="button" class="btn btn-xs btn-ghost" data-cap="file_transfer" data-i18n="act_files">文件传输</button>
+              </div>
             </div>
           </div>
 
           <div id="desktopExitCard" class="card">
             <div class="card-head-row">
               <div>
-                <div class="card-title" data-i18n="card_exit_title">一键切换智能 Agent 出口设备</div>
-                <div class="muted-note no-margin" data-i18n="card_exit_desc">访问 *.mesh:&lt;端口&gt; 会自动直连对应设备；其它流量走下方选中的出口设备</div>
+                <div class="card-title" data-i18n="card_exit_title">智能出口设备选择</div>
+                <div class="muted-note no-margin" data-i18n="card_exit_desc">访问 *.mesh:&lt;端口&gt; 自动直连对应设备；其余流量经下方选中的出口设备加密转发</div>
               </div>
             </div>
             <div id="exitGrid" class="exit-grid"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-title" data-i18n="card_quick_actions">快捷操作</div>
-            <div class="quick-actions-row">
-              <button id="btnQuickConsole" type="button" class="btn btn-primary" data-i18n="qa_open_term">打开当前设备终端</button>
-              <button id="btnQuickSysinfo" type="button" class="btn btn-ghost" data-i18n="qa_sysinfo">查询设备系统详情</button>
-              <button id="btnQuickChat" type="button" class="btn btn-ghost" data-i18n="qa_chat">发送端到端消息</button>
-              <button id="btnQuickDesktop" type="button" class="btn btn-ghost" data-cap="remote_desktop" data-i18n="qa_desktop">打开远程桌面</button>
-              <button id="overviewMnemonicBtn" type="button" class="btn btn-ghost" data-cap="account_session" data-i18n="qa_mnemonic">查看本机助记词</button>
-              <button id="btnCopyRouterAddr" type="button" class="btn btn-ghost" data-i18n="qa_copy_router">复制路由器地址 192.168.1.1</button>
-              <button id="btnCopyMeshHost" type="button" class="btn btn-ghost" data-i18n="qa_copy_mesh">复制 .mesh 魔法域名</button>
-            </div>
-            <div id="overviewMnemonicPanel" class="sub-panel is-hidden">
-              <div class="card-head-row">
-                <div class="sub-panel-title">本机恢复助记词（Android / iOS 手机端导入即可同步加入当前加密 Mesh）</div>
-                <button id="btnHideOverviewMnemonic" type="button" class="btn btn-sm btn-ghost">隐藏</button>
-              </div>
-              <div id="overviewMnemonicGrid" class="mnemonic-grid"></div>
-              <div class="row-actions">
-                <button id="btnCopyOverviewMnemonic" type="button" class="btn btn-primary btn-sm">复制全部助记词</button>
-                <button id="btnCopyOverviewAccountId" type="button" class="btn btn-sm btn-ghost">复制 05... 账号 ID</button>
-                <span class="muted-note no-margin">切勿截图外泄，导入手机端后即可互通电脑、路由与云主机</span>
-              </div>
-            </div>
-            <pre id="sysinfoBox" class="mono-box is-hidden"></pre>
           </div>
         </div>
       </section>
@@ -360,8 +350,7 @@
           </div>
           <div class="topo-controls">
             <div class="topo-legend">
-              <span class="topo-legend-item"><span class="topo-swatch swatch-vision"></span>Real TCP</span>
-              <span class="topo-legend-item"><span class="topo-swatch swatch-tcp"></span>Real TCP</span>
+              <span class="topo-legend-item"><span class="topo-swatch swatch-tcp"></span><span data-i18n="topo_legend_direct">直连 P2P</span></span>
               <span class="topo-legend-item"><span class="topo-swatch swatch-rtc"></span>WebRTC</span>
               <span class="topo-legend-item"><span class="topo-swatch swatch-relay"></span><span data-i18n="topo_legend_relay">多跳中继</span></span>
             </div>
@@ -374,8 +363,8 @@
           </div>
         </div>
 
-        <!-- Mobile 5G Bootstrap Seeds Card -->
-        <div id="bootstrapSeedsCard" class="card" data-cap="bootstrap_seeds">
+        <!-- Mobile 5G Bootstrap Seeds Card (only shown when no peers are online yet) -->
+        <div id="bootstrapSeedsCard" class="card is-hidden" data-cap="bootstrap_seeds">
           <div class="card-head-row">
             <div class="card-title no-margin">5G / 公网直连引导地址</div>
             <span class="pill pill-blue">免 UDP DHT</span>
@@ -386,21 +375,6 @@
           <div class="inline-form-row">
             <input id="bootstrapAddrInput" class="input input-mono" placeholder="例如 203.0.113.10:9528" />
             <button id="btnSaveBootstrap" type="button" class="btn btn-primary btn-sm">保存并直连</button>
-          </div>
-        </div>
-
-        <!-- Mobile Local Termux Quick Card -->
-        <div id="termuxQuickCard" class="card" data-cap="termux_wizard">
-          <div class="card-head-row">
-            <div class="card-title no-margin">本机终端 · Termux Shell</div>
-            <span id="termuxQuickBadge" class="pill pill-amber">检测中</span>
-          </div>
-          <p id="termuxQuickDesc" class="muted-note">
-            桌面端远程终端接入本手机或手机本地打开终端时，将优先直连本机 Termux（127.0.0.1:8022）。
-          </p>
-          <div class="row-actions">
-            <button id="btnOpenLocalTerm" type="button" class="btn btn-primary btn-sm flex-1">打开本机终端</button>
-            <button id="btnOpenTermuxSetup" type="button" class="btn btn-ghost btn-sm flex-1">Termux 直连配置</button>
           </div>
         </div>
 
@@ -454,6 +428,10 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
                 <span>重连</span>
               </button>
+              <button id="btnSelectPTY" type="button" class="term-tool-btn" title="进入自由选字复制模式（触屏可长按终端文字）">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                <span>选字</span>
+              </button>
               <button id="btnClearPTY" type="button" class="term-tool-btn" title="清屏 (Ctrl+L)">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
                 <span>清屏</span>
@@ -463,6 +441,20 @@
 
           <div class="term-stage">
             <div id="xtermHost" class="xterm-host"></div>
+            <div id="termSelectOverlay" class="term-select-overlay is-hidden" aria-hidden="true">
+              <div class="term-select-bar">
+                <span id="termSelectHint" class="term-select-hint">拖动选区复制终端文字</span>
+                <div class="term-select-actions">
+                  <button id="btnTermCopySel" type="button" class="term-select-btn is-primary">复制选中</button>
+                  <button id="btnTermCopyScreen" type="button" class="term-select-btn">复制当前屏</button>
+                  <button id="btnTermSelectAll" type="button" class="term-select-btn">全选</button>
+                  <button id="btnTermExitSelect" type="button" class="term-select-btn">完成</button>
+                </div>
+              </div>
+              <div id="termSelectScroll" class="term-select-scroll">
+                <pre id="termSelectPre" class="term-select-pre"></pre>
+              </div>
+            </div>
             <div id="termEmptyOverlay" class="term-empty-overlay">
               <div class="term-empty-card">
                 <div class="term-empty-ico" aria-hidden="true">
@@ -475,8 +467,10 @@
             </div>
           </div>
 
-          <!-- Touch Shortcut Keybar (shown ONLY on mobile / narrow touch viewports) -->
+          <!-- Touch Shortcut Keybar (shown on mobile / touch / narrow viewports) -->
           <div id="termTouchKeys" class="term-keys">
+            <button id="btnTouchSelectPTY" type="button" class="term-key-btn term-key-accent" data-action="select">选字</button>
+            <button type="button" class="term-key-btn" data-action="copy">复制</button>
             <button type="button" class="term-key-btn" data-ctrl="esc">Esc</button>
             <button type="button" class="term-key-btn" data-ctrl="tab">Tab</button>
             <button type="button" class="term-key-btn" data-ctrl="ctrl+c">Ctrl+C</button>
@@ -496,7 +490,7 @@
               <span id="ptyStatusDot" class="pty-dot dead"></span>
               <span id="ptyStatusText" class="mono">未连接 · 选择设备并点击「新建终端」</span>
             </div>
-            <span class="pty-status-hint desktop-only">直接键入即可交互 · ⌘/Ctrl+C 复制或中断</span>
+            <span class="pty-status-hint desktop-only">直接键入即可交互 · ⌘/Ctrl+C 复制或中断 · 长按/选字可自由复制</span>
           </div>
         </div>
       </section>
@@ -514,10 +508,10 @@
               <strong id="desktopTargetName" class="is-hidden">未选择</strong>
               <select id="desktopTargetSelect" class="input input-compact" aria-label="目标设备"></select>
               <select id="desktopFPS" class="input input-compact">
-                <option value="10">10 FPS</option>
-                <option value="15" selected>15 FPS</option>
-                <option value="20">20 FPS</option>
+                <option value="15">15 FPS</option>
                 <option value="30">30 FPS</option>
+                <option value="60" selected>60 FPS</option>
+                <option value="120">120 FPS</option>
               </select>
               <select id="desktopQuality" class="input input-compact">
                 <option value="72" selected>自动 (72)</option>
@@ -528,9 +522,9 @@
               </select>
               <select id="desktopMaxWidth" class="input input-compact">
                 <option value="2560">原始 (2560)</option>
-                <option value="1920">1920px</option>
+                <option value="1920" selected>1920px</option>
                 <option value="1440">1440px</option>
-                <option value="1280" selected>1280px</option>
+                <option value="1280">1280px</option>
                 <option value="960">960px</option>
               </select>
             </div>
@@ -538,7 +532,6 @@
               <button id="desktopToggleBtn" type="button" class="btn btn-sm btn-primary" data-i18n="btn_start_control">开始控制</button>
               <button id="desktopViewOnlyBtn" type="button" class="btn btn-sm btn-ghost" data-i18n="btn_view_only">只看模式</button>
               <button id="desktopOpenFilesBtn" type="button" class="btn btn-sm btn-ghost" data-i18n="btn_file_transfer">文件传输</button>
-              <button id="desktopFullscreenBtn" type="button" class="btn btn-sm btn-ghost" data-i18n="btn_fullscreen">全屏</button>
             </div>
           </div>
           <div class="uu-hub-meta">
@@ -548,6 +541,10 @@
               <span class="pill pill-muted mono">Ctrl+Alt+G 网络 HUD</span>
               <span class="pill pill-muted mono">Ctrl+Alt+F 文件传输</span>
             </div>
+          </div>
+          <div id="macDesktopPermBanner" class="uu-hub-meta is-hidden">
+            <span id="macDesktopPermHint" class="muted-note no-margin"></span>
+            <button id="btnGrantMacDesktopPerm" type="button" class="btn btn-sm btn-primary">授权远程 Mac 桌面权限</button>
           </div>
           <div id="desktopLauncherGrid" class="device-cards-grid uu-launcher-grid"></div>
           <div id="desktopStage" class="desktop-stage uu-inline-stage is-hidden">
@@ -749,12 +746,11 @@
           </div>
         </div>
 
-        <!-- Desktop Advanced Service & Dock Card -->
+        <!-- Desktop Privileged Background Service Card -->
         <div id="advancedDesktopCard" class="card is-hidden" data-cap="daemon_service">
-          <div class="card-title">高级设置与桌面外观</div>
-          <p class="muted-note">管理桌面外观动效与系统后台虚拟网卡服务（开启 L3 虚拟网卡免重复提权）。</p>
+          <div class="card-title">系统后台虚拟网卡服务</div>
+          <p class="muted-note">一次授权安装系统级守护服务后，普通用户界面即可免重复输入密码随时开关 L3 虚拟网卡。</p>
           <div class="row-actions">
-            <button id="replayDockBtn" type="button" class="btn btn-ghost is-hidden" data-cap="dock_replay">重播 Dock 破狱动画</button>
             <button id="installDaemonSettingsBtn" type="button" class="btn btn-primary is-hidden">一次授权后台服务</button>
             <button id="uninstallDaemonBtn" type="button" class="btn btn-danger is-hidden">卸载系统后台服务</button>
           </div>
@@ -835,20 +831,26 @@
 <div id="deviceToolSheet" class="modal-backdrop">
   <div class="sheet sheet-scrollable">
     <div class="sheet-handle"></div>
-    <div id="toolSheetTitle" class="sheet-title">设备管理</div>
-    <div id="toolSheetMeta" class="mono muted-note no-margin"></div>
+    <div class="card-head-row">
+      <div>
+        <div id="toolSheetTitle" class="sheet-title no-margin">设备工具箱</div>
+        <div id="toolSheetMeta" class="mono muted-note no-margin"></div>
+      </div>
+      <button id="btnToolClose" type="button" class="icon-btn" aria-label="关闭">×</button>
+    </div>
     <div id="toolSheetBadges" class="topo-detail-badges"></div>
-    <div class="row-actions wrap">
-      <button id="btnToolDesktop" type="button" class="btn btn-primary btn-sm flex-1" data-cap="remote_desktop">远程桌面</button>
-      <button id="btnToolViewOnly" type="button" class="btn btn-ghost btn-sm flex-1" data-cap="remote_desktop">只看模式</button>
-      <button id="btnToolFiles" type="button" class="btn btn-ghost btn-sm flex-1" data-cap="file_transfer">文件传输</button>
-      <button id="btnToolTerminal" type="button" class="btn btn-ghost btn-sm flex-1">交互式终端</button>
-      <button id="btnToolChat" type="button" class="btn btn-ghost btn-sm flex-1">加密聊天</button>
-      <button id="btnToolPeerUpdate" type="button" class="btn btn-ghost btn-sm flex-1">更新最新版本</button>
-      <button id="btnToolSysinfo" type="button" class="btn btn-ghost btn-sm flex-1">系统详情</button>
+    <div class="tool-sheet-grid">
+      <button id="btnToolSpeedtest" type="button" class="btn btn-primary btn-sm">设备测速</button>
+      <button id="btnToolPeerUpdate" type="button" class="btn btn-ghost btn-sm">更新最新版本</button>
+      <button id="btnToolSysinfo" type="button" class="btn btn-ghost btn-sm">系统详情</button>
+      <button id="btnToolChat" type="button" class="btn btn-ghost btn-sm" data-cap="chat">加密聊天</button>
+      <button id="btnToolViewOnly" type="button" class="btn btn-ghost btn-sm" data-cap="remote_desktop">只看远控</button>
+      <button id="btnToolDesktop" type="button" class="btn btn-ghost btn-sm" data-cap="remote_desktop">远程桌面</button>
+      <button id="btnToolFiles" type="button" class="btn btn-ghost btn-sm" data-cap="file_transfer">文件传输</button>
+      <button id="btnToolTerminal" type="button" class="btn btn-ghost btn-sm">交互式终端</button>
     </div>
     <div class="inline-form-row">
-      <input id="toolExecCmd" class="input input-mono" placeholder="远程命令，例如 uptime" />
+      <input id="toolExecCmd" class="input input-mono" placeholder="单次远程命令，例如 uptime / uname -a" />
       <button id="btnRunToolExec" type="button" class="btn btn-ghost btn-sm">执行</button>
     </div>
     <pre id="toolSheetOutput" class="mono-box is-hidden"></pre>
@@ -870,13 +872,13 @@
     <div class="peer-upd-pkg-card">
       <div class="peer-upd-pkg-top">
         <div class="peer-upd-pkg-info">
-          <div id="peerUpdPkgName" class="peer-upd-pkg-name">正在检测本机最新 APK...</div>
-          <div id="peerUpdPkgMeta" class="mono muted-note no-margin">自动搜索 dist/android/AetherMesh-arm64.apk</div>
+          <div id="peerUpdPkgName" class="peer-upd-pkg-name">正在检测本机最新安装包...</div>
+          <div id="peerUpdPkgMeta" class="mono muted-note no-margin">自动搜索对应平台的构建产物与桌面目录</div>
         </div>
         <div class="peer-upd-pkg-btns">
           <button id="btnPeerUpdRescan" type="button" class="btn btn-xs btn-ghost">重新检测</button>
-          <button id="btnPeerUpdPickFile" type="button" class="btn btn-xs btn-ghost">选择本地 APK</button>
-          <input id="peerUpdFileInput" type="file" accept=".apk,application/vnd.android.package-archive" class="is-hidden" />
+          <button id="btnPeerUpdPickFile" type="button" class="btn btn-xs btn-ghost">选择本地安装包</button>
+          <input id="peerUpdFileInput" type="file" accept=".apk,.exe" class="is-hidden" />
         </div>
       </div>
       <div id="peerUpdPkgPath" class="mono peer-upd-pkg-path is-hidden"></div>
@@ -899,13 +901,86 @@
       <pre id="peerUpdDetail" class="mono-box peer-upd-detail is-hidden"></pre>
     </div>
 
-    <div class="peer-upd-note">
-      通过现有端到端加密 Mesh 隧道直接传输并校验 SHA-256；已 Root 的 Android 手机将自动静默覆盖安装并拉起新版 App，未 Root 设备将自动把安装包保存到手机目录。
+    <div id="peerUpdNote" class="peer-upd-note">
+      通过现有端到端加密 Mesh 隧道直接传输并校验 SHA-256，按目标系统自动完成覆盖安装与重连验证。
     </div>
 
     <div class="row-actions peer-upd-actions">
       <button id="btnPeerUpdClose" type="button" class="btn btn-ghost">关闭</button>
       <button id="btnPeerUpdStart" type="button" class="btn btn-primary flex-1">一键推送并更新</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal Sheet: Node-to-Node Zero-Disk Speedtest -->
+<div id="peerSpeedtestSheet" class="modal-backdrop">
+  <div class="sheet sheet-scrollable peer-speedtest-sheet">
+    <div class="sheet-handle"></div>
+    <div class="peer-upd-head">
+      <div>
+        <div class="sheet-title no-margin">设备间加密隧道测速</div>
+        <div id="peerSpdTargetLine" class="mono muted-note no-margin">目标设备：未选择</div>
+      </div>
+      <span id="peerSpdLinkPill" class="pill pill-blue">准备就绪</span>
+    </div>
+
+    <div class="spd-controls">
+      <div class="seg-group" id="peerSpdDurationGroup">
+        <button type="button" class="btn btn-xs btn-ghost" data-spd-dur="3">快速 3s</button>
+        <button type="button" class="btn btn-xs btn-primary" data-spd-dur="5">标准 5s</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-spd-dur="10">长压 10s</button>
+      </div>
+      <div class="seg-group" id="peerSpdStreamsGroup">
+        <button type="button" class="btn btn-xs btn-ghost" data-spd-streams="2">2 流</button>
+        <button type="button" class="btn btn-xs btn-primary" data-spd-streams="4">4 流</button>
+        <button type="button" class="btn btn-xs btn-ghost" data-spd-streams="8">8 流</button>
+      </div>
+    </div>
+
+    <div class="spd-grid">
+      <div id="spdCardPing" class="spd-metric-card">
+        <div class="spd-metric-label">延迟 RTT / 抖动</div>
+        <div id="spdValPing" class="spd-metric-val">-- ms</div>
+        <div id="spdSubPing" class="mono spd-metric-sub">最小 -- / 最大 --</div>
+      </div>
+      <div id="spdCardSingleDL" class="spd-metric-card">
+        <div class="spd-metric-label">单流下载 (1 Stream)</div>
+        <div id="spdValSingleDL" class="spd-metric-val accent">-- Mbps</div>
+        <div id="spdSubSingleDL" class="mono spd-metric-sub">-- MB/s · 0 MB</div>
+      </div>
+      <div id="spdCardMultiDL" class="spd-metric-card">
+        <div class="spd-metric-label">多流并发下载</div>
+        <div id="spdValMultiDL" class="spd-metric-val green">-- Mbps</div>
+        <div id="spdSubMultiDL" class="mono spd-metric-sub">-- MB/s · 0 MB</div>
+      </div>
+      <div id="spdCardMultiUL" class="spd-metric-card">
+        <div class="spd-metric-label">多流并发上传（对端实收）</div>
+        <div id="spdValMultiUL" class="spd-metric-val">-- Mbps</div>
+        <div id="spdSubMultiUL" class="mono spd-metric-sub">-- MB/s · 0 MB</div>
+      </div>
+    </div>
+
+    <div id="peerSpdProgressWrap" class="peer-upd-progress">
+      <div class="peer-upd-steps">
+        <span id="peerSpdStep1" class="peer-upd-step">1. 延迟探测</span>
+        <span id="peerSpdStep2" class="peer-upd-step">2. 单流下载</span>
+        <span id="peerSpdStep3" class="peer-upd-step">3. 并发下载</span>
+        <span id="peerSpdStep4" class="peer-upd-step">4. 并发上传</span>
+      </div>
+      <div class="peer-upd-bar-track">
+        <div id="peerSpdBarFill" class="peer-upd-bar-fill" style="width:0%"></div>
+      </div>
+      <div class="peer-upd-stats">
+        <span id="peerSpdMsg" class="peer-upd-msg">点击下方开始测速（零磁盘读写、不额外开端口）</span>
+        <span id="peerSpdMetrics" class="mono muted-note">0%</span>
+      </div>
+    </div>
+
+    <div id="peerSpdMetaLine" class="mono spd-meta-line is-hidden"></div>
+
+    <div class="row-actions peer-upd-actions">
+      <button id="btnPeerSpdClose" type="button" class="btn btn-ghost">关闭</button>
+      <button id="btnPeerSpdStart" type="button" class="btn btn-primary flex-1">开始测速</button>
     </div>
   </div>
 </div>
@@ -956,6 +1031,7 @@
     <button id="uuMiniClearAnnotBtn" type="button" class="uu-mini-btn is-hidden">清除批注</button>
     <button id="uuMiniExitAnnotBtn" type="button" class="uu-mini-btn uu-mini-accent is-hidden">退出画笔</button>
     <button id="uuMiniResetZoomBtn" type="button" class="uu-mini-btn is-hidden">重置缩放</button>
+    <button id="uuMiniPointerLockBtn" type="button" class="uu-mini-btn">锁鼠标</button>
     <button id="uuMiniKeyBtn" type="button" class="uu-mini-btn">键盘</button>
     <button id="uuMiniFilesBtn" type="button" class="uu-mini-btn">文件</button>
     <button id="uuQuickFsBtn" type="button" class="uu-mini-btn">全屏</button>
@@ -1006,10 +1082,10 @@
       <div class="uu-ctrl-sec">
         <div id="uuLblFps" class="uu-ctrl-lbl">帧率上限</div>
         <div id="uuFpsGroup" class="uu-opt-grid">
-          <button type="button" class="uu-opt-btn" data-fps="10">10 FPS</button>
-          <button type="button" class="uu-opt-btn active" data-fps="15">15 FPS</button>
-          <button type="button" class="uu-opt-btn" data-fps="20">20 FPS</button>
+          <button type="button" class="uu-opt-btn" data-fps="15">15 FPS</button>
           <button type="button" class="uu-opt-btn" data-fps="30">30 FPS</button>
+          <button type="button" class="uu-opt-btn active" data-fps="60">60 FPS</button>
+          <button type="button" class="uu-opt-btn" data-fps="120">120 FPS</button>
         </div>
       </div>
 

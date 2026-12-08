@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/cipher"
@@ -382,6 +383,7 @@ func (p *TCPPuncher) Punch(ctx context.Context, isClient bool, sessionKey []byte
 // authentication guarantees as UDP-punch and VisionTCP-punch links.
 type encryptedStreamFrameConn struct {
 	conn          net.Conn
+	br            *bufio.Reader
 	transportName string
 
 	sendAEAD   cipher.AEAD
@@ -408,6 +410,9 @@ func WrapEncryptedStreamFrameConn(conn net.Conn, sessionKey []byte, isClient boo
 	if conn == nil {
 		return nil, errors.New("nil tcp conn")
 	}
+	if len(sessionKey) < 16 {
+		return nil, errors.New("session key must be at least 16 bytes")
+	}
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
@@ -426,6 +431,7 @@ func WrapEncryptedStreamFrameConn(conn net.Conn, sessionKey []byte, isClient boo
 	}
 	fc := &encryptedStreamFrameConn{
 		conn:          conn,
+		br:            bufio.NewReaderSize(conn, tcpReaderBufBytes),
 		transportName: transportName,
 	}
 	if _, err := rand.Read(fc.sendPrefix[:]); err != nil {
@@ -456,10 +462,17 @@ func upgradeAndVerifyTCPPunch(ctx context.Context, raw net.Conn, sessionKey []by
 	}
 	_ = raw.SetDeadline(deadline)
 
-	stop := context.AfterFunc(ctx, func() {
-		_ = raw.Close()
-	})
-	defer stop()
+	var stop func() bool
+	if ctx != nil {
+		stop = context.AfterFunc(ctx, func() {
+			_ = raw.Close()
+		})
+		defer func() {
+			if stop != nil {
+				stop()
+			}
+		}()
+	}
 
 	sendMagic := tcpPunchMagicClient
 	wantMagic := tcpPunchMagicServer
@@ -484,6 +497,11 @@ func upgradeAndVerifyTCPPunch(ctx context.Context, raw net.Conn, sessionKey []by
 	if !bytes.Equal(got, []byte(wantMagic)) {
 		return nil, errors.New("tcp punch auth magic mismatch")
 	}
+	if stop != nil && !stop() {
+		_ = raw.Close()
+		return nil, ctx.Err()
+	}
+	stop = nil
 	_ = raw.SetDeadline(time.Time{})
 	return fc, nil
 }
@@ -511,7 +529,7 @@ func (c *encryptedStreamFrameConn) ReadFrame() ([]byte, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	raw, err := readLenFrame(c.conn)
+	raw, err := readLenFrame(c.br)
 	if err != nil {
 		return nil, err
 	}

@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-func capturePlatformScreen(maxWidth, quality int, showCursor bool) ([]byte, int, int, error) {
+func captureScreencaptureCLI(maxWidth, quality int, showCursor bool) ([]byte, int, int, error) {
 	var (
 		dir string
 		err error
@@ -41,6 +41,9 @@ func capturePlatformScreen(maxWidth, quality int, showCursor bool) ([]byte, int,
 	cmd := consoleCmd("screencapture", args...)
 	if out, runErr := cmd.CombinedOutput(); runErr != nil {
 		msg := strings.TrimSpace(string(out))
+		if strings.Contains(strings.ToLower(msg), "could not create image from display") {
+			return nil, 0, 0, fmt.Errorf("macOS 无法采集屏幕画面（请确认在「系统设置 → 隐私与安全性 → 录屏与系统录音」已授权 AetherMesh 且显示器未处于锁定/无头状态）：%s", msg)
+		}
 		if msg != "" {
 			return nil, 0, 0, fmt.Errorf("screencapture failed: %w: %s", runErr, msg)
 		}

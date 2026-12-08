@@ -179,6 +179,11 @@ func ServeLocalSocket(ctx context.Context, node *Node, sockPath string) error {
 		}
 		defer conn.Close()
 		defer remote.Close()
+		stopHijack := context.AfterFunc(ctx, func() {
+			_ = conn.Close()
+			_ = remote.Close()
+		})
+		defer stopHijack()
 		_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\n\r\n")
 		_ = brw.Flush()
 
@@ -525,6 +530,10 @@ func (c *LocalClient) OpenShell(
 		return 1, err
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+	done := make(chan struct{})
+	defer close(done)
 
 	var writeMu sync.Mutex
 	sendFrame := func(f ptyWireFrame) error {
@@ -556,8 +565,16 @@ func (c *LocalClient) OpenShell(
 
 	if resizeCh != nil {
 		go func() {
-			for sz := range resizeCh {
-				_ = sendFrame(ptyWireFrame{Type: "resize", Cols: sz[0], Rows: sz[1]})
+			for {
+				select {
+				case <-done:
+					return
+				case sz, ok := <-resizeCh:
+					if !ok {
+						return
+					}
+					_ = sendFrame(ptyWireFrame{Type: "resize", Cols: sz[0], Rows: sz[1]})
+				}
 			}
 		}()
 	}
@@ -583,7 +600,6 @@ func (c *LocalClient) OpenShell(
 	}
 	return 0, scanner.Err()
 }
-
 
 // ChatHistory returns recent E2E encrypted chat messages from the local Mesh daemon.
 func (c *LocalClient) ChatHistory(ctx context.Context) ([]protocol.ChatMessage, error) {

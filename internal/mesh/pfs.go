@@ -21,12 +21,12 @@ import (
 
 const (
 	pfsRekeyMaxAge      = 15 * time.Minute
-	pfsRekeyMaxBytes    = 256 * 1024 * 1024
+	pfsRekeyMaxBytes    = 1024 * 1024 * 1024
 	pfsRekeyMinInterval = 5 * time.Second
 	pfsPrevGracePeriod  = 30 * time.Second
 	pfsHalfOpenTTL      = 30 * time.Second
-	pfsMaxPendingInits  = 4
-	pfsMaxHalfOpens     = 4
+	pfsMaxPendingInits  = 8
+	pfsMaxHalfOpens     = 8
 
 	pfsInitSigDomain    = "aethermesh-pfs-init"
 	pfsRespFinSigDomain = "aethermesh-pfs-resp-fin"
@@ -48,8 +48,8 @@ type rekeyPayload struct {
 const (
 	// pfsReplayWindowWords is 2x the active window's word span (power of 2) so
 	// advancing the RFC 6479 ring bitmap never clears a word still holding live bits.
-	pfsReplayWindowWords = 64
-	pfsReplayWindowSize  = 2048 // 2048-packet RFC 6479 sliding anti-replay window
+	pfsReplayWindowWords = 128
+	pfsReplayWindowSize  = 4096 // 4096-packet RFC 6479 sliding anti-replay window for 8-socket trans-oceanic pools
 )
 
 type pfsSlot struct {
@@ -305,7 +305,9 @@ func (m *pfsManager) needsRekey(peerID string) bool {
 	if st == nil || st.current == nil {
 		return true
 	}
-	return time.Since(st.current.createdAt) >= pfsRekeyMaxAge || st.current.txBytes >= pfsRekeyMaxBytes
+	return time.Since(st.current.createdAt) >= pfsRekeyMaxAge ||
+		st.current.txBytes >= pfsRekeyMaxBytes ||
+		st.current.txCounter >= (1<<28)
 }
 
 func (m *pfsManager) currentKeyID(peerID string) string {
@@ -441,7 +443,7 @@ func (m *pfsManager) handleInit(peerID string, staticKey []byte, expectedPeerPub
 	now := time.Now()
 	st := m.peerStateLocked(peerID)
 	st.pruneLocked(now)
-	if m.selfID < peerID && (st.hasRecentPendingInitLocked(now, pfsRekeyMinInterval) || (st.current != nil && st.current.initiatedBySelf && now.Sub(st.current.createdAt) < pfsRekeyMinInterval)) {
+	if m.selfID < peerID && st.hasRecentPendingInitLocked(now, 2*time.Second) {
 		m.mu.Unlock()
 		return rekeyPayload{}, errors.New("simultaneous pfs init tie-break: local init wins")
 	}
@@ -632,7 +634,10 @@ func (m *pfsManager) handleResp(peerID string, staticKey []byte, expectedPeerPub
 
 	m.mu.Lock()
 	st = m.peerStateLocked(peerID)
-	st.clearPendingInitsLocked()
+	if p, ok := st.pendingInits[resp.KeyID]; ok {
+		p.wipe()
+		delete(st.pendingInits, resp.KeyID)
+	}
 	m.installSlotLocked(st, slot)
 	m.mu.Unlock()
 
@@ -691,7 +696,9 @@ func (m *pfsManager) handleFin(peerID string, expectedPeerPub ed25519.PublicKey,
 
 	slot := ho.slot
 	ho.slot = nil
-	st.clearHalfOpensLocked()
+	delete(st.halfOpens, fin.KeyID)
+	ho.wipe()
+	st.clearPendingInitsLocked()
 	m.installSlotLocked(st, slot)
 	return nil
 }
@@ -722,6 +729,10 @@ func (m *pfsManager) sealBinaryWithPrefix(
 		return "", nil, false
 	}
 	slot := st.current
+	if slot.txCounter >= (1 << 32) {
+		m.mu.Unlock()
+		return "", nil, false
+	}
 	aead, err := slot.ensureTXAEADLocked()
 	if err != nil {
 		m.mu.Unlock()
@@ -807,14 +818,18 @@ func (m *pfsManager) openBinary(peerID, keyID, aad string, raw []byte) ([]byte, 
 	}
 
 	m.mu.Lock()
-	// Re-check and commit replay window only after AEAD authentication succeeds.
-	if st.current == slot || st.prev == slot {
-		if !slot.checkReplayWindow(seq) {
-			m.mu.Unlock()
-			return nil, errors.New("pfs duplicate sequence")
-		}
-		slot.acceptReplayWindow(seq)
+	// Re-check that the peer/slot were not wiped or evicted while aead.Open ran unlocked,
+	// and commit the replay window only after AEAD authentication succeeds.
+	curSt := m.peers[peerID]
+	if curSt == nil || (curSt.current != slot && curSt.prev != slot) || len(slot.rxKey) == 0 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: %q", errUnknownPFSKey, keyID)
 	}
+	if !slot.checkReplayWindow(seq) {
+		m.mu.Unlock()
+		return nil, errors.New("pfs duplicate sequence")
+	}
+	slot.acceptReplayWindow(seq)
 	m.mu.Unlock()
 	return plain, nil
 }

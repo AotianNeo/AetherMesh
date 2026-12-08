@@ -210,11 +210,16 @@ func exchangeRouteIDStealthMulti(
 	if len(linkKeys) == 0 {
 		return "", errors.New("no stealth link keys configured")
 	}
+	var stop func() bool
 	if ctx != nil {
-		stop := context.AfterFunc(ctx, func() {
+		stop = context.AfterFunc(ctx, func() {
 			_ = conn.Close()
 		})
-		defer stop()
+		defer func() {
+			if stop != nil {
+				stop()
+			}
+		}()
 	}
 
 	peerFrame, err := conn.ReadFrame()
@@ -262,6 +267,11 @@ func exchangeRouteIDStealthMulti(
 		}
 		return "", err
 	}
+	if stop != nil && !stop() {
+		_ = conn.Close()
+		return "", ctx.Err()
+	}
+	stop = nil
 	return remoteID, nil
 }
 
@@ -275,11 +285,16 @@ func exchangeRouteIDStealth(
 	isServer bool,
 	replay *nonceReplayCache,
 ) (string, error) {
+	var stop func() bool
 	if ctx != nil {
-		stop := context.AfterFunc(ctx, func() {
+		stop = context.AfterFunc(ctx, func() {
 			_ = conn.Close()
 		})
-		defer stop()
+		defer func() {
+			if stop != nil {
+				stop()
+			}
+		}()
 	}
 
 	now := time.Now().UTC()
@@ -307,6 +322,11 @@ func exchangeRouteIDStealth(
 			}
 			return "", err
 		}
+		if stop != nil && !stop() {
+			_ = conn.Close()
+			return "", ctx.Err()
+		}
+		stop = nil
 		return remoteID, nil
 	}
 
@@ -327,5 +347,14 @@ func exchangeRouteIDStealth(
 		}
 		return "", err
 	}
-	return parseStealthHelloFrame(peerFrame, linkKey, now, replay)
+	remoteID, err := parseStealthHelloFrame(peerFrame, linkKey, now, replay)
+	if err != nil {
+		return "", err
+	}
+	if stop != nil && !stop() {
+		_ = conn.Close()
+		return "", ctx.Err()
+	}
+	stop = nil
+	return remoteID, nil
 }

@@ -74,7 +74,12 @@ func (r *ReorderBuffer) Push(seq uint64, data []byte) ([][]byte, error) {
 		if len(data) == 0 {
 			return nil, nil
 		}
-		return [][]byte{data}, nil
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		return [][]byte{cp}, nil
+	}
+	if r.hasFinal && r.finalSeq > 0 && seq > r.finalSeq {
+		return nil, fmt.Errorf("tcp reorder seq %d exceeds final seq %d", seq, r.finalSeq)
 	}
 	// Silently ignore replayed duplicates that were already delivered in-order.
 	if seq < r.nextExpected {

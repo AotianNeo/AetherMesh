@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const relayFlowIdleTTL = 30 * time.Second
+const (
+	relayFlowIdleTTL            = 30 * time.Second
+	defaultMaxTrackedRelayFlows = 16384
+)
 
 type tokenBucket struct {
 	rate  float64 // bytes/sec
@@ -55,6 +58,10 @@ func (tb *tokenBucket) ReserveAt(n int, now time.Time) time.Duration {
 	tb.tok -= float64(n)
 	if tb.tok >= 0 {
 		return 0
+	}
+	minDebt := -2.0 * tb.rate
+	if tb.tok < minDebt {
+		tb.tok = minDebt
 	}
 	waitSec := (-tb.tok) / tb.rate
 	if waitSec > 2.0 {
@@ -163,6 +170,11 @@ func (rq *relayQuotaManager) AllowAndReserve(flowKey string, packetBytes int, ex
 	if !exists {
 		if rq.maxStreams > 0 && len(rq.flows) >= rq.maxStreams {
 			return false, 0
+		}
+		if rq.maxStreams <= 0 && len(rq.flows) >= defaultMaxTrackedRelayFlows && rq.head != nil {
+			victim := rq.head
+			rq.removeLocked(victim)
+			delete(rq.flows, victim.key)
 		}
 		st = &relayFlowState{
 			key:      flowKey,

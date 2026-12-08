@@ -26,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/config"
 	"aethermesh/internal/desktop"
 	"aethermesh/internal/executor"
@@ -36,10 +35,11 @@ import (
 	"aethermesh/internal/signal"
 	"aethermesh/internal/transport"
 	"aethermesh/internal/tunnel"
+	"github.com/google/uuid"
 )
 
 const (
-	meshTCPReadBufBytes = 32 * 1024
+	meshTCPReadBufBytes = 64 * 1024
 )
 
 var (
@@ -66,6 +66,9 @@ type neighborLink struct {
 	localHost       string
 	outboundTCPAddr string
 	binaryDataV1    bool
+	rttMS           int // EWMA direct link RTT in ms (0 = unmeasured)
+	rttSamples      int
+	rttUpdatedAt    time.Time
 }
 
 func (l *neighborLink) activeTunnels() []*p2p.Tunnel {
@@ -96,15 +99,22 @@ type peerRecord struct {
 	directAddrs     []string
 	visionTCPPort   int
 	neighbors       []string
+	neighborRTTs    map[string]int
 	lastSeen        time.Time
 	directUpdatedAt time.Time
 	binaryDataV1    bool
+	maxTCPPool      int
 }
 
 type rpcDedupEntry struct {
 	done      chan struct{}
 	resp      protocol.Envelope
 	createdAt time.Time
+}
+
+type pendingCall struct {
+	dstRouteID string
+	ch         chan Packet
 }
 
 // Node is a full peer in the AetherMesh Mesh network.
@@ -117,6 +127,7 @@ type Node struct {
 	realNodeID string
 	identity   *DeviceIdentity
 	e2eKey     []byte
+	trustMu    sync.RWMutex
 	trustedE2E []trustedKeyEntry
 	ice        p2p.ICEOptions
 	engine     *executor.Engine
@@ -126,55 +137,56 @@ type Node struct {
 	sigCh      signal.Channel
 	signalDone chan struct{}
 
-	mu          sync.RWMutex
-	neighbors   map[string]*neighborLink
-	peers       map[string]*peerRecord
-	realToRoute map[string]string
-	routeToReal map[string]string
-	dialing     map[string]chan struct{}
-	pendingSess map[string]*p2p.HostSession
-	pendingCand map[string][]string
+	mu            sync.RWMutex
+	neighbors     map[string]*neighborLink
+	peers         map[string]*peerRecord
+	realToRoute   map[string]string
+	routeToReal   map[string]string
+	dialing       map[string]chan struct{}
+	pendingSess   map[string]*p2p.HostSession
+	pendingCand   map[string][]string
 	seenOffers    map[string]time.Time
 	lastEcho      map[string]time.Time
 	reverseDialAt map[string]time.Time
 
-	callMu   sync.Mutex
-	calls    map[string]chan Packet
-	dedupMu  sync.Mutex
-	rpcDedup map[string]*rpcDedupEntry
-	eventMu  sync.RWMutex
-	evSub    map[string]func(Packet)
-	ptySup      *executor.PTYSupervisor
-	desktopMgr  *desktop.Manager
-	desktopMu   sync.Mutex
-	desktopSubs map[string]string // subscriber routeID -> active desktop sessionID
-	tcpMu         sync.Mutex
-	tcpMgrs       map[string]*meshTCPManager // keyed by remote Src NodeID
-	clientStreams map[string]*meshTCPStream  // keyed by streamID
+	callMu           sync.Mutex
+	calls            map[string]pendingCall
+	dedupMu          sync.Mutex
+	rpcDedup         map[string]*rpcDedupEntry
+	eventMu          sync.RWMutex
+	evSub            map[string]func(Packet)
+	ptySup           *executor.PTYSupervisor
+	desktopMgr       *desktop.Manager
+	desktopMu        sync.Mutex
+	desktopSubs      map[string]string // subscriber routeID -> active desktop sessionID
+	tcpMu            sync.Mutex
+	tcpMgrs          map[string]*meshTCPManager // keyed by remote Src NodeID
+	clientStreams    map[string]*meshTCPStream  // keyed by streamID
 	tcpReplayMu      sync.Mutex
 	tcpReplaying     map[string]bool
 	tcpReplayPending map[string]bool
-	tcpResolver   *net.Resolver // optional test resolver for DNS rebinding tests
-	routeMu       sync.Mutex
-	routeNotifyCh chan struct{}
-	peerGen       map[string]uint64
-	relayCh       chan Packet
-	chatMu      sync.Mutex
-	chatMsgs    []protocol.ChatMessage
+	tcpResolver      *net.Resolver // optional test resolver for DNS rebinding tests
+	routeMu          sync.Mutex
+	routeNotifyCh    chan struct{}
+	peerGen          map[string]uint64
+	relayCh          chan Packet
+	ownRelayCh       chan Packet
+	chatMu           sync.Mutex
+	chatMsgs         []protocol.ChatMessage
 
 	// Dedicated client-side dial waiters keyed by SessionID.
 	offerWaitMu sync.Mutex
 	offerWaiter map[string]chan signal.Message
 
-	inBandMu    sync.Mutex
-	inBandSeen  map[string]time.Time
-	relaySeenMu sync.Mutex
-	relaySeen   map[string]time.Time
-	relayQuota  *relayQuotaManager
-	pfs         *pfsManager
-	pfsWaitMu   sync.Mutex
-	pfsWaiter   map[string]chan struct{}
-	ota         *otaManager
+	inBandMu           sync.Mutex
+	inBandSeen         map[string]time.Time
+	relaySeenMu        sync.Mutex
+	relaySeen          map[string]time.Time
+	relayQuota         *relayQuotaManager
+	pfs                *pfsManager
+	pfsWaitMu          sync.Mutex
+	pfsWaiter          map[string]chan struct{}
+	ota                *otaManager
 	directSrv          *transport.Server
 	natMgr             *nat.Manager
 	natMu              sync.RWMutex
@@ -183,16 +195,23 @@ type Node struct {
 	ipHandlerMu        sync.RWMutex
 	ipHandler          func(srcNode string, pkt []byte)
 	bootID             string
+	bootAt             time.Time
 	pktSeq             atomic.Uint64
+	pingSeq            atomic.Uint64
 	disableBinaryData  atomic.Bool
 	poolExpandMu       sync.Mutex
 	poolExpanding      map[string]bool
 	nextPoolEpoch      uint64
 	outboundTCPTargets map[*p2p.Tunnel]string
+	routeCache         map[string]forwardPlan
+	routeCacheAt       time.Time
 }
 
 // NewNode creates a Mesh node ready to join the network.
 func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
+	if cfg.RelayOnly {
+		cfg.CanRelay = true
+	}
 	if cfg.HideRelay {
 		cfg.CanRelay = true
 		cfg.RelayOnly = true
@@ -276,7 +295,7 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		seenOffers:         make(map[string]time.Time),
 		lastEcho:           make(map[string]time.Time),
 		reverseDialAt:      make(map[string]time.Time),
-		calls:              make(map[string]chan Packet),
+		calls:              make(map[string]pendingCall),
 		evSub:              make(map[string]func(Packet)),
 		desktopSubs:        make(map[string]string),
 		tcpMgrs:            make(map[string]*meshTCPManager),
@@ -286,6 +305,7 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		routeNotifyCh:      make(chan struct{}),
 		peerGen:            make(map[string]uint64),
 		relayCh:            make(chan Packet, meshRelayChCap),
+		ownRelayCh:         make(chan Packet, meshRelayChCap),
 		offerWaiter:        make(map[string]chan signal.Message),
 		inBandSeen:         make(map[string]time.Time),
 		relaySeen:          make(map[string]time.Time),
@@ -294,6 +314,7 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 		transportMode:      transport.NormalizeMode(cfg.TransportMode),
 		pfsWaiter:          make(map[string]chan struct{}),
 		bootID:             hex.EncodeToString(bootBytes[:]),
+		bootAt:             time.Now(),
 		poolExpanding:      make(map[string]bool),
 		outboundTCPTargets: make(map[*p2p.Tunnel]string),
 	}
@@ -320,10 +341,31 @@ func NewNode(cfg Config, ice p2p.ICEOptions) *Node {
 	return n
 }
 
+func (n *Node) trustedEntries() []trustedKeyEntry {
+	n.trustMu.RLock()
+	if len(n.trustedE2E) == 0 {
+		n.trustMu.RUnlock()
+		return nil
+	}
+	out := make([]trustedKeyEntry, len(n.trustedE2E))
+	copy(out, n.trustedE2E)
+	n.trustMu.RUnlock()
+	return out
+}
+
+func (n *Node) doneCh() <-chan struct{} {
+	if n == nil || n.ctx == nil {
+		return nil
+	}
+	return n.ctx.Done()
+}
+
 func (n *Node) hasE2E() bool {
 	if len(n.e2eKey) > 0 {
 		return true
 	}
+	n.trustMu.RLock()
+	defer n.trustMu.RUnlock()
 	for _, tk := range n.trustedE2E {
 		if tk.isPublicKey && len(tk.peerE2E) > 0 {
 			return true
@@ -361,12 +403,10 @@ func (n *Node) collectStealthLinkKeys() [][]byte {
 		keys = append(keys, k)
 	}
 	pushSecret(n.e2eKey)
-	n.mu.RLock()
-	for _, t := range n.trustedE2E {
+	for _, t := range n.trustedEntries() {
 		pushSecret(t.sessionKey)
 		pushSecret(t.peerE2E)
 	}
-	n.mu.RUnlock()
 	return keys
 }
 
@@ -402,10 +442,12 @@ func (n *Node) AddTrustedKey(rawKey, scope string) error {
 	if err != nil {
 		return err
 	}
-	n.mu.Lock()
+	n.trustMu.Lock()
 	n.trustedE2E = append(n.trustedE2E, entries...)
+	n.trustMu.Unlock()
+	n.mu.RLock()
 	srv := n.directSrv
-	n.mu.Unlock()
+	n.mu.RUnlock()
 	if srv != nil {
 		if keys := n.collectStealthLinkKeys(); len(keys) > 0 {
 			srv.SetLinkKeys(keys)
@@ -592,6 +634,7 @@ func (n *Node) Start(ctx context.Context) error {
 	go n.signalLoop()
 	go n.announceLoop()
 	go n.relayLoop()
+	go n.ownRelayLoop()
 	n.broadcastAnnounce()
 	return nil
 }
@@ -601,6 +644,7 @@ func (n *Node) Close() error {
 	if n.cancel != nil {
 		n.cancel()
 	}
+	dialTrackers.Delete(n)
 	n.mu.Lock()
 	links := make([]*neighborLink, 0, len(n.neighbors))
 	for id, l := range n.neighbors {
@@ -608,6 +652,7 @@ func (n *Node) Close() error {
 		delete(n.neighbors, id)
 	}
 	clear(n.outboundTCPTargets)
+	n.invalidateRouteCacheLocked()
 	n.mu.Unlock()
 
 	for _, l := range links {
@@ -685,6 +730,7 @@ func (n *Node) announceLoop() {
 		case <-n.ctx.Done():
 			return
 		case <-timer.C:
+			n.probeAllNeighborRTTs()
 			n.broadcastAnnounce()
 			n.broadcastTopologyToNeighbors()
 			n.probeRelayedPeersForDirectUpgrade()
@@ -756,9 +802,13 @@ func (n *Node) broadcastTopologyToNeighbors() {
 	n.mu.RLock()
 	nbrs := make([]string, 0, len(n.neighbors))
 	links := make([]*neighborLink, 0, len(n.neighbors))
+	neighborRTTs := make(map[string]int, len(n.neighbors))
 	for id, l := range n.neighbors {
 		nbrs = append(nbrs, id)
 		links = append(links, l)
+		if l != nil && l.rttMS > 0 {
+			neighborRTTs[id] = l.rttMS
+		}
 	}
 	adj := n.buildAdjacencyLocked()
 	liveSet := make(map[string]struct{}, len(n.neighbors)+4)
@@ -780,6 +830,7 @@ func (n *Node) broadcastTopologyToNeighbors() {
 	}
 
 	known := make(map[string][]string, len(liveSet))
+	knownRTTs := make(map[string]map[string]int, len(liveSet))
 	knownMeta := make(map[string]string, len(liveSet))
 	knownBinary := make(map[string]bool, len(liveSet)+1)
 	if binaryEnabled {
@@ -792,6 +843,17 @@ func (n *Node) broadcastTopologyToNeighbors() {
 		}
 		if len(rec.neighbors) > 0 {
 			known[id] = append([]string(nil), rec.neighbors...)
+		}
+		if len(rec.neighborRTTs) > 0 {
+			cp := make(map[string]int, len(rec.neighborRTTs))
+			for nb, ms := range rec.neighborRTTs {
+				if ms > 0 {
+					cp[nb] = ms
+				}
+			}
+			if len(cp) > 0 {
+				knownRTTs[id] = cp
+			}
 		}
 		if rec.encMeta != "" {
 			knownMeta[id] = rec.encMeta
@@ -810,7 +872,9 @@ func (n *Node) broadcastTopologyToNeighbors() {
 		Hidden:        n.cfg.HideRelay,
 		BinaryDataV1:  binaryEnabled,
 		MaxTCPPool:    maxTCPPoolSize,
+		NeighborRTTs:  neighborRTTs,
 		Known:         known,
+		KnownRTTs:     knownRTTs,
 		KnownMeta:     knownMeta,
 		KnownBinaryV1: knownBinary,
 	}
@@ -981,6 +1045,9 @@ func (n *Node) recordPeerMetaWithHiddenLocked(routeID, osName, archName string, 
 	if !exists {
 		rec = &peerRecord{nodeID: routeID}
 		n.peers[routeID] = rec
+	}
+	if rec.canRelay != canRelay || neighbors != nil {
+		n.invalidateRouteCacheLocked()
 	}
 	rec.canRelay = canRelay
 	if hidden {
@@ -1508,6 +1575,33 @@ func hostOfAddrStr(raw string) string {
 	return strings.Trim(raw, "[]")
 }
 
+// samePeerEgressCluster reports whether two remote hosts are identical or share the same
+// IPv4 /24 or IPv6 /64 egress cluster (common for CGNAT / multi-IP transparent proxies),
+// preventing pool expansion connections from falsely evicting each other as a network handover.
+func samePeerEgressCluster(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ipA := net.ParseIP(strings.Trim(a, "[]"))
+	ipB := net.ParseIP(strings.Trim(b, "[]"))
+	if ipA == nil || ipB == nil {
+		return false
+	}
+	if v4A, v4B := ipA.To4(), ipB.To4(); v4A != nil && v4B != nil {
+		return v4A[0] == v4B[0] && v4A[1] == v4B[1] && v4A[2] == v4B[2]
+	}
+	v6A, v6B := ipA.To16(), ipB.To16()
+	if v6A == nil || v6B == nil || ipA.To4() != nil || ipB.To4() != nil {
+		return false
+	}
+	for i := 0; i < 8; i++ {
+		if v6A[i] != v6B[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func isStaleInterfaceIP(ipStr string) bool {
 	pref := transport.PreferredPhysicalInterface()
 	if pref == "" || ipStr == "" {
@@ -1626,8 +1720,9 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 	switch {
 	case existing == nil || len(existing.activeTunnels()) == 0:
 		isNewPrimary = true
-	case existing.remoteHost != "" && newRemoteHost != "" && existing.remoteHost != newRemoteHost:
-		// Remote IP changed (e.g., Wi-Fi <-> 5G handover): immediately evict entire old-IP pool.
+	case existing.remoteHost != "" && newRemoteHost != "" && !samePeerEgressCluster(existing.remoteHost, newRemoteHost):
+		// Remote IP changed outside the same /24 (IPv4) or /64 (IPv6) egress cluster
+		// (e.g., Wi-Fi <-> 5G handover): immediately evict entire old-IP pool.
 		oldTunnels = existing.activeTunnels()
 		isNewPrimary = true
 	case isTCP && existing.tunnel != nil && existing.tunnel.ConnInfo().Transport == "tcp":
@@ -1681,6 +1776,7 @@ func (n *Node) handleInboundTransportLink(remoteID string, fc transport.FrameCon
 			localHost:  newLocalHost,
 		}
 	}
+	n.invalidateRouteCacheLocked()
 	n.mu.Unlock()
 
 	if len(oldTunnels) > 0 {
@@ -1955,6 +2051,7 @@ func (n *Node) registerNeighbor(remoteID string, t *p2p.Tunnel) {
 	} else {
 		n.peers[remoteID] = &peerRecord{nodeID: remoteID, canRelay: true, lastSeen: now, directUpdatedAt: now}
 	}
+	n.invalidateRouteCacheLocked()
 	n.mu.Unlock()
 
 	if old != nil {
@@ -1981,6 +2078,15 @@ func (n *Node) onPrimaryNeighborUp(remoteID string, t *p2p.Tunnel) {
 	go n.replayActiveTCPStreamsForPeer(remoteID)
 	go n.broadcastTopologyToNeighbors()
 	go n.broadcastAnnounce()
+	go func(rid string) {
+		n.probeNeighborRTT(rid)
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-time.After(1500 * time.Millisecond):
+			n.probeNeighborRTT(rid)
+		}
+	}(remoteID)
 	if n.hasE2E() && n.pfs != nil && !n.pfs.hasActiveSession(remoteID) {
 		if key, _ := n.sessionKeyForPeer(remoteID); len(key) > 0 {
 			go n.initiateRekey(remoteID, false)
@@ -2037,6 +2143,7 @@ func (n *Node) unregisterNeighbor(remoteID string, t *p2p.Tunnel) {
 				delete(n.neighbors, remoteID)
 				removedLast = true
 			}
+			n.invalidateRouteCacheLocked()
 		}
 	}
 	n.mu.Unlock()
@@ -2057,6 +2164,14 @@ func (n *Node) unregisterNeighbor(remoteID string, t *p2p.Tunnel) {
 	}
 }
 
+func (n *Node) targetTCPPoolSizeLocked(remoteID string) int {
+	target := maxTCPPoolSize
+	if rec := n.peers[remoteID]; rec != nil && rec.maxTCPPool > 0 && rec.maxTCPPool < target {
+		target = rec.maxTCPPool
+	}
+	return target
+}
+
 func (n *Node) topUpDirectTCPPools() {
 	if n.ctx == nil || n.ctx.Err() != nil {
 		return
@@ -2065,7 +2180,7 @@ func (n *Node) topUpDirectTCPPools() {
 	var targets []string
 	for id, link := range n.neighbors {
 		if link != nil && link.outboundTCPAddr != "" && link.tunnel != nil &&
-			link.tunnel.ConnInfo().Transport == "tcp" && len(link.pool) < maxTCPPoolSize {
+			link.tunnel.ConnInfo().Transport == "tcp" && len(link.pool) < n.targetTCPPoolSizeLocked(id) {
 			rec := n.peers[id]
 			if link.binaryDataV1 || (rec != nil && rec.binaryDataV1) {
 				targets = append(targets, id)
@@ -2084,15 +2199,16 @@ func (n *Node) maybeExpandTCPPool(remoteID string) {
 	}
 	n.mu.RLock()
 	link := n.neighbors[remoteID]
+	targetPool := n.targetTCPPoolSizeLocked(remoteID)
 	if link == nil || link.outboundTCPAddr == "" || link.tunnel == nil ||
-		link.tunnel.ConnInfo().Transport != "tcp" || len(link.pool) >= maxTCPPoolSize {
+		link.tunnel.ConnInfo().Transport != "tcp" || len(link.pool) >= targetPool {
 		n.mu.RUnlock()
 		return
 	}
 	targetAddr := link.outboundTCPAddr
 	expectedEpoch := link.poolEpoch
 	expectedLocalHost := link.localHost
-	need := maxTCPPoolSize - len(link.pool)
+	need := targetPool - len(link.pool)
 	n.mu.RUnlock()
 
 	if need <= 0 {
@@ -2132,7 +2248,7 @@ func (n *Node) maybeExpandTCPPool(remoteID string) {
 					Mode:         transport.ModeTCP,
 					LocalRouteID: localID,
 					LinkKey:      linkKey,
-					Timeout:      3 * time.Second,
+					Timeout:      5 * time.Second,
 				})
 				if err != nil {
 					return
@@ -2147,7 +2263,7 @@ func (n *Node) maybeExpandTCPPool(remoteID string) {
 				n.mu.Lock()
 				cur := n.neighbors[remoteID]
 				if cur == nil || cur.poolEpoch != expectedEpoch || cur.tunnel == nil ||
-					cur.tunnel.ConnInfo().Transport != "tcp" || len(cur.pool) >= maxTCPPoolSize ||
+					cur.tunnel.ConnInfo().Transport != "tcp" || len(cur.pool) >= n.targetTCPPoolSizeLocked(remoteID) ||
 					(expectedLocalHost != "" && newLocalHost != "" && cur.localHost != "" && newLocalHost != cur.localHost) {
 					n.mu.Unlock()
 					_ = tun.Close()
@@ -2158,6 +2274,7 @@ func (n *Node) maybeExpandTCPPool(remoteID string) {
 				updated.pool = nextPool
 				updated.tunnel = nextPool[0]
 				n.neighbors[remoteID] = &updated
+				n.invalidateRouteCacheLocked()
 				n.mu.Unlock()
 
 				n.startFrameConnLoop(remoteID, fc, tun, rpc)
@@ -2179,6 +2296,7 @@ func (n *Node) Peers() []PeerInfo {
 	defer n.mu.RUnlock()
 
 	adj := n.buildAdjacencyLocked()
+	weights := n.buildEdgeWeightsLocked()
 	nodeIDs := make(map[string]struct{})
 	for id := range n.peers {
 		if id != n.cfg.NodeID {
@@ -2222,14 +2340,21 @@ func (n *Node) Peers() []PeerInfo {
 		isLAN := false
 		peerTransport := ""
 		peerRemoteAddr := ""
+		peerPoolSize := 0
 		if isDirect && nbrLink != nil && nbrLink.tunnel != nil {
 			ci := nbrLink.tunnel.ConnInfo()
 			isLAN = isPrivateLANCandidate(ci.RemoteCandidate)
 			peerTransport = ci.Transport
 			peerRemoteAddr = ci.RemoteCandidate
+			peerPoolSize = len(nbrLink.activeTunnels())
 		}
-		rawRoute := bfsRoute(adj, n.cfg.NodeID, id)
-		if !isDirect && len(rawRoute) >= 2 {
+		wr := FindShortestRouteWeighted(adj, weights, n.cfg.NodeID, id)
+		rawRoute := wr.Path
+		routeRTTMS := wr.EstRTTMS
+		if isDirect && len(rawRoute) == 2 && nbrLink != nil && nbrLink.rttMS > 0 {
+			routeRTTMS = nbrLink.rttMS
+		}
+		if len(rawRoute) >= 3 {
 			if firstHop := n.neighbors[rawRoute[1]]; firstHop != nil && firstHop.tunnel != nil {
 				peerTransport = firstHop.tunnel.ConnInfo().Transport
 			}
@@ -2268,8 +2393,10 @@ func (n *Node) Peers() []PeerInfo {
 			Direct:     isDirect,
 			LAN:        isLAN,
 			Transport:  peerTransport,
+			PoolSize:   peerPoolSize,
 			RemoteAddr: peerRemoteAddr,
 			Route:      displayRoute,
+			RTTMS:      routeRTTMS,
 		}
 		if rec == nil || !rec.friend {
 			info.VirtualIP = VirtualIPString(n.cfg.UserKey, displayID)
@@ -2462,6 +2589,158 @@ func (n *Node) buildAdjacencyLocked() map[string][]string {
 		}
 	}
 	return adj
+}
+
+func (n *Node) invalidateRouteCacheLocked() {
+	n.routeCache = nil
+	n.routeCacheAt = time.Time{}
+}
+
+func (n *Node) buildEdgeWeightsLocked() map[string]map[string]int {
+	weights := make(map[string]map[string]int)
+	setWeight := func(from, to string, ms int) {
+		ms = clampEdgeRTTMS(ms)
+		if from == "" || to == "" || from == to || ms <= 0 {
+			return
+		}
+		m := weights[from]
+		if m == nil {
+			m = make(map[string]int)
+			weights[from] = m
+		}
+		m[to] = ms
+	}
+	for nbr, link := range n.neighbors {
+		if link != nil && link.rttMS > 0 {
+			setWeight(n.cfg.NodeID, nbr, link.rttMS)
+		}
+	}
+	for id, rec := range n.peers {
+		if id == "" || id == n.cfg.NodeID || rec == nil {
+			continue
+		}
+		if !rec.lastSeen.IsZero() && time.Since(rec.lastSeen) > 90*time.Second {
+			continue
+		}
+		for nbr, ms := range rec.neighborRTTs {
+			setWeight(id, nbr, ms)
+		}
+	}
+	return weights
+}
+
+func (n *Node) resolveForwardPlan(dstRouteID string) forwardPlan {
+	n.mu.RLock()
+	if n.routeCache != nil && time.Since(n.routeCacheAt) <= 5*time.Second {
+		if plan, ok := n.routeCache[dstRouteID]; ok {
+			n.mu.RUnlock()
+			return plan
+		}
+	}
+	n.mu.RUnlock()
+
+	n.mu.Lock()
+	if n.routeCache == nil || time.Since(n.routeCacheAt) > 5*time.Second {
+		n.routeCache = make(map[string]forwardPlan)
+		n.routeCacheAt = time.Now()
+	}
+	if plan, ok := n.routeCache[dstRouteID]; ok {
+		n.mu.Unlock()
+		return plan
+	}
+	adj := n.buildAdjacencyLocked()
+	weights := n.buildEdgeWeightsLocked()
+	plan := findDisjointNextHopsWeighted(adj, weights, n.neighbors, n.cfg.NodeID, dstRouteID, 4)
+	n.routeCache[dstRouteID] = plan
+	n.mu.Unlock()
+	return plan
+}
+
+func (n *Node) probeNeighborRTT(remoteID string) {
+	if n.ctx == nil || n.ctx.Err() != nil || remoteID == "" {
+		return
+	}
+	n.mu.RLock()
+	link := n.neighbors[remoteID]
+	var rpc *protocol.RPCChannel
+	if link != nil && link.tunnel != nil {
+		rpc = link.tunnel.RPC
+	}
+	n.mu.RUnlock()
+	if rpc == nil {
+		return
+	}
+	payload := linkPingPayload{
+		Seq:    n.pingSeq.Add(1),
+		SentNS: time.Since(n.bootAt).Nanoseconds(),
+	}
+	_ = rpc.SendEvent(protocol.EventMeshPing, payload)
+}
+
+func (n *Node) probeAllNeighborRTTs() {
+	if n.ctx == nil || n.ctx.Err() != nil {
+		return
+	}
+	n.mu.RLock()
+	ids := make([]string, 0, len(n.neighbors))
+	for id := range n.neighbors {
+		ids = append(ids, id)
+	}
+	n.mu.RUnlock()
+	for _, id := range ids {
+		go n.probeNeighborRTT(id)
+	}
+}
+
+func (n *Node) recordNeighborRTT(remoteID string, rtt time.Duration) {
+	if remoteID == "" || rtt < 0 || rtt > 30*time.Second {
+		return
+	}
+	sampleMS := int((rtt + 500*time.Microsecond) / time.Millisecond)
+	if sampleMS < 1 {
+		sampleMS = 1
+	}
+	if sampleMS > maxEdgeRTTMS {
+		sampleMS = maxEdgeRTTMS
+	}
+
+	shouldBroadcast := false
+	n.mu.Lock()
+	cur := n.neighbors[remoteID]
+	if cur != nil {
+		oldRTT := cur.rttMS
+		var newRTT int
+		if oldRTT <= 0 {
+			newRTT = sampleMS
+		} else {
+			// Responsive EWMA (alpha = 0.25) dampens single-packet spikes while
+			// tracking genuine route/congestion changes within 3-4 probes.
+			newRTT = (oldRTT*3 + sampleMS + 2) / 4
+			if newRTT < 1 {
+				newRTT = 1
+			}
+		}
+		updated := *cur
+		updated.rttMS = newRTT
+		updated.rttSamples++
+		updated.rttUpdatedAt = time.Now()
+		n.neighbors[remoteID] = &updated
+		if newRTT != oldRTT {
+			n.invalidateRouteCacheLocked()
+			diff := newRTT - oldRTT
+			if diff < 0 {
+				diff = -diff
+			}
+			if oldRTT <= 0 || diff >= 15 || diff*3 >= oldRTT {
+				shouldBroadcast = true
+			}
+		}
+	}
+	n.mu.Unlock()
+
+	if shouldBroadcast {
+		go n.broadcastTopologyToNeighbors()
+	}
 }
 
 func bfsRoute(adj map[string][]string, start, target string) []string {
@@ -2793,7 +3072,7 @@ func (n *Node) Call(ctx context.Context, dstNodeID, method string, params any, o
 	reqID := uuid.NewString()
 	respCh := make(chan Packet, 1)
 	n.callMu.Lock()
-	n.calls[reqID] = respCh
+	n.calls[reqID] = pendingCall{dstRouteID: dstRouteID, ch: respCh}
 	n.callMu.Unlock()
 	defer func() {
 		n.callMu.Lock()
@@ -2840,7 +3119,7 @@ func (n *Node) Call(ctx context.Context, dstNodeID, method string, params any, o
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-fanoutTimer.C:
-			if fanoutAttempts < 3 {
+			if fanoutAttempts < 5 {
 				fanoutAttempts++
 				retryPkt, rerr := n.buildOutboundPacket(dstRouteID, protocol.Envelope{
 					ID:     reqID,
@@ -2940,15 +3219,17 @@ func (n *Node) SendEventStriped(ctx context.Context, dstNodeID, method string, p
 		return nil
 	}
 
-	n.mu.RLock()
-	adj := n.buildAdjacencyLocked()
-	paths := findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, pkt.Dst, 4)
-	n.mu.RUnlock()
-
-	if len(paths) > 1 {
-		start := int(stripeIdx % uint64(len(paths)))
-		for off := 0; off < len(paths); off++ {
-			cand := paths[(start+off)%len(paths)]
+	plan := n.resolveForwardPlan(pkt.Dst)
+	if plan.stripeCount > 1 {
+		fast := plan.links[:plan.stripeCount]
+		start := int(stripeIdx % uint64(len(fast)))
+		for off := 0; off < len(fast); off++ {
+			cand := fast[(start+off)%len(fast)]
+			if err := n.sendPacketOnLink(cand, pkt, stripeIdx); err == nil {
+				return nil
+			}
+		}
+		for _, cand := range plan.links[plan.stripeCount:] {
 			if err := n.sendPacketOnLink(cand, pkt, stripeIdx); err == nil {
 				return nil
 			}
@@ -3024,13 +3305,17 @@ func poolStartIndex(poolLen int, streamID string, stripeIdx uint64) int {
 	if poolLen <= 1 {
 		return 0
 	}
+	base := uint64(0)
 	if streamID != "" {
-		return int(fnv32a(streamID) % uint32(poolLen))
+		base = uint64(fnv32a(streamID))
 	}
 	if stripeIdx > 0 {
-		return int(stripeIdx % uint64(poolLen))
+		// Stripe 2-chunk bursts (~128 KiB) across all underlay BBR TCP connections
+		// so even a single stream aggregates the full pool and bypasses per-socket
+		// head-of-line stalling under trans-Pacific packet loss.
+		return int((base + ((stripeIdx - 1) / 2)) % uint64(poolLen))
 	}
-	return 0
+	return int(base % uint64(poolLen))
 }
 
 func (n *Node) nextPacketID() string {
@@ -3050,26 +3335,36 @@ func (n *Node) canSendBinaryPath(dstRouteID string) bool {
 	}
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	if direct := n.neighbors[dstRouteID]; direct != nil {
-		return direct.binaryDataV1
-	}
-	rec := n.peers[dstRouteID]
-	if rec == nil || !rec.binaryDataV1 {
-		return false
-	}
 	adj := n.buildAdjacencyLocked()
-	validHops := make([]string, 0, len(n.neighbors))
-	for nbID, link := range n.neighbors {
-		if link != nil && link.tunnel != nil && link.tunnel.RPC != nil {
-			validHops = append(validHops, nbID)
+	weights := n.buildEdgeWeightsLocked()
+	plan := findDisjointNextHopsWeighted(adj, weights, n.neighbors, n.cfg.NodeID, dstRouteID, 4)
+	if len(plan.routes) == 0 {
+		if direct := n.neighbors[dstRouteID]; direct != nil {
+			return direct.binaryDataV1
 		}
-	}
-	paths := FindVertexDisjointPaths(adj, validHops, n.cfg.NodeID, dstRouteID, 4)
-	if len(paths) == 0 {
 		return false
 	}
-	for _, p := range paths {
+	checkCount := plan.stripeCount
+	if checkCount <= 0 {
+		checkCount = 1
+	}
+	if checkCount > len(plan.routes) {
+		checkCount = len(plan.routes)
+	}
+	for i := 0; i < checkCount; i++ {
+		p := plan.routes[i].Path
 		if len(p) < 2 {
+			return false
+		}
+		if len(p) == 2 {
+			direct := n.neighbors[dstRouteID]
+			if direct == nil || !direct.binaryDataV1 {
+				return false
+			}
+			continue
+		}
+		dstRec := n.peers[dstRouteID]
+		if dstRec == nil || !dstRec.binaryDataV1 {
 			return false
 		}
 		nextLink := n.neighbors[p[1]]
@@ -3172,32 +3467,33 @@ func (n *Node) tryForwardImmediate(pkt Packet, stripeIdx uint64) error {
 		n.deliverLocal(pkt)
 		return nil
 	}
-	n.mu.RLock()
-	directLink := n.neighbors[pkt.Dst]
-	adj := n.buildAdjacencyLocked()
-	paths := findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, pkt.Dst, 4)
-	n.mu.RUnlock()
+	plan := n.resolveForwardPlan(pkt.Dst)
+	if len(plan.links) == 0 {
+		return fmt.Errorf("no active mesh route from %s to %s", n.cfg.NodeID, pkt.Dst)
+	}
 
-	if len(paths) > 1 && stripeIdx > 0 {
-		start := int(stripeIdx % uint64(len(paths)))
-		for off := 0; off < len(paths); off++ {
-			cand := paths[(start+off)%len(paths)]
+	stripeN := plan.stripeCount
+	if stripeN <= 0 || stripeN > len(plan.links) {
+		stripeN = 1
+	}
+	fast := plan.links[:stripeN]
+	if len(fast) > 1 && stripeIdx > 0 {
+		start := int(stripeIdx % uint64(len(fast)))
+		for off := 0; off < len(fast); off++ {
+			cand := fast[(start+off)%len(fast)]
 			if err := n.sendPacketOnLink(cand, pkt, stripeIdx); err == nil {
 				return nil
 			}
 		}
+		for _, cand := range plan.links[stripeN:] {
+			if err := n.sendPacketOnLink(cand, pkt, stripeIdx); err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("all mesh routes from %s to %s failed", n.cfg.NodeID, pkt.Dst)
 	}
 
-	if directLink != nil {
-		if err := n.sendPacketOnLink(directLink, pkt, stripeIdx); err == nil {
-			return nil
-		}
-	}
-
-	for _, cand := range paths {
-		if cand == directLink {
-			continue
-		}
+	for _, cand := range plan.links {
 		if err := n.sendPacketOnLink(cand, pkt, stripeIdx); err == nil {
 			return nil
 		}
@@ -3215,12 +3511,11 @@ func (n *Node) tryForwardAlternateRelay(pkt Packet, stripeIdx uint64) error {
 	}
 	n.mu.RLock()
 	directLink := n.neighbors[pkt.Dst]
-	adj := n.buildAdjacencyLocked()
-	paths := findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, pkt.Dst, 4)
 	n.mu.RUnlock()
+	plan := n.resolveForwardPlan(pkt.Dst)
 
-	relays := make([]*neighborLink, 0, len(paths))
-	for _, cand := range paths {
+	relays := make([]*neighborLink, 0, len(plan.links))
+	for _, cand := range plan.links {
 		if cand != nil && cand != directLink {
 			relays = append(relays, cand)
 		}
@@ -3228,7 +3523,10 @@ func (n *Node) tryForwardAlternateRelay(pkt Packet, stripeIdx uint64) error {
 	if len(relays) == 0 {
 		return fmt.Errorf("no alternate relay path to %s", pkt.Dst)
 	}
-	start := int((stripeIdx - 1) % uint64(len(relays)))
+	start := 0
+	if stripeIdx > 0 {
+		start = int((stripeIdx - 1) % uint64(len(relays)))
+	}
 	for off := 0; off < len(relays); off++ {
 		cand := relays[(start+off)%len(relays)]
 		if err := n.sendPacketOnLink(cand, pkt, stripeIdx); err == nil {
@@ -3252,49 +3550,48 @@ func (n *Node) tryForwardViaSpecificNeighbor(neighborID string, pkt Packet) erro
 }
 
 func (n *Node) tryForwardBinaryWire(dstRouteID, streamID string, stripeIdx uint64, wire []byte) error {
-	n.mu.RLock()
-	directLink := n.neighbors[dstRouteID]
-	var paths []*neighborLink
-	if directLink == nil || !directLink.binaryDataV1 {
-		adj := n.buildAdjacencyLocked()
-		paths = findDisjointNextHops(adj, n.neighbors, n.cfg.NodeID, dstRouteID, 4)
+	plan := n.resolveForwardPlan(dstRouteID)
+	if len(plan.links) == 0 {
+		return fmt.Errorf("no active mesh route from %s to %s", n.cfg.NodeID, dstRouteID)
 	}
-	n.mu.RUnlock()
 
-	if directLink != nil && directLink.binaryDataV1 {
-		tunnels := directLink.activeTunnels()
-		start := poolStartIndex(len(tunnels), streamID, stripeIdx)
-		for off := 0; off < len(tunnels); off++ {
-			tun := tunnels[(start+off)%len(tunnels)]
+	tryLink := func(cand *neighborLink) bool {
+		if cand == nil || !cand.binaryDataV1 {
+			return false
+		}
+		tunnels := cand.activeTunnels()
+		if len(tunnels) == 0 {
+			return false
+		}
+		tStart := poolStartIndex(len(tunnels), streamID, stripeIdx)
+		for toff := 0; toff < len(tunnels); toff++ {
+			tun := tunnels[(tStart+toff)%len(tunnels)]
 			if tun != nil && tun.RPC != nil {
 				if err := tun.RPC.SendBinary(wire); err == nil {
-					return nil
+					return true
 				}
 			}
 		}
-		return fmt.Errorf("all %d direct tunnels to %s failed", len(tunnels), dstRouteID)
+		return false
 	}
 
-	if len(paths) > 0 {
-		start := 0
-		if len(paths) > 1 && stripeIdx > 0 {
-			start = int(stripeIdx % uint64(len(paths)))
+	stripeN := plan.stripeCount
+	if stripeN <= 0 || stripeN > len(plan.links) {
+		stripeN = 1
+	}
+	fast := plan.links[:stripeN]
+	start := 0
+	if len(fast) > 1 && stripeIdx > 0 {
+		start = int(stripeIdx % uint64(len(fast)))
+	}
+	for off := 0; off < len(fast); off++ {
+		if tryLink(fast[(start+off)%len(fast)]) {
+			return nil
 		}
-		for off := 0; off < len(paths); off++ {
-			cand := paths[(start+off)%len(paths)]
-			if cand == nil || !cand.binaryDataV1 {
-				continue
-			}
-			tunnels := cand.activeTunnels()
-			tStart := poolStartIndex(len(tunnels), streamID, stripeIdx)
-			for toff := 0; toff < len(tunnels); toff++ {
-				tun := tunnels[(tStart+toff)%len(tunnels)]
-				if tun != nil && tun.RPC != nil {
-					if err := tun.RPC.SendBinary(wire); err == nil {
-						return nil
-					}
-				}
-			}
+	}
+	for _, backup := range plan.links[stripeN:] {
+		if tryLink(backup) {
+			return nil
 		}
 	}
 	return fmt.Errorf("no active mesh route from %s to %s", n.cfg.NodeID, dstRouteID)
@@ -3471,8 +3768,12 @@ func (n *Node) sendTCPDataFast(dstRouteID, streamID string, seq uint64, raw []by
 	return n.sendBinaryDataPlane(nil, dstRouteID, streamID, seq, protocol.BinarySubTCPData, seq, raw, "")
 }
 
+func (n *Node) sendTCPDataFastStripe(dstRouteID, streamID string, seq, stripeIdx uint64, raw []byte) error {
+	return n.sendBinaryDataPlane(nil, dstRouteID, streamID, stripeIdx, protocol.BinarySubTCPData, seq, raw, "")
+}
+
 func (n *Node) sendTCPAckFast(dstRouteID, streamID string, ackSeq uint64) error {
-	return n.sendBinaryDataPlane(nil, dstRouteID, streamID, 0, protocol.BinarySubTCPAck, ackSeq, nil, "")
+	return n.sendBinaryDataPlane(nil, dstRouteID, streamID, n.pktSeq.Load()+1, protocol.BinarySubTCPAck, ackSeq, nil, "")
 }
 
 func (n *Node) sendTCPCloseFast(dstRouteID, streamID string, finalSeq uint64, errMsg string) error {
@@ -3738,6 +4039,30 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 			if rec, ok := n.peers[upd.FromNode]; ok {
 				rec.directUpdatedAt = time.Now()
 				rec.binaryDataV1 = upd.BinaryDataV1
+				if upd.MaxTCPPool > 0 {
+					rec.maxTCPPool = upd.MaxTCPPool
+				}
+				if len(upd.NeighborRTTs) > 0 {
+					nbrSet := make(map[string]struct{}, len(upd.Neighbors))
+					for _, nb := range upd.Neighbors {
+						if nb != "" {
+							nbrSet[nb] = struct{}{}
+						}
+					}
+					rtts := make(map[string]int, len(upd.NeighborRTTs))
+					for nb, ms := range upd.NeighborRTTs {
+						if _, active := nbrSet[nb]; active && nb != "" && clampEdgeRTTMS(ms) > 0 {
+							rtts[nb] = clampEdgeRTTMS(ms)
+						}
+					}
+					if len(rtts) > 0 {
+						rec.neighborRTTs = rtts
+					} else {
+						rec.neighborRTTs = nil
+					}
+				} else {
+					rec.neighborRTTs = nil
+				}
 			}
 			// Compute peers actually reachable from upd.FromNode in this topology update
 			// so orphaned zombie entries gossiped by older peers are dropped on sight.
@@ -3783,6 +4108,27 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 					}
 				}
 			}
+			for id, rttMap := range upd.KnownRTTs {
+				if id == "" || id == n.cfg.NodeID || id == upd.FromNode || len(rttMap) == 0 {
+					continue
+				}
+				if _, ok := reachableInUpd[id]; !ok {
+					continue
+				}
+				if existing, ok := n.peers[id]; ok {
+					if len(existing.neighborRTTs) == 0 || time.Since(existing.directUpdatedAt) > 2*time.Second {
+						rtts := make(map[string]int, len(rttMap))
+						for nb, ms := range rttMap {
+							if nb != "" && clampEdgeRTTMS(ms) > 0 {
+								rtts[nb] = clampEdgeRTTMS(ms)
+							}
+						}
+						if len(rtts) > 0 {
+							existing.neighborRTTs = rtts
+						}
+					}
+				}
+			}
 			for id, encMeta := range upd.KnownMeta {
 				if id == "" || id == n.cfg.NodeID || id == upd.FromNode || encMeta == "" {
 					continue
@@ -3818,10 +4164,11 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 					updated.binaryDataV1 = upd.BinaryDataV1
 					n.neighbors[upd.FromNode] = &updated
 				}
-				if (upd.BinaryDataV1 || upd.MaxTCPPool > 1) && cur.outboundTCPAddr != "" && len(cur.pool) < maxTCPPoolSize {
+				if (upd.BinaryDataV1 || upd.MaxTCPPool > 1) && cur.outboundTCPAddr != "" && len(cur.pool) < n.targetTCPPoolSizeLocked(upd.FromNode) {
 					shouldExpandPool = true
 				}
 			}
+			n.invalidateRouteCacheLocked()
 			n.mu.Unlock()
 			if shouldExpandPool {
 				go n.maybeExpandTCPPool(upd.FromNode)
@@ -3871,10 +4218,32 @@ func (n *Node) handleLinkEvent(fromNeighbor string, ev protocol.Envelope) {
 		if !n.cfg.HideRelay {
 			pkt.Via = append(pkt.Via, n.cfg.NodeID)
 		}
-		select {
-		case n.relayCh <- pkt:
-		default:
-			log.Printf("[mesh:%s] relay queue full, dropping %s -> %s", n.cfg.NodeID, pkt.Src, pkt.Dst)
+		n.enqueueRelayPacket(pkt)
+
+	case protocol.EventMeshPing:
+		var ping linkPingPayload
+		if json.Unmarshal(ev.Params, &ping) == nil && fromNeighbor != "" {
+			n.mu.RLock()
+			link := n.neighbors[fromNeighbor]
+			var rpc *protocol.RPCChannel
+			if link != nil && link.tunnel != nil {
+				rpc = link.tunnel.RPC
+			}
+			n.mu.RUnlock()
+			if rpc != nil {
+				go func(c *protocol.RPCChannel, p linkPingPayload) {
+					_ = c.SendEvent(protocol.EventMeshPong, p)
+				}(rpc, ping)
+			}
+		}
+
+	case protocol.EventMeshPong:
+		var pong linkPingPayload
+		if json.Unmarshal(ev.Params, &pong) == nil && fromNeighbor != "" && pong.SentNS > 0 {
+			elapsed := time.Since(n.bootAt) - time.Duration(pong.SentNS)
+			if elapsed >= 0 && elapsed < 30*time.Second {
+				n.recordNeighborRTT(fromNeighbor, elapsed)
+			}
 		}
 
 	case protocol.EventMeshSignal:
@@ -3933,11 +4302,7 @@ func (n *Node) handleBinaryFrame(_ string, frame []byte) {
 		innerBinary: (bf.Flags & protocol.BinaryFlagInnerBinary) != 0,
 		encrypted:   (bf.Flags & protocol.BinaryFlagEncrypted) != 0,
 	}
-	select {
-	case n.relayCh <- pkt:
-	default:
-		log.Printf("[mesh:%s] relay queue full, dropping binary %s -> %s", n.cfg.NodeID, pkt.Src, pkt.Dst)
-	}
+	n.enqueueRelayPacket(pkt)
 }
 
 func approxPacketBytes(pkt Packet) int {
@@ -3955,10 +4320,50 @@ func approxPacketBytes(pkt Packet) int {
 	return n
 }
 
+func (n *Node) enqueueRelayPacket(pkt Packet) {
+	ch := n.relayCh
+	if n.ownRelayCh != nil && n.isOwnPeer(pkt.Src) {
+		ch = n.ownRelayCh
+	}
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- pkt:
+	default:
+		t := time.NewTimer(150 * time.Millisecond)
+		select {
+		case ch <- pkt:
+			t.Stop()
+		case <-t.C:
+			log.Printf("[mesh:%s] relay queue full, dropping %s -> %s", n.cfg.NodeID, pkt.Src, pkt.Dst)
+		case <-n.doneCh():
+			t.Stop()
+		}
+	}
+}
+
+func (n *Node) ownRelayLoop() {
+	for {
+		select {
+		case <-n.doneCh():
+			return
+		case fwd := <-n.ownRelayCh:
+			ctx, cancel := context.WithTimeout(n.ctx, 12*time.Second)
+			if err := n.forwardPacket(ctx, fwd); err != nil {
+				log.Printf("[mesh:%s] own relay %s -> %s failed: %v", n.cfg.NodeID, fwd.Src, fwd.Dst, err)
+			} else {
+				n.relayQuota.RecordRelayed()
+			}
+			cancel()
+		}
+	}
+}
+
 func (n *Node) relayLoop() {
 	for {
 		select {
-		case <-n.ctx.Done():
+		case <-n.doneCh():
 			return
 		case fwd := <-n.relayCh:
 			allowed, wait := n.relayQuota.AllowAndReserve(fwd.Src+"->"+fwd.Dst, approxPacketBytes(fwd), n.isOwnPeer(fwd.Src))
@@ -4028,32 +4433,39 @@ func (mc *managedMeshTCPConn) stopWriteQueue() {
 }
 
 type meshTCPManager struct {
-	ctx      context.Context
-	mu       sync.Mutex
-	conns    map[string]*managedMeshTCPConn
-	onData   func(streamID string, seq uint64, data []byte) error
-	onAck    func(streamID string, ackSeq uint64)
-	onClose  func(streamID string, finalSeq uint64, errMsg string)
-	resolver *net.Resolver
+	ctx           context.Context
+	mu            sync.Mutex
+	conns         map[string]*managedMeshTCPConn
+	onData        func(streamID string, seq, stripeOffset uint64, data []byte) error
+	onAck         func(streamID string, ackSeq uint64)
+	onClose       func(streamID string, finalSeq uint64, errMsg string)
+	winSizeFn     func() int
+	baseRTOFn     func() time.Duration
+	resolver      *net.Resolver
+	desktopDialFn func() net.Conn
 }
 
 func newMeshTCPManager(
 	ctx context.Context,
-	onData func(string, uint64, []byte) error,
+	onData func(string, uint64, uint64, []byte) error,
 	onAck func(string, uint64),
 	onClose func(string, uint64, string),
+	winSizeFn func() int,
+	baseRTOFn func() time.Duration,
 	resolver *net.Resolver,
 ) *meshTCPManager {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return &meshTCPManager{
-		ctx:      ctx,
-		conns:    make(map[string]*managedMeshTCPConn),
-		onData:   onData,
-		onAck:    onAck,
-		onClose:  onClose,
-		resolver: resolver,
+		ctx:       ctx,
+		conns:     make(map[string]*managedMeshTCPConn),
+		onData:    onData,
+		onAck:     onAck,
+		onClose:   onClose,
+		winSizeFn: winSizeFn,
+		baseRTOFn: baseRTOFn,
+		resolver:  resolver,
 	}
 }
 
@@ -4061,42 +4473,82 @@ func (m *meshTCPManager) DialWithOptions(ctx context.Context, req protocol.TCPDi
 	if req.Address == "" {
 		return protocol.TCPDialResponse{}, errors.New("address is required")
 	}
-	if publicOnly {
-		if err := validateDialAddressSyntax(req.Address); err != nil {
-			return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: %w", err)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if isSpeedtestAddress(req.Address) {
+		conn, err = newSpeedtestVirtualConn(req.Address)
+		if err != nil {
+			return protocol.TCPDialResponse{}, err
 		}
-	}
-	timeout := time.Duration(req.TimeoutSec) * time.Second
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	d := &net.Dialer{
-		Timeout:  timeout,
-		Resolver: m.resolver,
-	}
-	if publicOnly {
-		d.Control = publicOnlyDialControl
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	conn, err := d.DialContext(dialCtx, "tcp", req.Address)
-	if err != nil {
+	} else if isStreamFileWriteAddress(req.Address) {
 		if publicOnly {
-			return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: remote dial %s: %w", req.Address, err)
+			return protocol.TCPDialResponse{}, errors.New("permission denied: stream file write requires full device trust")
 		}
-		return protocol.TCPDialResponse{}, fmt.Errorf("remote dial %s: %w", req.Address, err)
+		conn = newStreamFileWriteConn()
+	} else if isStreamFileReadAddress(req.Address) {
+		if publicOnly {
+			return protocol.TCPDialResponse{}, errors.New("permission denied: stream file read requires full device trust")
+		}
+		conn = newStreamFileReadConn()
+	} else if isDesktopStreamAddress(req.Address) {
+		if publicOnly || m.desktopDialFn == nil {
+			return protocol.TCPDialResponse{}, errors.New("permission denied: desktop video stream requires full device trust")
+		}
+		conn = m.desktopDialFn()
+	} else {
+		if publicOnly {
+			if err := validateDialAddressSyntax(req.Address); err != nil {
+				return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: %w", err)
+			}
+		}
+		timeout := time.Duration(req.TimeoutSec) * time.Second
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		d := &net.Dialer{
+			Timeout:  timeout,
+			Resolver: m.resolver,
+		}
+		if publicOnly {
+			d.Control = publicOnlyDialControl
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		conn, err = d.DialContext(dialCtx, "tcp", req.Address)
+		if err != nil {
+			if publicOnly {
+				return protocol.TCPDialResponse{}, fmt.Errorf("permission denied: remote dial %s: %w", req.Address, err)
+			}
+			return protocol.TCPDialResponse{}, fmt.Errorf("remote dial %s: %w", req.Address, err)
+		}
 	}
 
-	id := uuid.NewString()[:12]
+	id := strings.TrimSpace(req.StreamID)
+	if id == "" || len(id) > 36 {
+		id = uuid.NewString()[:12]
+	}
+	m.mu.Lock()
+	if _, dup := m.conns[id]; dup {
+		id = uuid.NewString()[:12]
+	}
+	m.mu.Unlock()
+	winBytes := tcpStreamWindowMaxBytes
+	if m.winSizeFn != nil {
+		if w := m.winSizeFn(); w > 0 {
+			winBytes = w
+		}
+	}
 	mc := &managedMeshTCPConn{
 		id:          id,
 		conn:        conn,
 		reorder:     tunnel.NewReorderBuffer(),
-		txWin:       newTCPSendWindow(tcpStreamWindowMaxBytes),
+		txWin:       newTCPSendWindow(winBytes),
 		writeWakeCh: make(chan struct{}, 1),
 		writeStopCh: make(chan struct{}),
 	}
@@ -4176,12 +4628,22 @@ func (m *meshTCPManager) pumpWrite(mc *managedMeshTCPConn) {
 	}
 }
 
+func (m *meshTCPManager) baseRTO() time.Duration {
+	if m.baseRTOFn != nil {
+		if d := m.baseRTOFn(); d > 0 {
+			return d
+		}
+	}
+	return 6 * time.Second
+}
+
 func (m *meshTCPManager) retransmitWatchdog(mc *managedMeshTCPConn) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	lastReplay := time.Time{}
 	lastAckSeen := uint64(0)
-	rto := 1500 * time.Millisecond
+	var replayAttempt uint64
+	rto := m.baseRTO()
 	for {
 		select {
 		case <-mc.txWin.ClosedCh():
@@ -4192,12 +4654,13 @@ func (m *meshTCPManager) retransmitWatchdog(mc *managedMeshTCPConn) {
 			curAck := mc.txWin.AckedSeq()
 			if curAck > lastAckSeen {
 				lastAckSeen = curAck
-				rto = 1500 * time.Millisecond
+				rto = m.baseRTO()
 			}
 			age := mc.txWin.OldestUnackedAge()
 			if age >= rto && (lastReplay.IsZero() || time.Since(lastReplay) >= rto) {
 				lastReplay = time.Now()
-				if rto < 12*time.Second {
+				replayAttempt++
+				if rto < 24*time.Second {
 					rto *= 2
 				}
 				mc.writeMu.Lock()
@@ -4207,14 +4670,17 @@ func (m *meshTCPManager) retransmitWatchdog(mc *managedMeshTCPConn) {
 					m.onAck(mc.id, ackSeq)
 				}
 				chunks, hasClose, finalSeq, closeErr := mc.txWin.SnapshotForReplay()
+				if len(chunks) > 16 {
+					chunks = chunks[:16]
+				}
 				for _, ch := range chunks {
 					if m.onData != nil {
-						if err := m.onData(mc.id, ch.seq, ch.data); err != nil {
+						if err := m.onData(mc.id, ch.seq, replayAttempt, ch.data); err != nil {
 							break
 						}
 					}
 				}
-				if hasClose && m.onClose != nil {
+				if len(chunks) == 0 && hasClose && m.onClose != nil {
 					m.onClose(mc.id, finalSeq, closeErr)
 				}
 			}
@@ -4242,7 +4708,7 @@ func (m *meshTCPManager) pumpRead(mc *managedMeshTCPConn) {
 			if m.onData != nil {
 				// Best-effort send; if the peer tunnel is mid-handover, keep chunk safely in
 				// mc.txWin so registerNeighbor replays it without dropping or killing the stream.
-				_ = m.onData(mc.id, seq, chunk)
+				_ = m.onData(mc.id, seq, 0, chunk)
 			}
 		}
 		if err != nil {
@@ -4484,8 +4950,8 @@ func (n *Node) getOrCreateTCPManager(remoteSrc string) *meshTCPManager {
 	}
 	tm := newMeshTCPManager(
 		n.ctx,
-		func(streamID string, seq uint64, data []byte) error {
-			err := n.sendTCPDataFast(remoteSrc, streamID, seq, data)
+		func(streamID string, seq, stripeOffset uint64, data []byte) error {
+			err := n.sendTCPDataFastStripe(remoteSrc, streamID, seq, seq+stripeOffset, data)
 			if err != nil {
 				n.triggerHandoverReconnect(remoteSrc)
 			}
@@ -4497,8 +4963,20 @@ func (n *Node) getOrCreateTCPManager(remoteSrc string) *meshTCPManager {
 		func(streamID string, finalSeq uint64, errMsg string) {
 			_ = n.sendTCPCloseFast(remoteSrc, streamID, finalSeq, errMsg)
 		},
+		func() int {
+			return n.streamSendWindowBytes(remoteSrc)
+		},
+		func() time.Duration {
+			if !n.isDirectNeighbor(remoteSrc) {
+				return 2 * time.Second
+			}
+			return 6 * time.Second
+		},
 		n.tcpResolver,
 	)
+	tm.desktopDialFn = func() net.Conn {
+		return newDesktopStreamConn(n, remoteSrc)
+	}
 	n.tcpMgrs[remoteSrc] = tm
 	return tm
 }
@@ -4709,13 +5187,16 @@ func (n *Node) deliverLocalEnvelope(pkt Packet, peerScope string) {
 	switch env.Type {
 	case "resp":
 		n.callMu.Lock()
-		ch, ok := n.calls[env.ID]
+		pending, ok := n.calls[env.ID]
+		if ok && pending.dstRouteID != "" && pkt.Src != pending.dstRouteID {
+			ok = false
+		}
 		if ok {
 			delete(n.calls, env.ID)
 		}
 		n.callMu.Unlock()
 		if ok {
-			ch <- pkt
+			pending.ch <- pkt
 		}
 
 	case "event":
@@ -4904,6 +5385,9 @@ func (n *Node) deliverLocalEnvelope(pkt Packet, peerScope string) {
 }
 
 func (n *Node) executeLocalRPCDedup(ctx context.Context, srcNode, peerScope string, env protocol.Envelope) protocol.Envelope {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runOnce := func() protocol.Envelope {
 		var resp protocol.Envelope
 		func() {
@@ -4982,7 +5466,11 @@ func (n *Node) executeLocalRPC(ctx context.Context, srcNode, scope string, req p
 
 	switch req.Method {
 	case protocol.MethodPing:
-		return okResp(map[string]any{"pong": true, "node_id": n.realNodeID, "relay_only": n.cfg.RelayOnly, "ts": time.Now().UnixMilli()})
+		pingID := n.realNodeID
+		if n.cfg.HideRelay {
+			pingID = n.cfg.NodeID
+		}
+		return okResp(map[string]any{"pong": true, "node_id": pingID, "relay_only": n.cfg.RelayOnly, "ts": time.Now().UnixMilli()})
 	case protocol.MethodChatSend:
 		var msg protocol.ChatMessage
 		if err := json.Unmarshal(req.Params, &msg); err != nil {
@@ -5009,6 +5497,9 @@ func (n *Node) executeLocalRPC(ctx context.Context, srcNode, scope string, req p
 
 	switch req.Method {
 	case protocol.MethodSysInfo:
+		if n.cfg.HideRelay {
+			return errResp("node is configured as hidden relay-only")
+		}
 		return okResp(n.engine.SysInfo(protocol.ConnInfo{ICEState: "mesh"}))
 	case protocol.MethodOTAStatus:
 		if n.ota == nil {
@@ -5029,9 +5520,23 @@ func (n *Node) executeLocalRPC(ctx context.Context, srcNode, scope string, req p
 		}
 		return okResp(resp)
 	case protocol.MethodTCPDial:
+		if n.cfg.HideRelay {
+			return errResp("node is configured as hidden relay-only")
+		}
 		var p protocol.TCPDialRequest
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return errResp("invalid tcp_dial params: " + err.Error())
+		}
+		if isStreamFileWriteAddress(p.Address) || isStreamFileReadAddress(p.Address) || isDesktopStreamAddress(p.Address) {
+			if scope != "all" {
+				return errResp("permission denied: friend scope " + scope + " cannot execute commands or access files")
+			}
+			if !n.hasUserKey() {
+				return errResp("permission denied: UserKey is required for exec, files, desktop, and PTY")
+			}
+			if n.cfg.RelayOnly {
+				return errResp("node " + n.realNodeID + " is configured as relay-only")
+			}
 		}
 		res, err := n.getOrCreateTCPManager(srcNode).DialWithOptions(ctx, p, scope == "tcp")
 		if err != nil {
@@ -5046,6 +5551,9 @@ func (n *Node) executeLocalRPC(ctx context.Context, srcNode, scope string, req p
 		return errResp("permission denied: UserKey is required for exec, files, desktop, and PTY")
 	}
 	if n.cfg.RelayOnly {
+		if n.cfg.HideRelay {
+			return errResp("node is configured as hidden relay-only")
+		}
 		return errResp("node " + n.realNodeID + " is configured as relay-only")
 	}
 

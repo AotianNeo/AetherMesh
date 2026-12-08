@@ -1,0 +1,175 @@
+name: aethermesh-netlab
+
+networks:
+  # RFC 5737 TEST-NET-3 (treated as public IPv4 by AetherMesh dial_filter,
+  # strictly isolated inside Docker via internal: true — zero internet leak).
+  wan_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+
+  # Private home LAN behind Symmetric NAT (NAT4).
+  home_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.100.0/24
+
+  # Private office LAN behind Port-Restricted Cone NAT (NAT3).
+  office_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.50.0.0/24
+
+services:
+  # High-latency trans-oceanic public VPS relay (~200ms 2-hop RTT + 0.5% packet loss).
+  # Named "a-vps-us" so unweighted alphabetical BFS would mistakenly prefer it over "z-router-tiny".
+  a-vps-us:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aethermesh-netlab:latest
+    container_name: netlab-a-vps-us
+    hostname: a-vps-us
+    cap_add:
+      - NET_ADMIN
+    environment:
+      AETHER_BIN: aethermesh
+      AETHER_NAME: a-vps-us
+      AETHER_KEY: ${NETLAB_KEY:-netlab-e2e-isolated-test-key-2026}
+      AETHER_DISABLE_STUN: "1"
+      AETHER_RELAY_ONLY: "1"
+      AETHER_DIRECT_LISTEN: 0.0.0.0:9528
+      AETHER_DIRECT_ADDR: 203.0.113.10:9528
+      AETHER_TRANSPORT: auto
+      TC_NETEM: "delay 100ms 5ms loss 0.5%"
+    entrypoint: ["/usr/local/bin/node-entry.sh"]
+    networks:
+      wan_net:
+        ipv4_address: 203.0.113.10
+
+  # Constrained OpenWrt-class router relay (-tags router, GOMEMLIMIT=16MiB, 96m container cap).
+  # Low latency (~10ms 2-hop RTT), named "z-router-tiny" (alphabetically AFTER "a-vps-us").
+  z-router-tiny:
+    image: aethermesh-netlab:latest
+    container_name: netlab-z-router-tiny
+    hostname: z-router-tiny
+    depends_on:
+      - a-vps-us
+    cap_add:
+      - NET_ADMIN
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: "0.5"
+    environment:
+      AETHER_BIN: aethermesh-router
+      AETHER_NAME: z-router-tiny
+      AETHER_KEY: ${NETLAB_KEY:-netlab-e2e-isolated-test-key-2026}
+      AETHER_DISABLE_STUN: "1"
+      AETHER_RELAY_ONLY: "1"
+      AETHER_DIRECT_LISTEN: 0.0.0.0:9528
+      AETHER_DIRECT_ADDR: 203.0.113.20:9528
+      AETHER_TRANSPORT: auto
+      GOMEMLIMIT: 16MiB
+      GOGC: "20"
+      GOMAXPROCS: "2"
+      TC_NETEM: "delay 5ms"
+    entrypoint: ["/usr/local/bin/node-entry.sh"]
+    networks:
+      wan_net:
+        ipv4_address: 203.0.113.20
+
+  # Symmetric NAT (NAT4) gateway bridging home_net <-> wan_net.
+  nat-home:
+    image: aethermesh-netlab:latest
+    container_name: netlab-nat-home
+    hostname: nat-home
+    depends_on:
+      - a-vps-us
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    environment:
+      NAT_MODE: symmetric
+    entrypoint: ["/usr/local/bin/nat-gateway.sh"]
+    networks:
+      wan_net:
+        ipv4_address: 203.0.113.100
+      home_net:
+        ipv4_address: 192.168.100.2
+
+  # Port-Restricted Cone NAT (NAT3) gateway bridging office_net <-> wan_net.
+  nat-office:
+    image: aethermesh-netlab:latest
+    container_name: netlab-nat-office
+    hostname: nat-office
+    depends_on:
+      - a-vps-us
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    environment:
+      NAT_MODE: port_restricted
+    entrypoint: ["/usr/local/bin/nat-gateway.sh"]
+    networks:
+      wan_net:
+        ipv4_address: 203.0.113.200
+      office_net:
+        ipv4_address: 10.50.0.2
+
+  # Edge client inside home_net (behind Symmetric NAT4). No direct L3 path to client-office.
+  client-home:
+    image: aethermesh-netlab:latest
+    container_name: netlab-client-home
+    hostname: client-home
+    depends_on:
+      - a-vps-us
+      - z-router-tiny
+      - nat-home
+    cap_add:
+      - NET_ADMIN
+    environment:
+      AETHER_BIN: aethermesh
+      AETHER_NAME: client-home
+      AETHER_KEY: ${NETLAB_KEY:-netlab-e2e-isolated-test-key-2026}
+      AETHER_DISABLE_STUN: "1"
+      AETHER_DIRECT_LISTEN: 0.0.0.0:9528
+      AETHER_BOOTSTRAP: 203.0.113.10:9528,203.0.113.20:9528
+      AETHER_TRANSPORT: auto
+      DEFAULT_GW: 192.168.100.2
+    entrypoint: ["/usr/local/bin/node-entry.sh"]
+    networks:
+      home_net:
+        ipv4_address: 192.168.100.10
+
+  # Edge client inside office_net (behind Port-Restricted NAT3). No direct L3 path to client-home.
+  client-office:
+    image: aethermesh-netlab:latest
+    container_name: netlab-client-office
+    hostname: client-office
+    depends_on:
+      - a-vps-us
+      - z-router-tiny
+      - nat-office
+    cap_add:
+      - NET_ADMIN
+    environment:
+      AETHER_BIN: aethermesh
+      AETHER_NAME: client-office
+      AETHER_KEY: ${NETLAB_KEY:-netlab-e2e-isolated-test-key-2026}
+      AETHER_DISABLE_STUN: "1"
+      AETHER_DIRECT_LISTEN: 0.0.0.0:9528
+      AETHER_BOOTSTRAP: 203.0.113.10:9528,203.0.113.20:9528
+      AETHER_TRANSPORT: auto
+      DEFAULT_GW: 10.50.0.2
+    entrypoint: ["/usr/local/bin/node-entry.sh"]
+    networks:
+      office_net:
+        ipv4_address: 10.50.0.10

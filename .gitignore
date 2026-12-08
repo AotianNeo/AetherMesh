@@ -6,4 +6,5 @@ dist/
 .DS_Store
 config.json
 cmd/aethermesh-setup/payload/
+test/netlab/bin/
 TODO.md

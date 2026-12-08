@@ -33,6 +33,11 @@ func darwinScrollLines(delta int) int32 {
 	if delta == 0 {
 		return 0
 	}
+	if delta > 600 {
+		delta = 600
+	} else if delta < -600 {
+		delta = -600
+	}
 	lines := -delta / 30
 	if lines == 0 {
 		if delta > 0 {
@@ -402,36 +407,39 @@ func darwinDragButton(mask uint32) int {
 	return 0
 }
 
-func injectJXAInput(ev protocol.DesktopInputEvent) error {
+func buildDarwinJXAOps(st *darwinInputTracker, ev protocol.DesktopInputEvent) []jxaOp {
 	var ops []jxaOp
-
-	darwinState.mu.Lock()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.heldKeys == nil {
+		st.heldKeys = make(map[uint16]bool)
+	}
 	switch ev.Kind {
 	case "move":
-		darwinState.lastWasRel = false
+		st.lastWasRel = false
 		ops = append(ops, jxaOp{
 			Op:    "move",
 			X:     ev.X,
 			Y:     ev.Y,
-			Drag:  darwinDragButton(darwinState.mouseButtons),
-			Flags: darwinState.modFlags,
+			Drag:  darwinDragButton(st.mouseButtons),
+			Flags: st.modFlags,
 		})
 	case "rel_move":
-		darwinState.lastWasRel = true
+		st.lastWasRel = true
 		ops = append(ops, jxaOp{
 			Op:    "rel_move",
 			DX:    ev.DX,
 			DY:    ev.DY,
-			Drag:  darwinDragButton(darwinState.mouseButtons),
-			Flags: darwinState.modFlags,
+			Drag:  darwinDragButton(st.mouseButtons),
+			Flags: st.modFlags,
 		})
 	case "down":
-		hasXY := (ev.X != 0 || ev.Y != 0) || !darwinState.lastWasRel
+		hasXY := (ev.X != 0 || ev.Y != 0) || !st.lastWasRel
 		btn := ev.Button
 		if btn < 0 || btn > 2 {
 			btn = 0
 		}
-		darwinState.mouseButtons |= 1 << uint(btn)
+		st.mouseButtons |= 1 << uint(btn)
 		ops = append(ops, jxaOp{
 			Op:         "mouse",
 			Kind:       "down",
@@ -440,15 +448,15 @@ func injectJXAInput(ev protocol.DesktopInputEvent) error {
 			Y:          ev.Y,
 			Button:     btn,
 			ClickState: 1,
-			Flags:      darwinState.modFlags,
+			Flags:      st.modFlags,
 		})
 	case "up":
-		hasXY := (ev.X != 0 || ev.Y != 0) || !darwinState.lastWasRel
+		hasXY := (ev.X != 0 || ev.Y != 0) || !st.lastWasRel
 		btn := ev.Button
 		if btn < 0 || btn > 2 {
 			btn = 0
 		}
-		darwinState.mouseButtons &^= 1 << uint(btn)
+		st.mouseButtons &^= 1 << uint(btn)
 		ops = append(ops, jxaOp{
 			Op:         "mouse",
 			Kind:       "up",
@@ -457,22 +465,22 @@ func injectJXAInput(ev protocol.DesktopInputEvent) error {
 			Y:          ev.Y,
 			Button:     btn,
 			ClickState: 1,
-			Flags:      darwinState.modFlags,
+			Flags:      st.modFlags,
 		})
 	case "dblclick":
-		hasXY := (ev.X != 0 || ev.Y != 0) || !darwinState.lastWasRel
+		hasXY := (ev.X != 0 || ev.Y != 0) || !st.lastWasRel
 		btn := ev.Button
 		if btn < 0 || btn > 2 {
 			btn = 0
 		}
-		darwinState.mouseButtons &^= 1 << uint(btn)
+		st.mouseButtons &^= 1 << uint(btn)
 		ops = append(ops, jxaOp{
 			Op:     "dblclick",
 			HasXY:  hasXY,
 			X:      ev.X,
 			Y:      ev.Y,
 			Button: btn,
-			Flags:  darwinState.modFlags,
+			Flags:  st.modFlags,
 		})
 	case "wheel":
 		sy := darwinScrollLines(ev.DeltaY)
@@ -485,7 +493,7 @@ func injectJXAInput(ev protocol.DesktopInputEvent) error {
 				Y:       ev.Y,
 				ScrollY: sy,
 				ScrollX: sx,
-				Flags:   darwinState.modFlags,
+				Flags:   st.modFlags,
 			})
 		}
 	case "key":
@@ -493,28 +501,28 @@ func injectJXAInput(ev protocol.DesktopInputEvent) error {
 		if vk, needsShift, ok := darwinResolveKey(ev.Key, ev.Code); ok {
 			if modFlag := darwinModifierFlagForKeyCode(vk); modFlag != 0 {
 				if ev.Pressed {
-					darwinState.modFlags |= modFlag
-					darwinState.heldKeys[vk] = true
+					st.modFlags |= modFlag
+					st.heldKeys[vk] = true
 				} else {
-					darwinState.modFlags &^= modFlag
-					delete(darwinState.heldKeys, vk)
+					st.modFlags &^= modFlag
+					delete(st.heldKeys, vk)
 				}
 				ops = append(ops, jxaOp{
 					Op:         "key",
 					VK:         vk,
 					Pressed:    ev.Pressed,
-					Flags:      darwinState.modFlags | extraFlags,
+					Flags:      st.modFlags | extraFlags,
 					ApplyFlags: true,
 				})
 			} else {
-				flags := darwinState.modFlags | extraFlags
+				flags := st.modFlags | extraFlags
 				if needsShift && (flags&cgFlagShift == 0) {
 					flags |= cgFlagShift
 				}
 				if ev.Pressed {
-					darwinState.heldKeys[vk] = true
+					st.heldKeys[vk] = true
 				} else {
-					delete(darwinState.heldKeys, vk)
+					delete(st.heldKeys, vk)
 				}
 				ops = append(ops, jxaOp{
 					Op:         "key",
@@ -524,7 +532,7 @@ func injectJXAInput(ev protocol.DesktopInputEvent) error {
 					ApplyFlags: true,
 				})
 			}
-		} else if ev.Pressed && ev.Key != "" && (darwinState.modFlags|extraFlags) == 0 {
+		} else if ev.Pressed && ev.Key != "" && (st.modFlags|extraFlags) == 0 {
 			for _, piece := range splitDarwinText(ev.Key) {
 				if piece.isSpecial {
 					ops = append(ops,
@@ -579,19 +587,19 @@ func injectJXAInput(ev protocol.DesktopInputEvent) error {
 	case "release_all":
 		var buttons []int
 		for b := 0; b <= 2; b++ {
-			if darwinState.mouseButtons&(1<<uint(b)) != 0 {
+			if st.mouseButtons&(1<<uint(b)) != 0 {
 				buttons = append(buttons, b)
 			}
 		}
-		darwinState.mouseButtons = 0
-		darwinState.modFlags = 0
+		st.mouseButtons = 0
+		st.modFlags = 0
 		seenVK := make(map[uint16]bool)
 		var vks []uint16
-		for vk := range darwinState.heldKeys {
+		for vk := range st.heldKeys {
 			seenVK[vk] = true
 			vks = append(vks, vk)
 		}
-		darwinState.heldKeys = make(map[uint16]bool)
+		st.heldKeys = make(map[uint16]bool)
 		for _, mvk := range []uint16{0x37, 0x36, 0x3B, 0x3E, 0x3A, 0x3D, 0x38, 0x3C} {
 			if !seenVK[mvk] {
 				vks = append(vks, mvk)
@@ -599,7 +607,10 @@ func injectJXAInput(ev protocol.DesktopInputEvent) error {
 		}
 		ops = append(ops, jxaOp{Op: "release_all", Buttons: buttons, VKs: vks})
 	}
-	darwinState.mu.Unlock()
+	return ops
+}
 
+func injectJXAInput(ev protocol.DesktopInputEvent) error {
+	ops := buildDarwinJXAOps(&darwinState, ev)
 	return jxaWorker.sendOps(ops)
 }

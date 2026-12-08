@@ -3,18 +3,34 @@ package tunnel
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/protocol"
+	"github.com/google/uuid"
 )
 
 type managedTCPConn struct {
-	conn    net.Conn
-	writeMu sync.Mutex
-	reorder *ReorderBuffer
+	conn     net.Conn
+	writeMu  sync.Mutex
+	reorder  *ReorderBuffer
+	gapTimer *time.Timer
+}
+
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 // TCPManager manages multiplexed remote TCP connections opened on the Host for
@@ -102,18 +118,66 @@ func (m *TCPManager) WriteSeq(streamID string, seq uint64, dataB64 string) error
 		return fmt.Errorf("tcp stream %s not found", streamID)
 	}
 	mc.writeMu.Lock()
-	defer mc.writeMu.Unlock()
 	chunks, err := mc.reorder.Push(seq, raw)
 	if err != nil {
-		_ = mc.conn.Close()
+		if mc.gapTimer != nil {
+			mc.gapTimer.Stop()
+			mc.gapTimer = nil
+		}
+		mc.writeMu.Unlock()
+		m.Close(streamID)
 		return err
 	}
+	if mc.reorder.HasPending() {
+		wait := mc.reorder.gapTimeout + 50*time.Millisecond
+		if mc.gapTimer == nil {
+			mc.gapTimer = time.AfterFunc(wait, func() {
+				m.checkStreamGapTimeout(streamID, mc)
+			})
+		} else {
+			mc.gapTimer.Reset(wait)
+		}
+	} else if mc.gapTimer != nil {
+		mc.gapTimer.Stop()
+		mc.gapTimer = nil
+	}
 	for _, ch := range chunks {
-		if _, err := mc.conn.Write(ch); err != nil {
-			return err
+		if werr := writeFull(mc.conn, ch); werr != nil {
+			if mc.gapTimer != nil {
+				mc.gapTimer.Stop()
+				mc.gapTimer = nil
+			}
+			mc.writeMu.Unlock()
+			m.Close(streamID)
+			return werr
 		}
 	}
+	mc.writeMu.Unlock()
 	return nil
+}
+
+func (m *TCPManager) checkStreamGapTimeout(streamID string, mc *managedTCPConn) {
+	mc.writeMu.Lock()
+	err := mc.reorder.CheckGapTimeout()
+	if err == nil && mc.reorder.HasPending() {
+		rem := mc.reorder.gapTimeout - mc.reorder.now().Sub(mc.reorder.gapStart) + 25*time.Millisecond
+		if rem < 25*time.Millisecond {
+			rem = 25 * time.Millisecond
+		}
+		if mc.gapTimer != nil {
+			mc.gapTimer.Reset(rem)
+		}
+		mc.writeMu.Unlock()
+		return
+	}
+	if mc.gapTimer != nil {
+		mc.gapTimer.Stop()
+		mc.gapTimer = nil
+	}
+	mc.writeMu.Unlock()
+	if err != nil {
+		m.Close(streamID)
+	}
 }
 
 func (m *TCPManager) Close(streamID string) {
@@ -124,19 +188,31 @@ func (m *TCPManager) Close(streamID string) {
 	}
 	m.mu.Unlock()
 	if ok {
+		mc.writeMu.Lock()
+		if mc.gapTimer != nil {
+			mc.gapTimer.Stop()
+			mc.gapTimer = nil
+		}
+		mc.writeMu.Unlock()
 		_ = mc.conn.Close()
 	}
 }
 
 func (m *TCPManager) CloseAll() {
 	m.mu.Lock()
-	all := make([]net.Conn, 0, len(m.conns))
+	all := make([]*managedTCPConn, 0, len(m.conns))
 	for id, mc := range m.conns {
-		all = append(all, mc.conn)
+		all = append(all, mc)
 		delete(m.conns, id)
 	}
 	m.mu.Unlock()
-	for _, c := range all {
-		_ = c.Close()
+	for _, mc := range all {
+		mc.writeMu.Lock()
+		if mc.gapTimer != nil {
+			mc.gapTimer.Stop()
+			mc.gapTimer = nil
+		}
+		mc.writeMu.Unlock()
+		_ = mc.conn.Close()
 	}
 }

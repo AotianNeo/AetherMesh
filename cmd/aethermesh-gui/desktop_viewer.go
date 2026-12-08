@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/protocol"
+	"github.com/coder/websocket"
 )
 
 type desktopViewer struct {

@@ -69,11 +69,11 @@ func ConnectMulti(ctx context.Context, opts MultiOptions) (Channel, error) {
 
 	mctx, cancel := context.WithCancel(context.Background())
 	m := &multiChannel{
-		opts:    opts,
-		ctx:     mctx,
-		cancel:  cancel,
-		conns:   make(map[string]Channel),
-		errs:    make(map[string]string),
+		opts:      opts,
+		ctx:       mctx,
+		cancel:    cancel,
+		conns:     make(map[string]Channel),
+		errs:      make(map[string]string),
 		seen:      make(map[string]time.Time),
 		recvCh:    make(chan Message, 256),
 		readyCh:   make(chan struct{}),
@@ -264,6 +264,11 @@ func (m *multiChannel) isDuplicate(msg Message) bool {
 	h.Write([]byte(msg.ToNode))
 	h.Write([]byte{0})
 	h.Write([]byte(msg.SDP))
+	h.Write([]byte{0})
+	h.Write([]byte(msg.EncMeta))
+	h.Write([]byte{0})
+	var tsBuf [16]byte
+	h.Write(fmt.Appendf(tsBuf[:0], "%d:%d", msg.Timestamp, msg.VisionTCPPort))
 	for _, nb := range msg.Neighbors {
 		h.Write([]byte{0})
 		h.Write([]byte(nb))
@@ -272,20 +277,36 @@ func (m *multiChannel) isDuplicate(msg Message) bool {
 		h.Write([]byte{0})
 		h.Write([]byte(c))
 	}
+	for _, da := range msg.DirectAddrs {
+		h.Write([]byte{0})
+		h.Write([]byte(da))
+	}
 	key := hex.EncodeToString(h.Sum(nil)[:16])
 
+	const dedupTTL = 3 * time.Minute
+	const dedupMax = 2048
 	now := time.Now()
 	m.dedupMu.Lock()
 	defer m.dedupMu.Unlock()
-	if len(m.seen) > 512 {
+	if ts, dup := m.seen[key]; dup && now.Sub(ts) <= dedupTTL {
+		return true
+	}
+	if len(m.seen) >= 512 {
 		for k, ts := range m.seen {
-			if now.Sub(ts) > 3*time.Minute {
+			if now.Sub(ts) > dedupTTL {
 				delete(m.seen, k)
 			}
 		}
-	}
-	if _, dup := m.seen[key]; dup {
-		return true
+		if len(m.seen) >= dedupMax {
+			evicted := 0
+			for k := range m.seen {
+				delete(m.seen, k)
+				evicted++
+				if evicted >= dedupMax/2 {
+					break
+				}
+			}
+		}
 	}
 	m.seen[key] = now
 	return false
@@ -326,6 +347,9 @@ func (m *multiChannel) Send(ctx context.Context, msg Message) error {
 
 	if len(targets) == 0 {
 		return errors.New("no signaling channels currently online")
+	}
+	if msg.Timestamp == 0 {
+		msg.Timestamp = time.Now().Unix()
 	}
 
 	type res struct {

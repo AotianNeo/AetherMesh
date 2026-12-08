@@ -46,7 +46,7 @@ func readBinaryString(src []byte, off int) (string, int, error) {
 	if n > maxBinaryFieldLen {
 		return "", off, fmt.Errorf("binary string length %d exceeds max %d", n, maxBinaryFieldLen)
 	}
-	if off+int(n) > len(src) {
+	if int(n) > len(src)-off {
 		return "", off, errors.New("truncated binary string field")
 	}
 	s := string(src[off : off+int(n)])

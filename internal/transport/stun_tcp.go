@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -52,6 +53,9 @@ func probePublicTCPAddr(ctx context.Context, localPort uint16, stunTCPAddrs []st
 }
 
 func probeSingleTCPSTUN(ctx context.Context, localPort uint16, server string, strictLocalPort bool) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d := net.Dialer{
 		Timeout: 2500 * time.Millisecond,
 		Control: ReusePortDialControl,
@@ -70,7 +74,16 @@ func probeSingleTCPSTUN(ctx context.Context, localPort uint16, server string, st
 		}
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stop()
 
 	var req [20]byte
 	binary.BigEndian.PutUint16(req[0:2], 0x0001) // Binding Request
@@ -79,21 +92,32 @@ func probeSingleTCPSTUN(ctx context.Context, localPort uint16, server string, st
 	_, _ = rand.Read(req[8:20])
 
 	if _, err := conn.Write(req[:]); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
 	var hdr [20]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
-	if binary.BigEndian.Uint16(hdr[0:2]) != 0x0101 || binary.BigEndian.Uint32(hdr[4:8]) != 0x2112A442 {
+	if binary.BigEndian.Uint16(hdr[0:2]) != 0x0101 ||
+		binary.BigEndian.Uint32(hdr[4:8]) != 0x2112A442 ||
+		!bytes.Equal(hdr[8:20], req[8:20]) {
 		return "", errors.New("invalid stun tcp response header")
 	}
 	msgLen := int(binary.BigEndian.Uint16(hdr[2:4]))
-	if msgLen <= 0 || msgLen > 1024 {
+	if msgLen <= 0 || msgLen > 1024 || msgLen%4 != 0 {
 		return "", errors.New("invalid stun tcp response length")
 	}
 	body := make([]byte, msgLen)
 	if _, err := io.ReadFull(conn, body); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", err
 	}
 	ip, port, ok := parseSTUNMappedAddr(body, hdr[4:20])
@@ -107,7 +131,13 @@ func probeSingleTCPSTUN(ctx context.Context, localPort uint16, server string, st
 }
 
 func parseSTUNMappedAddr(attrs, magicAndTx []byte) (net.IP, uint16, bool) {
+	if len(magicAndTx) < 4 {
+		return nil, 0, false
+	}
 	const magicCookie uint32 = 0x2112A442
+	var fallbackIP net.IP
+	var fallbackPort uint16
+
 	off := 0
 	for off+4 <= len(attrs) {
 		aType := binary.BigEndian.Uint16(attrs[off : off+2])
@@ -120,19 +150,27 @@ func parseSTUNMappedAddr(attrs, magicAndTx []byte) (net.IP, uint16, bool) {
 		pad := (4 - (aLen % 4)) % 4
 		off += aLen + pad
 
-		if aType == 0x0020 && len(val) >= 8 && val[1] == 0x01 { // XOR-MAPPED-ADDRESS IPv4
+		if aType == 0x0020 && len(val) >= 8 && val[1] == 0x01 { // XOR-MAPPED-ADDRESS IPv4 (preferred over ALG-mutable MAPPED-ADDRESS)
 			port := binary.BigEndian.Uint16(val[2:4]) ^ uint16(magicCookie>>16)
 			ip := make(net.IP, 4)
 			for i := 0; i < 4; i++ {
 				ip[i] = val[4+i] ^ magicAndTx[i]
 			}
-			return ip, port, true
+			if port > 0 && !ip.IsUnspecified() {
+				return ip, port, true
+			}
 		}
-		if aType == 0x0001 && len(val) >= 8 && val[1] == 0x01 { // MAPPED-ADDRESS IPv4
+		if aType == 0x0001 && len(val) >= 8 && val[1] == 0x01 && fallbackIP == nil { // MAPPED-ADDRESS IPv4 fallback
 			port := binary.BigEndian.Uint16(val[2:4])
 			ip := net.IPv4(val[4], val[5], val[6], val[7]).To4()
-			return ip, port, true
+			if port > 0 && !ip.IsUnspecified() {
+				fallbackIP = ip
+				fallbackPort = port
+			}
 		}
+	}
+	if fallbackIP != nil {
+		return fallbackIP, fallbackPort, true
 	}
 	return nil, 0, false
 }

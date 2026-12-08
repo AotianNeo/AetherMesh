@@ -64,7 +64,7 @@ func TestAPINetworkRefreshEndpoint(t *testing.T) {
 	h := eng.Handler()
 
 	// Unauthenticated request must be rejected.
-	reqUnauth := httptest.NewRequest(http.MethodPost, "/api/network/refresh", bytes.NewBufferString(`{"dns":["203.0.113.53"]}`))
+	reqUnauth := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18089/api/network/refresh", bytes.NewBufferString(`{"dns":["203.0.113.53"]}`))
 	reqUnauth.RemoteAddr = "127.0.0.1:54321"
 	recUnauth := httptest.NewRecorder()
 	h.ServeHTTP(recUnauth, reqUnauth)
@@ -73,7 +73,7 @@ func TestAPINetworkRefreshEndpoint(t *testing.T) {
 	}
 
 	body := `{"dns":["198.18.0.2","203.0.113.53"],"interface":"rmnet_data3","transport":"cellular"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/network/refresh", bytes.NewBufferString(body))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18089/api/network/refresh", bytes.NewBufferString(body))
 	req.RemoteAddr = "127.0.0.1:54321"
 	req.Header.Set("X-Aether-Token", "test-mobile-token-123456")
 	req.Header.Set("Content-Type", "application/json")
@@ -267,7 +267,7 @@ func TestUserspaceTUNRouterHandoverPreservesFlow(t *testing.T) {
 	router.PushPacket(buildTestTCPPacket(clientIP, remoteIP, clientPort, remotePort, clientSeq, srvAck, tcpFlagPSH|tcpFlagACK, msg2))
 	clientSeq += uint32(len(msg2))
 
-	req := httptest.NewRequest(http.MethodPost, "/api/network/refresh",
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18089/api/network/refresh",
 		bytes.NewBufferString(`{"dns":["203.0.113.53"],"interface":"rmnet_data3","transport":"cellular"}`))
 	req.RemoteAddr = "127.0.0.1:54322"
 	req.Header.Set("X-Aether-Token", "handover-tun-token")

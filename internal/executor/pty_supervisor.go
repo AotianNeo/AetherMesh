@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/protocol"
+	"github.com/google/uuid"
 )
 
 type supervisedPTY struct {
@@ -28,6 +28,19 @@ type supervisedPTY struct {
 	scrollback  []byte
 	subscribers map[string]struct{}
 	alive       bool
+}
+
+func (p *supervisedPTY) isAlive() bool {
+	p.mu.Lock()
+	v := p.alive
+	p.mu.Unlock()
+	return v
+}
+
+func (p *supervisedPTY) markDead() {
+	p.mu.Lock()
+	p.alive = false
+	p.mu.Unlock()
 }
 
 func (p *supervisedPTY) send(f ptyIPCFrame) error {
@@ -362,7 +375,7 @@ func (s *PTYSupervisor) Open(subscriberID string, req protocol.PTYOpenRequest) (
 
 func (s *PTYSupervisor) connectDaemon(meta ptyDaemonMeta, subscriberID string) (*supervisedPTY, error) {
 	s.mu.Lock()
-	if existing, ok := s.conns[meta.PTYID]; ok && existing.alive {
+	if existing, ok := s.conns[meta.PTYID]; ok && existing.isAlive() {
 		existing.addSubscriber(subscriberID)
 		s.mu.Unlock()
 		return existing, nil
@@ -413,7 +426,7 @@ func (s *PTYSupervisor) connectDaemon(meta ptyDaemonMeta, subscriberID string) (
 	sp.addSubscriber(subscriberID)
 
 	s.mu.Lock()
-	if existing, ok := s.conns[meta.PTYID]; ok && existing.alive {
+	if existing, ok := s.conns[meta.PTYID]; ok && existing.isAlive() {
 		existing.addSubscriber(subscriberID)
 		s.mu.Unlock()
 		_ = conn.Close()
@@ -429,9 +442,7 @@ func (s *PTYSupervisor) connectDaemon(meta ptyDaemonMeta, subscriberID string) (
 func (s *PTYSupervisor) readDaemonLoop(sp *supervisedPTY, scanner *bufio.Scanner) {
 	defer func() {
 		_ = sp.conn.Close()
-		sp.mu.Lock()
-		sp.alive = false
-		sp.mu.Unlock()
+		sp.markDead()
 		s.mu.Lock()
 		if cur, ok := s.conns[sp.meta.PTYID]; ok && cur == sp {
 			delete(s.conns, sp.meta.PTYID)
@@ -456,9 +467,11 @@ func (s *PTYSupervisor) readDaemonLoop(sp *supervisedPTY, scanner *bufio.Scanner
 				}
 			}
 		case "exit":
-			sp.mu.Lock()
-			sp.alive = false
-			sp.mu.Unlock()
+			sp.markDead()
+			s.mu.Lock()
+			delete(s.acls, sp.meta.PTYID)
+			s.mu.Unlock()
+			_ = os.Remove(s.aclPath(sp.meta.PTYID))
 			if s.onExit != nil {
 				subs := sp.listSubscribers()
 				if len(subs) > 0 {
@@ -475,7 +488,7 @@ func (s *PTYSupervisor) ensureConnected(ptyID, subscriberID string) (*supervised
 		return nil, err
 	}
 	s.mu.Lock()
-	if sp, ok := s.conns[ptyID]; ok && sp.alive {
+	if sp, ok := s.conns[ptyID]; ok && sp.isAlive() {
 		sp.addSubscriber(subscriberID)
 		s.mu.Unlock()
 		return sp, nil
@@ -492,6 +505,9 @@ func (s *PTYSupervisor) ensureConnected(ptyID, subscriberID string) (*supervised
 	}
 	sp, err := s.connectDaemon(meta, subscriberID)
 	if err != nil {
+		s.mu.Lock()
+		delete(s.acls, ptyID)
+		s.mu.Unlock()
 		_ = os.Remove(s.metaPath(ptyID))
 		_ = os.Remove(s.aclPath(ptyID))
 		return nil, fmt.Errorf("pty %s is no longer alive: %w", ptyID, err)
@@ -521,6 +537,9 @@ func (s *PTYSupervisor) List(subscriberID string) []protocol.PTYSessionInfo {
 		}
 		sp, err := s.ensureConnected(ptyID, "")
 		if err != nil {
+			s.mu.Lock()
+			delete(s.acls, ptyID)
+			s.mu.Unlock()
 			_ = os.Remove(filepath.Join(s.metaDir, name))
 			_ = os.Remove(s.aclPath(ptyID))
 			continue

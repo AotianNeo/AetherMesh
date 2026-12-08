@@ -225,3 +225,156 @@ func TestPeerUpdateAPKFlowRootSilentAndHashMismatch(t *testing.T) {
 	}
 	cMu.Unlock()
 }
+
+func TestPeerUpdateWindowsDiscoveryAndRejectAPK(t *testing.T) {
+	tmp := t.TempDir()
+	winExe := make([]byte, 128*1024)
+	winExe[0] = 'M'
+	winExe[1] = 'Z'
+	winPath := filepath.Join(tmp, "AetherMesh-Setup.exe")
+	if err := os.WriteFile(winPath, winExe, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	apkPath := filepath.Join(tmp, "AetherMesh-arm64.apk")
+	if err := os.WriteFile(apkPath, makeFakeAPK(4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AETHERMESH_WIN_SETUP_PATH", winPath)
+	t.Setenv("AETHERMESH_APK_PATH", apkPath)
+
+	var (
+		mu       sync.Mutex
+		written  = map[string][]byte{}
+		sysCalls int
+	)
+	winStub := newStubGUIDesktopMeshClient()
+	winStub.callFn = func(target, method string, rawParams json.RawMessage) (any, []string, error) {
+		switch method {
+		case protocol.MethodSysInfo:
+			mu.Lock()
+			sysCalls++
+			n := sysCalls
+			mu.Unlock()
+			return protocol.SysInfoResponse{
+				OS:        "windows",
+				Arch:      "amd64",
+				IsAdmin:   true,
+				PID:       4000 + n,
+				StartedAt: 1000 + int64(n),
+				BuildHash: "newwinhash",
+			}, []string{"direct"}, nil
+		case protocol.MethodFileWrite:
+			var req protocol.FileWriteRequest
+			if err := json.Unmarshal(rawParams, &req); err != nil {
+				return nil, nil, err
+			}
+			raw, err := base64.StdEncoding.DecodeString(req.ContentBase64)
+			if err != nil {
+				return nil, nil, err
+			}
+			mu.Lock()
+			if req.Append {
+				written[req.Path] = append(written[req.Path], raw...)
+			} else {
+				written[req.Path] = append([]byte(nil), raw...)
+			}
+			mu.Unlock()
+			return protocol.FileWriteResponse{Path: req.Path, BytesWritten: len(raw)}, []string{"direct"}, nil
+		case protocol.MethodExec:
+			var req protocol.ExecRequest
+			if err := json.Unmarshal(rawParams, &req); err != nil {
+				return nil, nil, err
+			}
+			var stdout string
+			if strings.Contains(req.Command, "TEMP=") {
+				stdout = "TEMP=C:\\Temp\nDESK=C:\\Users\\Admin\\Desktop\nEXE=C:\\Program Files\\AetherMesh\\AetherMesh.exe\n"
+			} else if strings.Contains(req.Command, "Get-FileHash") {
+				mu.Lock()
+				var data []byte
+				for _, v := range written {
+					data = v
+				}
+				mu.Unlock()
+				sum := sha256.Sum256(data)
+				stdout = hex.EncodeToString(sum[:]) + "\n"
+			} else if strings.Contains(req.Command, "WIN_SETUP_LAUNCHED") {
+				stdout = "WIN_SETUP_LAUNCHED\n"
+			}
+			return protocol.ExecResponse{Stdout: stdout, ExitCode: 0}, []string{"direct"}, nil
+		default:
+			return map[string]any{"ok": true}, []string{"direct"}, nil
+		}
+	}
+
+	st := newAppState(guiConfig{NodeName: "mac-host"})
+	st.desktopClientOverride = winStub
+	st.peerUpdater.settleDelay = 5 * time.Millisecond
+	st.peerUpdater.reconnectInterval = 10 * time.Millisecond
+	st.peerUpdater.reconnectTimeout = 2 * time.Second
+	handler := st.routes()
+
+	// 1. local-package?os=windows must discover AetherMesh-Setup.exe (NOT APK).
+	reqPkg := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/api/peer/update/local-package?os=windows&arch=amd64", nil)
+	reqPkg.RemoteAddr = "127.0.0.1:54321"
+	reqPkg.Host = "127.0.0.1:10809"
+	reqPkg.Header.Set("X-Aether-Token", st.sessionToken)
+	recPkg := httptest.NewRecorder()
+	handler.ServeHTTP(recPkg, reqPkg)
+	if recPkg.Code != http.StatusOK {
+		t.Fatalf("windows local-package status=%d body=%s", recPkg.Code, recPkg.Body.String())
+	}
+	var pkgInfo localPackageInfo
+	if err := json.Unmarshal(recPkg.Body.Bytes(), &pkgInfo); err != nil {
+		t.Fatal(err)
+	}
+	if !pkgInfo.Found || pkgInfo.Platform != "windows" || pkgInfo.Kind != "exe" || pkgInfo.Filename != "AetherMesh-Setup.exe" {
+		t.Fatalf("unexpected windows local package: %+v", pkgInfo)
+	}
+
+	// 2. Attempting to push an APK to a Windows target must be rejected with HTTP 400.
+	badBody := `{"target":"DESKTOP-WIN","target_os":"windows","package_path":"` + filepath.ToSlash(apkPath) + `"}`
+	reqReject := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:10809/api/peer/update/start", bytes.NewBufferString(badBody))
+	reqReject.RemoteAddr = "127.0.0.1:54321"
+	reqReject.Host = "127.0.0.1:10809"
+	reqReject.Header.Set("Content-Type", "application/json")
+	reqReject.Header.Set("X-Aether-Token", st.sessionToken)
+	recReject := httptest.NewRecorder()
+	handler.ServeHTTP(recReject, reqReject)
+	if recReject.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 when pushing APK to Windows, got %d body=%s", recReject.Code, recReject.Body.String())
+	}
+
+	// 3. Pushing valid Windows Setup EXE completes end-to-end with silent install & reconnect.
+	reqStart := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:10809/api/peer/update/start", bytes.NewBufferString(`{"target":"DESKTOP-WIN","target_os":"windows","target_arch":"amd64"}`))
+	reqStart.RemoteAddr = "127.0.0.1:54321"
+	reqStart.Host = "127.0.0.1:10809"
+	reqStart.Header.Set("Content-Type", "application/json")
+	reqStart.Header.Set("X-Aether-Token", st.sessionToken)
+	recStart := httptest.NewRecorder()
+	handler.ServeHTTP(recStart, reqStart)
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("windows start status=%d body=%s", recStart.Code, recStart.Body.String())
+	}
+	var startResp struct {
+		Job peerUpdateJob `json:"job"`
+	}
+	_ = json.Unmarshal(recStart.Body.Bytes(), &startResp)
+	var finalJob peerUpdateJob
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		reqSt := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/api/peer/update/status?job_id="+startResp.Job.ID, nil)
+		reqSt.RemoteAddr = "127.0.0.1:54321"
+		reqSt.Host = "127.0.0.1:10809"
+		reqSt.Header.Set("X-Aether-Token", st.sessionToken)
+		recSt := httptest.NewRecorder()
+		handler.ServeHTTP(recSt, reqSt)
+		_ = json.Unmarshal(recSt.Body.Bytes(), &finalJob)
+		if finalJob.State == "done" || finalJob.State == "error" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalJob.State != "done" || finalJob.InstallMode != "win_setup_silent" || finalJob.Percent != 100 {
+		t.Fatalf("expected win_setup_silent done job, got: %+v", finalJob)
+	}
+}

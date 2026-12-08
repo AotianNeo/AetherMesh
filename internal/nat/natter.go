@@ -40,13 +40,13 @@ var DefaultNatterKeepaliveTargets = []string{
 // NatterConfig configures Natter-style NAT1 (Full Cone / Endpoint-Independent Mapping)
 // persistent TCP port exposure sharing the exact local port of a SO_REUSEPORT listener.
 type NatterConfig struct {
-	LocalPort         int
-	STUNServers       []string
-	KeepaliveTargets  []string
-	KeepaliveInterval time.Duration
-	RequireDualSTUN   bool // When true (default in Manager), verifies consistent mapping across 2 STUN servers
+	LocalPort           int
+	STUNServers         []string
+	KeepaliveTargets    []string
+	KeepaliveInterval   time.Duration
+	RequireDualSTUN     bool // When true (default in Manager), verifies consistent mapping across 2 STUN servers
 	AllowPrivateForTest bool
-	OnChange          func(publicAddr string)
+	OnChange            func(publicAddr string)
 }
 
 // Natter maintains a persistent outbound TCP keepalive connection bound to the exact
@@ -60,8 +60,9 @@ type Natter struct {
 	natType     string // "unknown", "eim-nat1", "symmetric"
 	keepaliveTo string
 
-	cancel context.CancelFunc
-	doneCh chan struct{}
+	cancel    context.CancelFunc
+	doneCh    chan struct{}
+	closeOnce sync.Once
 }
 
 // StartNatter starts the background Natter NAT1 keeper bound to cfg.LocalPort.
@@ -111,8 +112,10 @@ func (n *Natter) Close() error {
 	if n == nil {
 		return nil
 	}
-	n.cancel()
-	<-n.doneCh
+	n.closeOnce.Do(func() {
+		n.cancel()
+		<-n.doneCh
+	})
 	return nil
 }
 
@@ -272,29 +275,47 @@ func (n *Natter) dialKeepalive(ctx context.Context) (net.Conn, string, error) {
 }
 
 func (n *Natter) holdKeepalive(ctx context.Context, conn net.Conn, target, currentPub string) {
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stop()
+
 	host, _, err := net.SplitHostPort(target)
 	if err != nil {
 		host = target
 	}
 	req := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: AetherMesh-Natter/1.0\r\nConnection: keep-alive\r\n\r\n", host)
-	br := bufio.NewReaderSize(conn, 1024)
+	br := bufio.NewReaderSize(conn, 4096)
 
 	sendHead := func() error {
 		_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
 		if _, err := io.WriteString(conn, req); err != nil {
 			return err
 		}
-		// Drain response headers up to blank line (\r\n).
-		lines := 0
-		for lines < 32 {
-			line, err := br.ReadString('\n')
+		// Drain response headers up to blank line (\r\n) with bounded line & header size.
+		const maxHeaderLines = 128
+		const maxHeaderBytes = 16 * 1024
+		totalBytes := 0
+		foundBlank := false
+		for lines := 0; lines < maxHeaderLines; lines++ {
+			slice, err := br.ReadSlice('\n')
+			totalBytes += len(slice)
+			if totalBytes > maxHeaderBytes {
+				return errors.New("natter keepalive response headers too large")
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				return errors.New("natter keepalive header line too long")
+			}
 			if err != nil {
 				return err
 			}
-			lines++
-			if line == "\r\n" || line == "\n" {
+			if string(slice) == "\r\n" || string(slice) == "\n" {
+				foundBlank = true
 				break
 			}
+		}
+		if !foundBlank {
+			return errors.New("natter keepalive missing end of headers")
 		}
 		_ = conn.SetDeadline(time.Time{})
 		return nil

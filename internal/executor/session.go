@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/protocol"
+	"github.com/google/uuid"
 )
 
 type shellSession struct {
@@ -85,6 +85,14 @@ func (m *SessionManager) Exec(ctx context.Context, eng *Engine, req protocol.Ses
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if st, err := os.Stat(s.cwd); err != nil || !st.IsDir() {
+		if wd, werr := os.Getwd(); werr == nil && wd != "" {
+			s.cwd = wd
+		} else {
+			s.cwd = os.TempDir()
+		}
+	}
 
 	marker := "__AETHERMESH_CWD_" + uuid.NewString()[:8] + "__"
 	var wrapped string

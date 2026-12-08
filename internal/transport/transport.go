@@ -94,20 +94,40 @@ type DialOptions struct {
 	LinkKey       []byte // Optional shared key for stealth authenticated handshake
 }
 
+func writeAll(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
 func writeLenFrame(w io.Writer, data []byte) error {
 	if len(data) > MaxFrameBytes {
 		return fmt.Errorf("frame too large: %d > %d", len(data), MaxFrameBytes)
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
 	if len(data) == 0 {
-		return nil
+		return writeAll(w, hdr[:])
 	}
-	_, err := w.Write(data)
-	return err
+	bufs := net.Buffers{hdr[:], data}
+	for len(bufs) > 0 {
+		n, err := bufs.WriteTo(w)
+		if err != nil {
+			return err
+		}
+		if n <= 0 && len(bufs) > 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 func readLenFrame(r io.Reader) ([]byte, error) {
@@ -153,11 +173,16 @@ func exchangeRouteID(ctx context.Context, conn FrameConn, localRouteID string) (
 	if len(localRouteID) > maxRouteIDLen {
 		return "", fmt.Errorf("local route id too long")
 	}
+	var stop func() bool
 	if ctx != nil {
-		stop := context.AfterFunc(ctx, func() {
+		stop = context.AfterFunc(ctx, func() {
 			_ = conn.Close()
 		})
-		defer stop()
+		defer func() {
+			if stop != nil {
+				stop()
+			}
+		}()
 	}
 	hello := append([]byte(linkMagic), []byte(localRouteID)...)
 	if err := conn.WriteFrame(hello); err != nil {
@@ -173,6 +198,11 @@ func exchangeRouteID(ctx context.Context, conn FrameConn, localRouteID string) (
 		}
 		return "", err
 	}
+	if stop != nil && !stop() {
+		_ = conn.Close()
+		return "", ctx.Err()
+	}
+	stop = nil
 	if len(peerHello) < len(linkMagic) || string(peerHello[:len(linkMagic)]) != linkMagic {
 		return "", fmt.Errorf("invalid transport handshake magic")
 	}

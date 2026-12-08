@@ -75,7 +75,7 @@ func capturePlatformScreen(maxWidth, quality int, showCursor bool) ([]byte, int,
 	wRet, _, _ := procGetSystemMetrics.Call(smCxScreen)
 	hRet, _, _ := procGetSystemMetrics.Call(smCyScreen)
 	w, h := int(wRet), int(hRet)
-	if w <= 0 || h <= 0 {
+	if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
 		return nil, 0, 0, fmt.Errorf("invalid screen dimensions %dx%d", w, h)
 	}
 
@@ -97,7 +97,10 @@ func capturePlatformScreen(maxWidth, quality int, showCursor bool) ([]byte, int,
 	}
 	defer procDeleteObject.Call(hBmp)
 
-	oldObj, _, _ := procSelectObject.Call(hdcMem, hBmp)
+	oldObj, _, err := procSelectObject.Call(hdcMem, hBmp)
+	if oldObj == 0 || oldObj == ^uintptr(0) {
+		return nil, 0, 0, fmt.Errorf("SelectObject failed: %v", err)
+	}
 	defer procSelectObject.Call(hdcMem, oldObj)
 
 	ok, _, err := procBitBlt.Call(hdcMem, 0, 0, uintptr(w), uintptr(h), hdcScreen, 0, 0, srcCopy)

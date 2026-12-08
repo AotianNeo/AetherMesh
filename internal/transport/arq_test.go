@@ -98,9 +98,9 @@ func (c *simDatagramConn) Close() error {
 	c.mu.Unlock()
 	return nil
 }
-func (c *simDatagramConn) LocalAddr() net.Addr              { return c.local }
-func (c *simDatagramConn) RemoteAddr() net.Addr             { return c.remote }
-func (c *simDatagramConn) SetDeadline(t time.Time) error    { return c.SetReadDeadline(t) }
+func (c *simDatagramConn) LocalAddr() net.Addr           { return c.local }
+func (c *simDatagramConn) RemoteAddr() net.Addr          { return c.remote }
+func (c *simDatagramConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
 func (c *simDatagramConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.deadline = t
@@ -128,9 +128,9 @@ func TestARQEncryptedDatagramLossyTransferAndZeroLeak(t *testing.T) {
 	defer cancel()
 
 	var (
-		cliFC, srvFC FrameConn
+		cliFC, srvFC   FrameConn
 		cliErr, srvErr error
-		wg sync.WaitGroup
+		wg             sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {

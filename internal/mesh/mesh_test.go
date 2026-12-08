@@ -145,7 +145,6 @@ func TestMeshMultiHopRelay(t *testing.T) {
 	t.Logf("Relayed 128KB file transfer A <-> B <-> C verified byte-exact!")
 }
 
-
 // TestMeshGlobalSharedRelayWithUserIsolation verifies the I2P-style architecture:
 // All users join the same shared Mesh backbone and transparently relay encrypted packets
 // for each other, while users with different UserKeys remain completely invisible to
@@ -300,7 +299,6 @@ func TestMeshGlobalSharedRelayWithUserIsolation(t *testing.T) {
 	}
 	t.Logf("Unauthorized cross-key RPC from Bob to Alice cleanly dropped!")
 }
-
 
 // TestMeshFriendChatAndIntranetIsolation verifies that two friends (different UserKeys)
 // who trust each other with scope "chat" can exchange E2E encrypted chat messages across

@@ -129,10 +129,20 @@ func (n *Node) savePeerCacheSnapshot() {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return
 	}
-	tmp := path + ".tmp"
-	_ = os.Remove(tmp)
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, path)
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".known_peers-*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Chmod(0o600)
+	_, werr := tmpFile.Write(raw)
+	cerr := tmpFile.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 	}
 }
 

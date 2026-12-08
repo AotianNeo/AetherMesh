@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,14 +53,15 @@ type vpnSettings struct {
 // Engine is the shared mobile core embedded identically in Android
 // (libaethermesh_engine.so) and iOS (libaethermesh_ios.a).
 type Engine struct {
-	mu           sync.Mutex
-	dataDir      string
-	sessionToken string
-	account      *mesh.SessionAccount
-	contacts     []MobileContact
-	node         *mesh.Node
-	nodeCancel   context.CancelFunc
-	statusText   string
+	mu            sync.Mutex
+	dataDir       string
+	sessionToken  string
+	account       *mesh.SessionAccount
+	contacts      []MobileContact
+	node          *mesh.Node
+	nodeCancel    context.CancelFunc
+	nodeStartDone chan struct{}
+	statusText    string
 
 	vpnEnabled      bool
 	vpnNativeActive bool
@@ -279,12 +281,12 @@ func NewEngine(dataDir, token string) *Engine {
 		token = generateMobileToken()
 	}
 	e := &Engine{
-		dataDir:      dataDir,
-		sessionToken: token,
-		statusText:   "未登录 — 请新建账号 ID 或导入助记词",
-		vpnMode:      "global",
-		vpnExitPeer:  "auto",
-		vpnPipeConns: make(map[net.Conn]struct{}),
+		dataDir:       dataDir,
+		sessionToken:  token,
+		statusText:    "未登录 — 请新建账号 ID 或导入助记词",
+		vpnMode:       "global",
+		vpnExitPeer:   "auto",
+		vpnPipeConns:  make(map[net.Conn]struct{}),
 		netMonStop:    make(chan struct{}),
 		ptyBridge:     newMobilePTYBridge(dataDir),
 		desktopBridge: newMobileDesktopBridge(),
@@ -617,15 +619,31 @@ func (e *Engine) PopTUNPacket(ctx context.Context) ([]byte, error) {
 	return router.PopPacket(ctx)
 }
 
-func (e *Engine) stopNodeLocked() {
-	if e.nodeCancel != nil {
-		e.nodeCancel()
-		e.nodeCancel = nil
+func (e *Engine) detachNodeLocked() (*mesh.Node, context.CancelFunc, chan struct{}) {
+	node := e.node
+	cancel := e.nodeCancel
+	startDone := e.nodeStartDone
+	e.node = nil
+	e.nodeCancel = nil
+	e.nodeStartDone = nil
+	if cancel != nil {
+		cancel()
 	}
-	if e.node != nil {
-		e.node.SetIPHandler(nil)
-		_ = e.node.Close()
-		e.node = nil
+	if node != nil {
+		node.SetIPHandler(nil)
+	}
+	return node, cancel, startDone
+}
+
+func finishStopNode(node *mesh.Node, cancel context.CancelFunc, startDone chan struct{}) {
+	if cancel != nil {
+		cancel()
+	}
+	if startDone != nil {
+		<-startDone
+	}
+	if node != nil {
+		_ = node.Close()
 	}
 }
 
@@ -635,7 +653,11 @@ func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
 		return errors.New("nil account")
 	}
 	e.mu.Lock()
-	e.stopNodeLocked()
+	if e.closed {
+		e.mu.Unlock()
+		return errors.New("engine closed")
+	}
+	prevNode, prevCancel, prevStartDone := e.detachNodeLocked()
 	trusted := make(map[string]string, len(e.contacts))
 	for _, c := range e.contacts {
 		if strings.TrimSpace(c.AccountID) != "" {
@@ -653,6 +675,8 @@ func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
 	e.statusText = "正在接入去中心化 Mesh..."
 	bootstrapAddrs := append([]string(nil), e.bootstrapAddrs...)
 	e.mu.Unlock()
+
+	finishStopNode(prevNode, prevCancel, prevStartDone)
 
 	urls := append([]string(nil), config.DefaultSignalURLs...)
 	urls = config.EnsureLANSignal(urls)
@@ -674,21 +698,34 @@ func (e *Engine) StartMeshForAccount(acc *mesh.SessionAccount) error {
 		PeerCachePath:    filepath.Join(e.dataDir, "known_peers.json"),
 	}, p2p.ICEOptions{})
 
+	startDone := make(chan struct{})
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		cancel()
+		_ = node.Close()
+		return errors.New("engine closed")
+	}
+	replacedNode, replacedCancel, replacedStartDone := e.detachNodeLocked()
 	e.node = node
 	e.nodeCancel = cancel
+	e.nodeStartDone = startDone
 	if e.vpnRouter != nil {
 		e.vpnRouter.UpdateConfig(node, e.vpnMode, e.vpnExitPeer, e.derivedLocalVIPLocked())
 	}
 	e.mu.Unlock()
 
+	finishStopNode(replacedNode, replacedCancel, replacedStartDone)
+
 	go func() {
+		defer close(startDone)
 		if err := node.Start(ctx); err != nil {
 			cancel()
 			e.mu.Lock()
 			if e.node == node {
 				e.node = nil
 				e.nodeCancel = nil
+				e.nodeStartDone = nil
 				e.statusText = fmt.Sprintf("连接失败：%v", err)
 			}
 			e.mu.Unlock()
@@ -755,10 +792,39 @@ func isLoopbackAddr(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// ValidateLoopbackListenAddr ensures the mobile control HTTP server never binds
+// to a non-loopback network interface.
+func ValidateLoopbackListenAddr(listenAddr string) error {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" {
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid listen port in %q", listenAddr)
+	}
+	h := strings.Trim(host, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(h)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("refusing non-loopback mobile HTTP listen address %q", listenAddr)
+	}
+	return nil
+}
+
 // StartHTTP binds and serves the mobile HTTP/WebView API in a background goroutine.
 func (e *Engine) StartHTTP(listenAddr string) (string, error) {
 	if strings.TrimSpace(listenAddr) == "" {
 		listenAddr = "127.0.0.1:18089"
+	}
+	if err := ValidateLoopbackListenAddr(listenAddr); err != nil {
+		return "", err
 	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -792,12 +858,14 @@ func (e *Engine) Close() error {
 	ptyBr := e.ptyBridge
 	deskBr := e.desktopBridge
 	e.closeRouterLocked()
-	e.stopNodeLocked()
+	oldNode, oldCancel, oldStartDone := e.detachNodeLocked()
 	if e.account != nil {
 		e.account.Wipe()
 		e.account = nil
 	}
 	e.mu.Unlock()
+
+	finishStopNode(oldNode, oldCancel, oldStartDone)
 
 	if netMonStop != nil {
 		close(netMonStop)
@@ -1179,7 +1247,7 @@ func (e *Engine) Handler() http.Handler {
 		e.vpnEnabled = false
 		e.vpnNativeActive = false
 		e.closeRouterLocked()
-		e.stopNodeLocked()
+		oldNode, oldCancel, oldStartDone := e.detachNodeLocked()
 		if e.account != nil {
 			e.account.Wipe()
 			e.account = nil
@@ -1190,6 +1258,7 @@ func (e *Engine) Handler() http.Handler {
 		_ = os.Remove(e.contactsPath())
 		deskBr := e.desktopBridge
 		e.mu.Unlock()
+		finishStopNode(oldNode, oldCancel, oldStartDone)
 		if deskBr != nil {
 			deskBr.CloseAll()
 		}
@@ -1218,7 +1287,7 @@ func (e *Engine) Handler() http.Handler {
 		}
 		canonicalID := mesh.EncodeSessionAccountID(pub)
 		scope := strings.ToLower(strings.TrimSpace(req.Scope))
-		if scope != "all" && scope != "tcp" && scope != "chat" {
+		if scope != "all" && scope != "control" && scope != "tcp" && scope != "chat" {
 			scope = "chat"
 		}
 		alias := strings.TrimSpace(req.Alias)
@@ -1650,6 +1719,8 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("/api/files/list", e.handleFilesList)
 	mux.HandleFunc("/api/files/read", e.handleFilesRead)
 	mux.HandleFunc("/api/files/write", e.handleFilesWrite)
+	mux.HandleFunc("/api/files/upload", e.handleFilesUploadStream)
+	mux.HandleFunc("/api/files/download", e.handleFilesDownloadStream)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", mobileContentSecurityPolicy)
@@ -1658,9 +1729,19 @@ func (e *Engine) Handler() http.Handler {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/") && !e.validToken(r) {
-			writeMobileJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		if !isAllowedMobileHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if !isAllowedMobileWSOrigin(r) {
+				writeMobileJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
+				return
+			}
+			if !e.validToken(r) {
+				writeMobileJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+				return
+			}
 		}
 		mux.ServeHTTP(w, r)
 	})

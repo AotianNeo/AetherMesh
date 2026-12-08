@@ -59,13 +59,15 @@ func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
-func findSuBinary() string                                        { return "" }
-func isAndroidRuntime() bool                                      { return false }
-func TermuxStateDir() string                                      { return "" }
-func LoadTermuxConfig(string) TermuxConfig                        { return TermuxConfig{Disabled: true} }
-func SaveTermuxConfig(string, TermuxConfig) (TermuxConfig, error) { return TermuxConfig{Disabled: true}, errors.New("termux unsupported on router") }
-func ProbeTermuxStatus(string) TermuxStatus                       { return TermuxStatus{Mode: "disabled", Disabled: true} }
-func probeRootTermuxUID(time.Duration) (string, bool)             { return "", false }
+func findSuBinary() string                 { return "" }
+func isAndroidRuntime() bool               { return false }
+func TermuxStateDir() string               { return "" }
+func LoadTermuxConfig(string) TermuxConfig { return TermuxConfig{Disabled: true} }
+func SaveTermuxConfig(string, TermuxConfig) (TermuxConfig, error) {
+	return TermuxConfig{Disabled: true}, errors.New("termux unsupported on router")
+}
+func ProbeTermuxStatus(string) TermuxStatus           { return TermuxStatus{Mode: "disabled", Disabled: true} }
+func probeRootTermuxUID(time.Duration) (string, bool) { return "", false }
 func startTermuxSSHPTY(string, string, int, int) (PTYHandle, string, string, error) {
 	return nil, "", "", errors.New("termux ssh unsupported on router")
 }

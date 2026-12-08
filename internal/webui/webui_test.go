@@ -211,3 +211,108 @@ func TestNoDashedLinesOrForbiddenTerms(t *testing.T) {
 		t.Fatalf("WalkDir(webui.FS) failed: %v", err)
 	}
 }
+
+func TestWebUIRuntimeGuardsAndFramelessCSS(t *testing.T) {
+	appBytes, err := webui.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appJS := string(appBytes)
+
+	// Guard against regressions of undefined refresh() / refreshAll() calls in app.js.
+	undefRefreshRe := regexp.MustCompile(`(^|[^.\w])refresh(All)?\s*\(`)
+	if m := undefRefreshRe.FindString(appJS); m != "" {
+		t.Fatalf("app.js contains undefined refresh/refreshAll call: %q", strings.TrimSpace(m))
+	}
+
+	// Ensure saveAndReconnect preserves bootstrap_addrs alongside guard_peers.
+	if !strings.Contains(appJS, "bootstrap_addrs:") {
+		t.Fatal("app.js saveAndReconnect must preserve bootstrap_addrs")
+	}
+
+	// Ensure openDeviceTool highlights cards using .device-card-title (not stale .uu-card-name).
+	if strings.Contains(appJS, ".uu-card-name") || !strings.Contains(appJS, ".device-card-title") {
+		t.Fatal("app.js must query .device-card-title for device card selection")
+	}
+
+	// Ensure Android hardware Back closes peerUpdateSheet and peerSpeedtestSheet.
+	for _, sheetID := range []string{"peerUpdateSheet", "peerSpeedtestSheet"} {
+		if !strings.Contains(appJS, "'"+sheetID+"'") {
+			t.Fatalf("app.js handleAndroidBack missing %q", sheetID)
+		}
+	}
+
+	deskBytes, err := webui.ReadFile("desktop.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deskJS := string(deskBytes)
+	if !strings.Contains(deskJS, "256 MiB") {
+		t.Fatal("desktop.js upload limit toast must reflect 256 MiB limit")
+	}
+
+	cssBytes, err := webui.ReadFile("styles.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(cssBytes)
+
+	// Scrollable peer list and fullscreen overlays/modals must be marked no-drag in Windows frameless mode.
+	for _, sel := range []string{
+		`html[data-win-frameless="1"] .sidebar .peer-list`,
+		`html[data-win-frameless="1"] .onboarding-layer`,
+		`html[data-win-frameless="1"] .modal-backdrop`,
+		`html[data-win-frameless="1"] .uu-overlay`,
+		`html[data-win-frameless="1"] .uu-top-minibar`,
+	} {
+		if !strings.Contains(css, sel) {
+			t.Fatalf("styles.css missing Windows frameless selector %q", sel)
+		}
+	}
+
+	// Native GUI text selection hygiene: default non-selectable chrome + explicit selectable allowlist + touch terminal select overlay.
+	for _, want := range []string{
+		"user-select: none;",
+		"-webkit-user-select: none;",
+		"user-select: text;",
+		".term-select-pre",
+		"@media (pointer: coarse)",
+	} {
+		if !strings.Contains(css, want) {
+			t.Fatalf("styles.css missing native selection rule %q", want)
+		}
+	}
+
+	htmlBytes, err := webui.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+	for _, want := range []string{`id="termSelectOverlay"`, `id="termSelectPre"`, `id="btnSelectPTY"`, `data-action="select"`, `data-action="copy"`} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html missing touch terminal selection element %q", want)
+		}
+	}
+
+	termBytes, err := webui.ReadFile("terminal.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	termJS := string(termBytes)
+	for _, want := range []string{"onTouchLongPress", "getBufferSnapshot", "attachCustomKeyEventHandler"} {
+		if !strings.Contains(termJS, want) {
+			t.Fatalf("terminal.js missing touch/copy support symbol %q", want)
+		}
+	}
+	if !strings.Contains(appJS, "openTerminalSelectOverlay") {
+		t.Fatal("app.js missing openTerminalSelectOverlay handler")
+	}
+	for _, sym := range []string{"__aetherOnPredictiveBack", "__aetherCommitPredictiveBack"} {
+		if !strings.Contains(appJS, sym) {
+			t.Fatalf("app.js missing Android predictive back symbol %q", sym)
+		}
+	}
+	if !strings.Contains(deskJS, "getPredictiveBackTarget") {
+		t.Fatal("desktop.js missing getPredictiveBackTarget")
+	}
+}

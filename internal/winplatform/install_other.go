@@ -8,12 +8,6 @@ import (
 	"aethermesh/internal/config"
 )
 
-type InstallOptions struct {
-	SignalURL  string
-	PairCode   string
-	ConfigPath string
-}
-
 func HandleDoubleClick() error {
 	return errors.New("GUI installer dialog is only supported on Windows")
 }

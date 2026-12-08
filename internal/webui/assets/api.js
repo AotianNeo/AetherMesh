@@ -627,11 +627,17 @@
     opts = opts || {};
     var payload = {
       target: String(target || '').trim(),
-      fps: Number(opts.fps || 15),
+      fps: Number(opts.fps || 60),
       quality: Number(opts.quality || 72),
-      max_width: Number(opts.max_width || opts.maxWidth || 1280),
+      max_width: Number(opts.max_width || opts.maxWidth || 1920),
       view_only: Boolean(opts.view_only !== undefined ? opts.view_only : opts.viewOnly)
     };
+    if (opts.codec) {
+      payload.codec = String(opts.codec);
+    }
+    if (opts.bitrate_kbps || opts.bitrateKbps) {
+      payload.bitrate_kbps = Number(opts.bitrate_kbps || opts.bitrateKbps);
+    }
     if (opts.show_cursor !== undefined || opts.showCursor !== undefined) {
       payload.show_cursor = Boolean(opts.show_cursor !== undefined ? opts.show_cursor : opts.showCursor);
     }
@@ -727,6 +733,12 @@
     };
   }
 
+  async function requestDesktopPermissions(openSettings) {
+    return await request('POST', '/api/desktop/permissions/request', {
+      open_settings: openSettings !== false
+    });
+  }
+
   async function listFiles(target, path) {
     var reqPath = path == null ? '' : String(path);
     var r = await request('POST', '/api/files/list', {
@@ -786,16 +798,73 @@
     };
   }
 
-  async function fetchLocalUpdatePackage() {
-    return await request('GET', '/api/peer/update/local-package');
+  async function uploadFileStream(target, path, file) {
+    var fd = new FormData();
+    fd.append('target', String(target || '').trim());
+    fd.append('path', String(path || ''));
+    fd.append('file', file, (file && file.name) || 'upload.bin');
+    var headers = { Accept: 'application/json' };
+    var tok = getToken();
+    if (tok) headers['X-Aether-Token'] = tok;
+    var resp = await fetch('/api/files/upload', {
+      method: 'POST',
+      headers: headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: fd
+    });
+    var text = await resp.text();
+    var data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { error: text || ('HTTP ' + resp.status) }; }
+    if (!resp.ok || (data && data.error)) {
+      throw new Error((data && data.error) || ('HTTP ' + resp.status));
+    }
+    return data;
+  }
+
+  async function downloadFileStream(target, path) {
+    var headers = { 'Content-Type': 'application/json' };
+    var tok = getToken();
+    if (tok) headers['X-Aether-Token'] = tok;
+    var resp = await fetch('/api/files/download', {
+      method: 'POST',
+      headers: headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify({ target: String(target || '').trim(), path: String(path || '') })
+    });
+    if (!resp.ok) {
+      var errTxt = await resp.text();
+      var errObj = {};
+      try { errObj = errTxt ? JSON.parse(errTxt) : {}; } catch (_) {}
+      throw new Error((errObj && errObj.error) || errTxt || ('HTTP ' + resp.status));
+    }
+    var blob = await resp.blob();
+    return {
+      blob: blob,
+      size: Number(resp.headers.get('X-Aether-File-Size') || blob.size || 0),
+      truncated: resp.headers.get('X-Aether-Truncated') === '1'
+    };
+  }
+
+  async function fetchLocalUpdatePackage(targetOS, targetArch) {
+    var qs = [];
+    if (targetOS) qs.push('os=' + encodeURIComponent(String(targetOS)));
+    if (targetArch) qs.push('arch=' + encodeURIComponent(String(targetArch)));
+    var url = '/api/peer/update/local-package' + (qs.length ? ('?' + qs.join('&')) : '');
+    return await request('GET', url);
   }
 
   async function startPeerUpdate(target, opts) {
     opts = opts || {};
+    var targetOS = opts.target_os ? String(opts.target_os).trim() : '';
+    var targetArch = opts.target_arch ? String(opts.target_arch).trim() : '';
     if (opts.file) {
       var fd = new FormData();
       fd.append('target', String(target || '').trim());
-      fd.append('file', opts.file, opts.file.name || 'AetherMesh-arm64.apk');
+      if (targetOS) fd.append('target_os', targetOS);
+      if (targetArch) fd.append('target_arch', targetArch);
+      fd.append('file', opts.file, opts.file.name || 'package.bin');
       var headers = { Accept: 'application/json' };
       var tok = getToken();
       if (tok) headers['X-Aether-Token'] = tok;
@@ -816,6 +885,8 @@
     }
     return await request('POST', '/api/peer/update/start', {
       target: String(target || '').trim(),
+      target_os: targetOS,
+      target_arch: targetArch,
       package_path: opts.package_path ? String(opts.package_path) : ''
     });
   }
@@ -835,6 +906,39 @@
       throw new Error((data && data.error) || ('HTTP ' + resp.status));
     }
     return data;
+  }
+
+  async function startPeerSpeedtest(target, opts) {
+    opts = opts || {};
+    return await request('POST', '/api/peer/speedtest/start', {
+      target: String(target || '').trim(),
+      streams: Number(opts.streams || 4),
+      duration_sec: Number(opts.duration_sec || 5),
+      max_mb_per_stream: Number(opts.max_mb_per_stream || 64),
+      skip_upload: Boolean(opts.skip_upload)
+    });
+  }
+
+  async function fetchPeerSpeedtestStatus(jobId) {
+    var headers = { Accept: 'application/json' };
+    var tok = getToken();
+    if (tok) headers['X-Aether-Token'] = tok;
+    var resp = await fetch('/api/peer/speedtest/status?job_id=' + encodeURIComponent(String(jobId || '')), {
+      method: 'GET',
+      headers: headers,
+      credentials: 'same-origin',
+      cache: 'no-store'
+    });
+    var data = await resp.json();
+    if (!resp.ok) {
+      throw new Error((data && data.error) || ('HTTP ' + resp.status));
+    }
+    return data;
+  }
+
+  async function cancelPeerSpeedtest(jobId) {
+    if (!jobId) return;
+    return await request('POST', '/api/peer/speedtest/cancel', { job_id: String(jobId) });
   }
 
   /* Native Bridges */
@@ -1055,12 +1159,18 @@
     desktopWSURL: desktopWSURL,
     desktopClipboard: desktopClipboard,
     desktopAction: desktopAction,
+    requestDesktopPermissions: requestDesktopPermissions,
     listFiles: listFiles,
     readFile: readFile,
     writeFile: writeFile,
+    uploadFileStream: uploadFileStream,
+    downloadFileStream: downloadFileStream,
     fetchLocalUpdatePackage: fetchLocalUpdatePackage,
     startPeerUpdate: startPeerUpdate,
     fetchPeerUpdateStatus: fetchPeerUpdateStatus,
+    startPeerSpeedtest: startPeerSpeedtest,
+    fetchPeerSpeedtestStatus: fetchPeerSpeedtestStatus,
+    cancelPeerSpeedtest: cancelPeerSpeedtest,
     isAndroidNative: isAndroidNative,
     isIOSNative: isIOSNative,
     nativeVpnToggle: nativeVpnToggle,

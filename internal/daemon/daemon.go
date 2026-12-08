@@ -14,11 +14,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 	"aethermesh/internal/config"
 	"aethermesh/internal/p2p"
 	"aethermesh/internal/protocol"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 )
 
 // DefaultSocketPath returns the local Unix domain socket used by Mac CLI / Agents.
@@ -51,6 +51,18 @@ type ptyWSMessage struct {
 	Error    string `json:"error,omitempty"`
 }
 
+const (
+	maxStagedStreamEvents = 256
+	stagedStreamEventTTL  = 15 * time.Second
+	maxLocalRPCBodyBytes  = 68 << 20
+)
+
+type stagedStreamEvent struct {
+	id  string
+	env protocol.Envelope
+	ts  time.Time
+}
+
 // Daemon maintains a persistent P2P WebRTC tunnel to the Windows host and serves
 // millisecond-latency local RPC and interactive PTY streams over a Unix domain socket.
 type Daemon struct {
@@ -60,11 +72,13 @@ type Daemon struct {
 	mu     sync.RWMutex
 	tunnel *p2p.Tunnel
 
-	ptyMu   sync.RWMutex
-	ptySubs map[string]chan protocol.Envelope
+	ptyMu    sync.RWMutex
+	ptySubs  map[string]chan protocol.Envelope
+	earlyPTY []stagedStreamEvent
 
-	tcpMu   sync.RWMutex
-	tcpSubs map[string]chan protocol.Envelope
+	tcpMu    sync.RWMutex
+	tcpSubs  map[string]chan protocol.Envelope
+	earlyTCP []stagedStreamEvent
 }
 
 func New(dialOpts p2p.DialOptions, sockPath string) *Daemon {
@@ -95,7 +109,67 @@ func (d *Daemon) setTunnel(t *p2p.Tunnel) {
 	d.mu.Unlock()
 	if old != nil && old != t {
 		_ = old.Close()
+		d.ptyMu.Lock()
+		d.earlyPTY = nil
+		d.ptyMu.Unlock()
+		d.tcpMu.Lock()
+		d.earlyTCP = nil
+		d.tcpMu.Unlock()
 	}
+}
+
+func appendStagedEvent(buf []stagedStreamEvent, id string, ev protocol.Envelope, now time.Time) []stagedStreamEvent {
+	kept := buf[:0]
+	for _, item := range buf {
+		if now.Sub(item.ts) <= stagedStreamEventTTL {
+			kept = append(kept, item)
+		}
+	}
+	if len(kept) >= maxStagedStreamEvents {
+		kept = append([]stagedStreamEvent(nil), kept[1:]...)
+	}
+	return append(kept, stagedStreamEvent{id: id, env: ev, ts: now})
+}
+
+func drainStagedEvents(buf []stagedStreamEvent, id string, dst chan protocol.Envelope, now time.Time) []stagedStreamEvent {
+	if len(buf) == 0 {
+		return nil
+	}
+	rem := make([]stagedStreamEvent, 0, len(buf))
+	for _, item := range buf {
+		if now.Sub(item.ts) > stagedStreamEventTTL {
+			continue
+		}
+		if item.id == id {
+			select {
+			case dst <- item.env:
+			default:
+			}
+			continue
+		}
+		rem = append(rem, item)
+	}
+	return rem
+}
+
+func (d *Daemon) subscribePTY(ptyID string) chan protocol.Envelope {
+	evCh := make(chan protocol.Envelope, 256)
+	now := time.Now()
+	d.ptyMu.Lock()
+	d.earlyPTY = drainStagedEvents(d.earlyPTY, ptyID, evCh, now)
+	d.ptySubs[ptyID] = evCh
+	d.ptyMu.Unlock()
+	return evCh
+}
+
+func (d *Daemon) subscribeTCP(streamID string) chan protocol.Envelope {
+	evCh := make(chan protocol.Envelope, 256)
+	now := time.Now()
+	d.tcpMu.Lock()
+	d.earlyTCP = drainStagedEvents(d.earlyTCP, streamID, evCh, now)
+	d.tcpSubs[streamID] = evCh
+	d.tcpMu.Unlock()
+	return evCh
 }
 
 func (d *Daemon) dispatchEvent(ev protocol.Envelope) {
@@ -124,7 +198,18 @@ func (d *Daemon) dispatchEvent(ev protocol.Envelope) {
 			case ch <- ev:
 			default:
 			}
+			return
 		}
+		d.ptyMu.Lock()
+		if ch, ok = d.ptySubs[ptyID]; ok {
+			select {
+			case ch <- ev:
+			default:
+			}
+		} else {
+			d.earlyPTY = appendStagedEvent(d.earlyPTY, ptyID, ev, time.Now())
+		}
+		d.ptyMu.Unlock()
 
 	case protocol.EventTCPData, protocol.EventTCPClose:
 		var streamID string
@@ -150,7 +235,18 @@ func (d *Daemon) dispatchEvent(ev protocol.Envelope) {
 			case ch <- ev:
 			default:
 			}
+			return
 		}
+		d.tcpMu.Lock()
+		if ch, ok = d.tcpSubs[streamID]; ok {
+			select {
+			case ch <- ev:
+			default:
+			}
+		} else {
+			d.earlyTCP = appendStagedEvent(d.earlyTCP, streamID, ev, time.Now())
+		}
+		d.tcpMu.Unlock()
 	}
 }
 
@@ -166,16 +262,23 @@ func (d *Daemon) ConnectAndServe(ctx context.Context) error {
 	ci := t.ConnInfo()
 	log.Printf("[daemon] P2P connected! local=%s remote=%s direct_p2p=%v", ci.LocalCandidate, ci.RemoteCandidate, ci.DirectP2P)
 
-	if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(d.sockPath), 0o700); err != nil {
+		d.setTunnel(nil)
 		return fmt.Errorf("create socket dir: %w", err)
 	}
 	_ = os.Remove(d.sockPath)
 
 	ln, err := net.Listen("unix", d.sockPath)
 	if err != nil {
+		d.setTunnel(nil)
 		return fmt.Errorf("listen unix %s: %w", d.sockPath, err)
 	}
-	_ = os.Chmod(d.sockPath, 0o600)
+	if err := os.Chmod(d.sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(d.sockPath)
+		d.setTunnel(nil)
+		return fmt.Errorf("chmod unix socket %s: %w", d.sockPath, err)
+	}
 	defer func() {
 		_ = ln.Close()
 		_ = os.Remove(d.sockPath)
@@ -188,10 +291,12 @@ func (d *Daemon) ConnectAndServe(ctx context.Context) error {
 	mux.HandleFunc("/status", d.handleStatus)
 
 	srv := &http.Server{Handler: mux}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	go d.keepAliveLoop(ctx)
+	go d.keepAliveLoop(runCtx)
 	go func() {
-		<-ctx.Done()
+		<-runCtx.Done()
 		_ = srv.Close()
 		d.setTunnel(nil)
 	}()
@@ -250,6 +355,12 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (d *Daemon) handleRPC(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(LocalRPCResponse{Error: "method not allowed"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxLocalRPCBodyBytes)
 	var req LocalRPCRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -258,7 +369,7 @@ func (d *Daemon) handleRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	t := d.getTunnel()
-	if t == nil {
+	if t == nil || t.RPC == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(LocalRPCResponse{Error: "P2P tunnel is currently disconnected"})
 		return
@@ -307,15 +418,14 @@ func (d *Daemon) handlePTY(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	evCh := make(chan protocol.Envelope, 256)
-	d.ptyMu.Lock()
-	d.ptySubs[openResp.PTYID] = evCh
-	d.ptyMu.Unlock()
+	evCh := d.subscribePTY(openResp.PTYID)
 	defer func() {
 		d.ptyMu.Lock()
 		delete(d.ptySubs, openResp.PTYID)
 		d.ptyMu.Unlock()
-		_ = t.RPC.Call(context.Background(), protocol.MethodPTYClose, protocol.PTYCloseRequest{PTYID: openResp.PTYID}, nil)
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = t.RPC.Call(closeCtx, protocol.MethodPTYClose, protocol.PTYCloseRequest{PTYID: openResp.PTYID}, nil)
 	}()
 
 	wctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -414,24 +524,20 @@ func (d *Daemon) handleTCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-	if err != nil {
-		_ = t.RPC.SendEvent(protocol.EventTCPClose, protocol.TCPCloseEvent{StreamID: dialResp.StreamID})
-		return
-	}
-	ws.SetReadLimit(4 << 20)
-	defer ws.CloseNow()
-
-	evCh := make(chan protocol.Envelope, 256)
-	d.tcpMu.Lock()
-	d.tcpSubs[dialResp.StreamID] = evCh
-	d.tcpMu.Unlock()
+	evCh := d.subscribeTCP(dialResp.StreamID)
 	defer func() {
 		d.tcpMu.Lock()
 		delete(d.tcpSubs, dialResp.StreamID)
 		d.tcpMu.Unlock()
 		_ = t.RPC.SendEvent(protocol.EventTCPClose, protocol.TCPCloseEvent{StreamID: dialResp.StreamID})
 	}()
+
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	if err != nil {
+		return
+	}
+	ws.SetReadLimit(4 << 20)
+	defer ws.CloseNow()
 
 	done := make(chan struct{})
 	go func() {
@@ -482,5 +588,8 @@ func (d *Daemon) handleTCP(w http.ResponseWriter, r *http.Request) {
 
 // CallViaTunnel invokes an RPC method directly over an established Tunnel.
 func CallViaTunnel(ctx context.Context, t *p2p.Tunnel, method string, params any, out any) error {
+	if t == nil || t.RPC == nil {
+		return errors.New("p2p tunnel is nil")
+	}
 	return t.RPC.Call(ctx, method, params, out)
 }

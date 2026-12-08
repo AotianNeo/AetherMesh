@@ -35,6 +35,10 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -104,6 +108,8 @@ public class MainActivity extends Activity {
     private Runnable pendingNetworkRefreshTask;
     private volatile String lastNetworkSignature = "";
     private volatile String lastIfaceTransportKey = "";
+    private OnBackInvokedCallback predictiveBackCallback;
+    private boolean backCallbackRegistered = false;
 
     public static void dispatchVpnEvent(boolean ok, String message) {
         MainActivity act = currentActivity.get();
@@ -155,6 +161,7 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 if (url != null && url.startsWith(BASE_URL)) {
                     pageLoaded = true;
+                    view.evaluateJavascript("window.__aetherSyncPredictiveBack && window.__aetherSyncPredictiveBack();", null);
                     maybeTriggerAutoSetupVpn();
                 }
             }
@@ -178,6 +185,7 @@ public class MainActivity extends Activity {
         }
         setContentView(rootContainer);
         applyNativeThemeChrome(initialDark);
+        initPredictiveBackSupport();
         startKeepAliveService();
 
         String bootBg = initialDark ? "#101115" : "#F4F7FB";
@@ -224,6 +232,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        setPredictiveBackIntercept(false);
         unregisterPhysicalNetworkMonitor();
         super.onDestroy();
     }
@@ -1108,6 +1117,81 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void initPredictiveBackSupport() {
+        if (Build.VERSION.SDK_INT >= 34) {
+            predictiveBackCallback = new OnBackAnimationCallback() {
+                @Override
+                public void onBackStarted(BackEvent backEvent) {
+                    dispatchPredictiveBackToWeb("start", backEvent.getProgress(), backEvent.getSwipeEdge(), backEvent.getTouchY());
+                }
+
+                @Override
+                public void onBackProgressed(BackEvent backEvent) {
+                    dispatchPredictiveBackToWeb("progress", backEvent.getProgress(), backEvent.getSwipeEdge(), backEvent.getTouchY());
+                }
+
+                @Override
+                public void onBackCancelled() {
+                    dispatchPredictiveBackToWeb("cancel", 0f, 0, 0f);
+                }
+
+                @Override
+                public void onBackInvoked() {
+                    commitPredictiveBackInWeb();
+                }
+            };
+        } else if (Build.VERSION.SDK_INT == 33) {
+            predictiveBackCallback = this::commitPredictiveBackInWeb;
+        }
+    }
+
+    private void setPredictiveBackIntercept(boolean enabled) {
+        if (Build.VERSION.SDK_INT < 33 || predictiveBackCallback == null) {
+            return;
+        }
+        try {
+            OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
+            if (dispatcher == null) {
+                return;
+            }
+            if (enabled && !backCallbackRegistered) {
+                dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, predictiveBackCallback);
+                backCallbackRegistered = true;
+            } else if (!enabled && backCallbackRegistered) {
+                dispatcher.unregisterOnBackInvokedCallback(predictiveBackCallback);
+                backCallbackRegistered = false;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "setPredictiveBackIntercept failed: " + t.getMessage());
+        }
+    }
+
+    private void dispatchPredictiveBackToWeb(String phase, float progress, int edge, float touchY) {
+        if (webView == null || !pageLoaded) {
+            return;
+        }
+        String js = String.format(Locale.US,
+                "window.__aetherOnPredictiveBack && window.__aetherOnPredictiveBack('%s', %.4f, %d, %.1f);",
+                phase, progress, edge, touchY);
+        webView.evaluateJavascript(js, null);
+    }
+
+    private void commitPredictiveBackInWeb() {
+        if (webView != null && pageLoaded) {
+            webView.evaluateJavascript(
+                    "window.__aetherCommitPredictiveBack ? window.__aetherCommitPredictiveBack() : (window.handleAndroidBack ? window.handleAndroidBack() : false)",
+                    val -> {
+                        if (!"true".equals(val)) {
+                            setPredictiveBackIntercept(false);
+                            finish();
+                        }
+                    });
+            return;
+        }
+        setPredictiveBackIntercept(false);
+        finish();
+    }
+
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
@@ -1175,6 +1259,11 @@ public class MainActivity extends Activity {
         public void setTheme(String theme) {
             final boolean dark = "dark".equalsIgnoreCase(theme);
             runOnUiThread(() -> applyNativeThemeChrome(dark));
+        }
+
+        @JavascriptInterface
+        public void setBackInterceptEnabled(boolean enabled) {
+            runOnUiThread(() -> setPredictiveBackIntercept(enabled));
         }
 
         @JavascriptInterface

@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"aethermesh/internal/executor"
 	"aethermesh/internal/mesh"
 	"aethermesh/internal/protocol"
+	"github.com/google/uuid"
 )
 
 const mobilePTYScrollbackLimit = 256 * 1024
@@ -290,8 +290,12 @@ func (b *mobilePTYBridge) CloseSession(sessionID string) {
 		_ = b.localSup.CloseFor(sess.ptyID, "mobile-local")
 		return
 	}
-	if sess.unsub != nil {
-		sess.unsub()
+	sess.mu.Lock()
+	unsub := sess.unsub
+	sess.unsub = nil
+	sess.mu.Unlock()
+	if unsub != nil {
+		unsub()
 	}
 	if sess.node != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)

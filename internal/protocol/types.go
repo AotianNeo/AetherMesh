@@ -4,43 +4,45 @@ import "encoding/json"
 
 // RPC method names supported over the P2P DataChannel.
 const (
-	MethodPing          = "ping"
-	MethodSysInfo       = "sysinfo"
-	MethodExec          = "exec"
-	MethodFileRead      = "file_read"
-	MethodFileWrite     = "file_write"
-	MethodFileList      = "file_list"
-	MethodSessionCreate = "session_create"
-	MethodSessionExec   = "session_exec"
-	MethodSessionClose  = "session_close"
-	MethodPTYOpen       = "pty_open"
-	MethodPTYList       = "pty_list"
-	MethodPTYAttach     = "pty_attach"
-	MethodPTYClose      = "pty_close"
-	MethodSelfUpgrade   = "self_upgrade"
-	MethodTCPDial       = "tcp_dial"
-	MethodChatSend      = "chat_send"
-	MethodOTAFetchChunk = "ota_fetch_chunk"
-	MethodOTAStatus     = "ota_status"
+	MethodPing             = "ping"
+	MethodSysInfo          = "sysinfo"
+	MethodExec             = "exec"
+	MethodFileRead         = "file_read"
+	MethodFileWrite        = "file_write"
+	MethodFileList         = "file_list"
+	MethodSessionCreate    = "session_create"
+	MethodSessionExec      = "session_exec"
+	MethodSessionClose     = "session_close"
+	MethodPTYOpen          = "pty_open"
+	MethodPTYList          = "pty_list"
+	MethodPTYAttach        = "pty_attach"
+	MethodPTYClose         = "pty_close"
+	MethodSelfUpgrade      = "self_upgrade"
+	MethodTCPDial          = "tcp_dial"
+	MethodChatSend         = "chat_send"
+	MethodOTAFetchChunk    = "ota_fetch_chunk"
+	MethodOTAStatus        = "ota_status"
 	MethodDesktopStart     = "desktop_start"
 	MethodDesktopStop      = "desktop_stop"
 	MethodDesktopClipboard = "desktop_clipboard"
 	MethodDesktopAction    = "desktop_action"
-	EventPTYInput       = "pty_input"
-	EventPTYOutput      = "pty_output"
-	EventPTYResize      = "pty_resize"
-	EventPTYExit        = "pty_exit"
-	EventTCPData        = "tcp_data"
-	EventTCPClose       = "tcp_close"
-	EventTCPAck         = "tcp_ack"
-	EventMeshPacket     = "mesh_packet"
-	EventMeshTopology   = "mesh_topology"
-	EventMeshSignal     = "mesh_signal"
-	EventMeshIP         = "mesh_ip"
-	EventMeshRekey      = "mesh_rekey"
-	EventOTAManifest    = "ota_manifest"
-	EventDesktopFrame   = "desktop_frame"
-	EventDesktopInput   = "desktop_input"
+	EventPTYInput          = "pty_input"
+	EventPTYOutput         = "pty_output"
+	EventPTYResize         = "pty_resize"
+	EventPTYExit           = "pty_exit"
+	EventTCPData           = "tcp_data"
+	EventTCPClose          = "tcp_close"
+	EventTCPAck            = "tcp_ack"
+	EventMeshPacket        = "mesh_packet"
+	EventMeshTopology      = "mesh_topology"
+	EventMeshSignal        = "mesh_signal"
+	EventMeshPing          = "mesh_ping"
+	EventMeshPong          = "mesh_pong"
+	EventMeshIP            = "mesh_ip"
+	EventMeshRekey         = "mesh_rekey"
+	EventOTAManifest       = "ota_manifest"
+	EventDesktopFrame      = "desktop_frame"
+	EventDesktopInput      = "desktop_input"
 )
 
 // Compact binary Mesh data-plane frame constants.
@@ -272,6 +274,7 @@ type UpgradeResponse struct {
 // TCPDialRequest opens a remote TCP connection on the Host (used by -L port forward and SOCKS5/HTTP agent).
 type TCPDialRequest struct {
 	Address    string `json:"address"` // host:port (DNS resolved on remote host)
+	StreamID   string `json:"stream_id,omitempty"`
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
 }
 
@@ -319,20 +322,33 @@ type ChatMessage struct {
 const DesktopClipboardMaxBytes = 30 * 1024
 
 // DesktopStartRequest starts or updates a shared remote desktop capture stream.
+const (
+	DesktopStreamAddress       = "__aether_desktop_stream__"
+	DesktopStreamHeaderSize    = 26
+	DesktopCodecH264           = byte(1)
+	DesktopCodecJPEG           = byte(2)
+	DesktopFlagKeyframe        = byte(0x01)
+	DesktopCtrlRequestKeyframe = byte('K')
+)
+
 type DesktopStartRequest struct {
-	FPS        int   `json:"fps,omitempty"`
-	Quality    int   `json:"quality,omitempty"`
-	MaxWidth   int   `json:"max_width,omitempty"`
-	ViewOnly   bool  `json:"view_only,omitempty"`
-	ShowCursor *bool `json:"show_cursor,omitempty"`
+	FPS         int    `json:"fps,omitempty"`
+	Quality     int    `json:"quality,omitempty"`
+	MaxWidth    int    `json:"max_width,omitempty"`
+	ViewOnly    bool   `json:"view_only,omitempty"`
+	ShowCursor  *bool  `json:"show_cursor,omitempty"`
+	Codec       string `json:"codec,omitempty"`        // "h264" | "jpeg" | "" (auto)
+	BitrateKbps int    `json:"bitrate_kbps,omitempty"` // optional target bitrate for H.264 hardware stream
 }
 
 // DesktopStartResponse returns the active desktop session dimensions and access mode.
 type DesktopStartResponse struct {
-	SessionID string `json:"session_id"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	ViewOnly  bool   `json:"view_only,omitempty"`
+	SessionID  string `json:"session_id"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	ViewOnly   bool   `json:"view_only,omitempty"`
+	Codec      string `json:"codec,omitempty"`       // negotiated codec: "h264" | "jpeg"
+	StreamAddr string `json:"stream_addr,omitempty"` // "__aether_desktop_stream__" when binary stream is supported
 }
 
 // DesktopStopRequest unsubscribes a viewer from the remote desktop stream.
@@ -340,13 +356,14 @@ type DesktopStopRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 }
 
-// DesktopFrameEvent carries a compressed JPEG screen frame over the Mesh.
+// DesktopFrameEvent carries a compressed screen frame over legacy RPC events.
 type DesktopFrameEvent struct {
 	SessionID  string `json:"session_id"`
 	Seq        uint64 `json:"seq"`
 	Width      int    `json:"width"`
 	Height     int    `json:"height"`
 	Format     string `json:"format"`
+	KeyFrame   bool   `json:"keyframe,omitempty"`
 	DataBase64 string `json:"data_b64"`
 	Timestamp  int64  `json:"ts"`
 }

@@ -107,7 +107,7 @@ var linuxCodeToKeysym = map[string]string{
 	"MetaLeft": "Super_L", "MetaRight": "Super_R",
 	"OSLeft": "Super_L", "OSRight": "Super_R",
 	"CapsLock": "Caps_Lock",
-	"Minus": "minus", "Equal": "equal", "BracketLeft": "bracketleft",
+	"Minus":    "minus", "Equal": "equal", "BracketLeft": "bracketleft",
 	"BracketRight": "bracketright", "Backslash": "backslash",
 	"Semicolon": "semicolon", "Quote": "apostrophe", "Comma": "comma",
 	"Period": "period", "Slash": "slash", "Backquote": "grave",
